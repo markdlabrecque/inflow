@@ -1,6 +1,7 @@
 // Run actions shared by the commands, the main-conversation tools and the board pane.
 import type { EngineInterface as Engine } from 'claude-code';
 import * as m from './core/machine.ts';
+import { repoRoot } from './core/root.ts';
 import { newTicket, type Decision, type RunState } from './core/state.ts';
 import { bump } from './board-state.ts';
 import { activeFile, board, loadActive, mutate, registerAgentTypes, rt, save, wf, wfError } from './runtime.ts';
@@ -13,10 +14,6 @@ export async function decide($: Engine, iid: string, d: Decision, source: 'comma
   if (!out) return 'No workflow run is active in this session.';
   if (out.ok && d.kind === 'ask_user') await $.ui.toast(`Workflow: #${id} needs your decision`);
   return out.message;
-}
-
-export async function repoRoot($: Engine): Promise<string> {
-  return (await $.session.repo())?.root ?? (await $.session.cwd());
 }
 
 export async function startRun($: Engine): Promise<string> {

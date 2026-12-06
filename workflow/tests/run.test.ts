@@ -65,7 +65,9 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
   on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
   on('clock.now', () => ({ value: now++ }))
   on('clock.after', () => ({ value: { cancel() {} } }))
-  on('session.repo', () => ({ value: { root: '/repo', remote: null, internal: false, name: null } }))
+  // The session is in a linked worktree, /repo: the engine's session.repo() answers the main checkout there.
+  on('session.repo', () => ({ value: { root: '/main-checkout', remote: null, internal: false, name: null } }))
+  on('session.root', () => ({ value: '/repo' }))
   on('session.append', (_: unknown, e: any, next: any) => {
     h.notices.push(e.message.content.map((c: any) => c.text).join(''))
     return next(e)
@@ -90,10 +92,11 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
     h.spawned.push({ prompt: e.prompt, cwd: e.cwd, subagentType: e.subagentType ?? e.subagent_type })
     return { model: 'opus' }
   })
-  on('process.run', () => ({ value: { exitCode: 0, stdout: 'v24\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_: unknown, e: any) => ({ value: { exitCode: 0, stdout: e.argv[0] === 'git' ? '/repo\n' : 'v24\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   on('process.spawn', async function* (_: unknown, e: any) {
     const argv: string[] = e.argv
     const args = argv.slice(2, argv.indexOf('--repo'))
+    expect(argv[argv.indexOf('--repo') + 1]).toBe('/repo')
     const cmd = ['check', 'preflight', 'init'].includes(args[0]!) ? args[0]! : `${args[0]} ${args[1]}`
     const ticket = args.includes('--ticket') ? ` ${args[args.indexOf('--ticket') + 1]}` : ''
     h.wfCalls.push(`${cmd}${ticket}`)

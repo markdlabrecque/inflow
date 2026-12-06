@@ -2,9 +2,10 @@ import type { EngineInterface as Engine, Register } from 'claude-code';
 import * as m from './core/machine.ts';
 import { checkBash, checkEdit, type GuardContext } from './core/guard.ts';
 import { handoffDir, REPORT_TOOL, worktree } from './core/prompt.ts';
+import { repoRoot } from './core/root.ts';
 import { newTicket, type Decision, type RunState } from './core/state.ts';
 import { activeFile, board, loadActive, mkdirs, mutate, registerAgentTypes, rt, save, statusLine, wf, wfError } from './runtime.ts';
-import { cancelPreview, decide, repoRoot, resume, startRun, stopTicket, syncLabels } from './actions.ts';
+import { cancelPreview, decide, resume, startRun, stopTicket, syncLabels } from './actions.ts';
 import { renderBoard } from './board.tsx';
 import { bump, openBoard } from './board-state.ts';
 

@@ -12,7 +12,8 @@ function engine(on: any) {
     return { value: { tool: `mcp__workflow__${e.name}` } }
   })
   on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
-  on('session.repo', () => ({ value: { root: '/nowhere', remote: null, internal: false, name: null } }))
+  on('session.root', () => ({ value: '/nowhere' }))
+  on('process.run', () => ({ value: { exitCode: 128, stdout: '', stderr: 'not a git repository', isStdoutTruncated: false, isStderrTruncated: false } }))
   on('fs.exists', () => ({ value: false }))
   return registered
 }
