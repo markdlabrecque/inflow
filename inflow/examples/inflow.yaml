@@ -1,0 +1,59 @@
+# Copy to .claude/inflow.yaml in a project and adjust.
+version: 1
+
+defaults:
+  model: sonnet
+  effort: medium
+  max_parallel: 3
+  stage_timeout: 30m
+  max_visits: 5
+
+tracker:
+  provider: auto            # auto | gitlab | github
+  labels:
+    in_progress: "inflow::in-progress"
+    done: "inflow::done"
+
+worktree:
+  root: .claude/worktrees
+  # setup: "./scripts/wt-setup.sh"
+  # teardown: "./scripts/wt-teardown.sh"
+
+branch_prefix: inflow
+
+gates:
+  test: "npm test"
+  lint: "npm run lint"
+
+start: plan
+
+stages:
+  plan:
+    mission: |
+      Read {{ticket_file}}. Write an implementation plan to {{handoff_dir}}/plan.md.
+    model: opus
+    effort: high
+    tools: [Read, Grep, Glob, Write]
+    next: implement
+
+  implement:
+    mission: |
+      Implement the plan in {{handoff_dir}}/plan.md. Commit on {{branch}}.
+      If {{last_failure}} is set, fix what it describes first.
+    tools: [Read, Grep, Glob, Edit, Write, Bash]
+    next: verify
+
+  verify:
+    gates: [test, lint]
+    outcomes: { pass: review, fail: implement }
+    max_visits: 3
+
+  review:
+    mission: Review the diff on {{branch}} against {{ticket_file}} and the plan.
+    model: opus
+    effort: high
+    tools: [Read, Grep, Glob, Bash]
+    outcomes: { approve: merge, changes: implement }
+
+merge:
+  on_gate_fail: implement

@@ -1,13 +1,13 @@
 {
-  "name": "claude-workflow-plugin",
+  "name": "inflow",
   "owner": {
     "name": "Mark Labrecque"
   },
   "plugins": [
     {
-      "name": "workflow",
-      "source": "./workflow",
-      "description": "Runs a batch of tracker tickets through the stages in .claude/workflow.yaml, each in its own worktree, and merges them into the session's branch once their gates pass"
+      "name": "inflow",
+      "source": "./inflow",
+      "description": "Runs a batch of tracker tickets through the stages in .claude/inflow.yaml, each in its own worktree, and merges them into the session's branch once their gates pass"
     }
   ]
 }

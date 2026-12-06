@@ -1,0 +1,211 @@
+#!/usr/bin/env node
+import { realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import { parseArgs } from 'node:util';
+import { loadConfig, requireConfig } from '../src/config.ts';
+import { InflowError } from '../src/errors.ts';
+import { fetchTicket } from '../src/fetch.ts';
+import { init } from '../src/init.ts';
+import { runGates } from '../src/gates.ts';
+import { isIgnored, repoRoot } from '../src/git.ts';
+import { buildGraph } from '../src/graph.ts';
+import { applyLabelEvent, LABEL_EVENTS, type LabelEvent } from '../src/labels.ts';
+import { mergeTicket } from '../src/merge.ts';
+import { checkTicket, ticketDir } from '../src/paths.ts';
+import { describeGraphProblem, preflight } from '../src/preflight.ts';
+import { reconcile } from '../src/reconcile.ts';
+import { describeTracker, makeTracker } from '../src/tracker/index.ts';
+import { cleanupTicket, startTicket } from '../src/worktree.ts';
+
+const USAGE = `inflow: deterministic steps for the Claude Code ticket workflow. Every command prints JSON.
+
+  inflow init [--force]   write .claude/inflow.yaml from what the repository holds
+  inflow check
+  inflow preflight --tickets 12,15 [--after A:B]... [--ignore-edge A:B]...
+  inflow tracker detect
+  inflow tracker graph --tickets 12,15 [--after A:B]... [--ignore-edge A:B]...
+  inflow tracker fetch --run-id ID --ticket 12
+  inflow tracker label --ticket 12 --event start|merged|dropped
+  inflow git start   --run-id ID --ticket 12 --integration-branch BRANCH
+  inflow git gate    --run-id ID --ticket 12 --gates test,lint [--reuse]
+  inflow git merge   --run-id ID --ticket 12 --integration-branch BRANCH
+  inflow git cleanup --run-id ID --ticket 12 --integration-branch BRANCH [--keep-branch] [--force]
+  inflow git reconcile --run-id ID
+
+Every command takes --repo PATH (default: the repository containing the current folder).
+Exit code 0 means the command ran; check "status" for outcomes such as conflict or gate_failed.
+Exit code 1 means it could not run: { ok: false, error: { kind, message, details } }.`;
+
+const OPTIONS = {
+  repo: { type: 'string' },
+  tickets: { type: 'string' },
+  ticket: { type: 'string' },
+  after: { type: 'string', multiple: true },
+  'ignore-edge': { type: 'string', multiple: true },
+  'run-id': { type: 'string' },
+  'integration-branch': { type: 'string' },
+  gates: { type: 'string' },
+  event: { type: 'string' },
+  reuse: { type: 'boolean' },
+  'keep-branch': { type: 'boolean' },
+  force: { type: 'boolean' },
+  help: { type: 'boolean', short: 'h' },
+} as const;
+
+type Values = ReturnType<typeof parseArgs<{ options: typeof OPTIONS; allowPositionals: true }>>['values'];
+
+function need(values: Values, name: keyof Values): string {
+  const v = values[name];
+  if (typeof v !== 'string' || v === '') throw new InflowError('bad_argument', `--${name} is required`);
+  return v;
+}
+
+const list = (s: string | undefined) => (s ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+
+function findRepo(dir: string): string {
+  try {
+    return realpathSync(repoRoot(dir));
+  } catch {
+    throw new InflowError('not_a_repo', `${dir} is not inside a git repository`);
+  }
+}
+
+async function main(argv: string[]): Promise<{ code: number; out: unknown }> {
+  const { values, positionals } = parseArgs({ args: argv, options: OPTIONS, allowPositionals: true });
+  const [group, sub] = positionals;
+  if (values.help || !group) return { code: values.help ? 0 : 1, out: USAGE };
+  const repo = findRepo(values.repo ?? process.cwd());
+  const command = sub ? `${group} ${sub}` : group;
+
+  switch (command) {
+    case 'init': {
+      const r = init(repo, { force: values.force ?? false });
+      return { code: r.ok ? 0 : 1, out: r };
+    }
+
+    case 'check': {
+      const v = loadConfig(repo);
+      const warnings = [...v.warnings];
+      if (v.config) {
+        for (const path of [join('.claude', 'inflow-runs', 'x'), join(v.config.worktree.root, 'x')]) {
+          if (!isIgnored(repo, path)) warnings.push({ path: join(path, '..'), message: 'should be gitignored' });
+        }
+      }
+      return { code: v.errors.length ? 1 : 0, out: { ok: v.errors.length === 0, errors: v.errors, warnings, config: v.config } };
+    }
+
+    case 'preflight': {
+      const r = preflight({ repo, tickets: list(values.tickets), after: values.after, ignoreEdges: values['ignore-edge'] });
+      return { code: r.ok ? 0 : 1, out: r };
+    }
+
+    case 'tracker detect': {
+      const cfg = requireConfig(repo);
+      return { code: 0, out: { ok: true, ...describeTracker(makeTracker(repo, cfg)) } };
+    }
+
+    case 'tracker graph': {
+      const cfg = requireConfig(repo);
+      const g = buildGraph(makeTracker(repo, cfg), {
+        tickets: list(need(values, 'tickets')),
+        after: values.after,
+        ignoreEdges: values['ignore-edge'],
+      });
+      return { code: g.ok ? 0 : 1, out: { ...g, messages: g.problems.map(describeGraphProblem) } };
+    }
+
+    case 'tracker fetch': {
+      const cfg = requireConfig(repo);
+      const tracker = makeTracker(repo, cfg);
+      const runId = need(values, 'run-id');
+      const ticket = checkTicket(need(values, 'ticket'));
+      const r = fetchTicket(tracker, { project: tracker.project, iid: Number(ticket) }, ticketDir(repo, runId, ticket));
+      return { code: 0, out: { ok: true, json: r.json, markdown: r.markdown, title: r.ticket.title, url: r.ticket.url } };
+    }
+
+    case 'tracker label': {
+      const cfg = requireConfig(repo);
+      const tracker = makeTracker(repo, cfg);
+      const event = need(values, 'event') as LabelEvent;
+      if (!LABEL_EVENTS.includes(event)) throw new InflowError('bad_argument', `--event must be one of ${LABEL_EVENTS.join(', ')}`);
+      const ticket = checkTicket(need(values, 'ticket'));
+      const r = applyLabelEvent(tracker, cfg, { project: tracker.project, iid: Number(ticket) }, event);
+      if (!r.ok) throw new InflowError('label_failed', `label write failed after ${r.attempts} attempts: ${r.error}`, r);
+      return { code: 0, out: r };
+    }
+
+    case 'git start': {
+      const cfg = requireConfig(repo);
+      const r = await startTicket({
+        repo,
+        cfg,
+        runId: need(values, 'run-id'),
+        ticket: checkTicket(need(values, 'ticket')),
+        integrationBranch: need(values, 'integration-branch'),
+      });
+      return { code: 0, out: { ok: true, ...r } };
+    }
+
+    case 'git gate': {
+      const cfg = requireConfig(repo);
+      const gates = list(need(values, 'gates'));
+      const r = await runGates({
+        repo,
+        cfg,
+        runId: need(values, 'run-id'),
+        ticket: checkTicket(need(values, 'ticket')),
+        gates,
+        reuse: values.reuse ?? false,
+      });
+      return { code: 0, out: { ok: true, ...r } };
+    }
+
+    case 'git merge': {
+      const cfg = requireConfig(repo);
+      const r = await mergeTicket({
+        repo,
+        cfg,
+        runId: need(values, 'run-id'),
+        ticket: checkTicket(need(values, 'ticket')),
+        integrationBranch: need(values, 'integration-branch'),
+      });
+      return { code: 0, out: { ok: true, ...r } };
+    }
+
+    case 'git cleanup': {
+      const cfg = requireConfig(repo);
+      const r = await cleanupTicket({
+        repo,
+        cfg,
+        runId: need(values, 'run-id'),
+        ticket: checkTicket(need(values, 'ticket')),
+        integrationBranch: need(values, 'integration-branch'),
+        keepBranch: values['keep-branch'] ?? false,
+        force: values.force ?? false,
+      });
+      return { code: 0, out: { ok: true, ...r } };
+    }
+
+    case 'git reconcile': {
+      const cfg = requireConfig(repo);
+      const r = reconcile(repo, cfg, need(values, 'run-id'));
+      return { code: 0, out: { ok: true, ...r } };
+    }
+
+    default:
+      throw new InflowError('bad_argument', `unknown command "${command}"\n\n${USAGE}`);
+  }
+}
+
+try {
+  const { code, out } = await main(process.argv.slice(2));
+  process.stdout.write(typeof out === 'string' ? `${out}\n` : `${JSON.stringify(out, null, 2)}\n`);
+  process.exitCode = code;
+} catch (e) {
+  const error =
+    e instanceof InflowError
+      ? { kind: e.kind, message: e.message, details: e.details }
+      : { kind: e instanceof TypeError && /parseArgs|Unknown option/.test(String(e)) ? 'bad_argument' : 'internal', message: (e as Error).message };
+  process.stdout.write(`${JSON.stringify({ ok: false, error }, null, 2)}\n`);
+  process.exitCode = 1;
+}

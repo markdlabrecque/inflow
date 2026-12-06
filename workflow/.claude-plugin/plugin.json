@@ -1,6 +1,0 @@
-{
-  "name": "workflow",
-  "version": "0.1.0",
-  "description": "Runs a batch of tracker tickets through the stages in .claude/workflow.yaml, each in its own worktree, and merges them into the session's branch once their gates pass",
-  "types": "./types/index.d.ts"
-}
