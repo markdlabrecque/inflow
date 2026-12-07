@@ -19,6 +19,8 @@ export type Action =
    * and take the in-progress label off its ticket when no other bead of the ticket is in progress.
    */
   | { kind: 'drop'; iid: string; started: boolean; unlabel: string | null; detach: string[] }
+  /** Send an agent that ended its turn without reporting a reminder, which resumes it. */
+  | { kind: 'remind'; iid: string; stage: string | null; agentId: string; outcomes: string[] }
   /** Try to stop an agent the run no longer waits for. */
   | { kind: 'stop'; agentId: string };
 
@@ -409,6 +411,12 @@ export function schedule(s: RunState, now: number): Action[] {
     }
   }
 
+  for (const agentId of s.remindQueue ?? []) {
+    const t = findByAgent(s, agentId);
+    if (t) actions.push({ kind: 'remind', iid: t.iid, stage: t.step?.kind === 'agent' ? t.step.stage : null, agentId, outcomes: allowedOutcomes(s.config, t) });
+  }
+  s.remindQueue = [];
+
   for (const agentId of s.stopQueue ?? []) actions.push({ kind: 'stop', agentId });
   s.stopQueue = [];
 
@@ -443,8 +451,12 @@ export function recordReport(s: RunState, agentId: string, report: Report): stri
   return null;
 }
 
-/** The agent's turn ended. Route on its report, or retry once if it never reported. */
-export function onAgentFinished(s: RunState, agentId: string, now: number): void {
+/**
+ * The agent's turn ended. Route on its report. Without one, remind the same agent once, so it carries on with its work
+ * in context; if it still doesn't report, retry once with a fresh agent. `canRemind` false (its turn was cut short, or
+ * the reminder could not be sent) skips the reminder.
+ */
+export function onAgentFinished(s: RunState, agentId: string, now: number, canRemind = true): void {
   const t = findByAgent(s, agentId);
   if (!t) return;
   const step = t.step!;
@@ -455,13 +467,19 @@ export function onAgentFinished(s: RunState, agentId: string, now: number): void
   const stageName = step.kind === 'agent' ? step.stage : 'resolve_conflicts';
 
   if (!report) {
+    if (canRemind && step.remindedAgent !== agentId) {
+      step.remindedAgent = agentId;
+      (s.remindQueue ??= []).push(agentId);
+      log(t, now, 'agent', 'ended without reporting; reminded', { stage: stageName });
+      return;
+    }
     step.agentId = null;
     if (!step.nudged) {
       s.abandonedAgents.push(agentId);
       step.nudged = true;
       step.launched = false;
       step.agentId = null;
-      log(t, now, 'agent', 'ended without reporting; retrying once', { stage: stageName });
+      log(t, now, 'agent', 'ended without reporting; retrying once with a fresh agent', { stage: stageName });
       return;
     }
     return escalate(s, t, `the ${stageName} agent ended twice without calling the report tool`, now, 'agent');

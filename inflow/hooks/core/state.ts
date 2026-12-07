@@ -3,12 +3,15 @@ import type { Config } from '../../cli/src/config-types.ts';
 
 export type TicketStatus = 'waiting' | 'active' | 'escalated' | 'blocked' | 'merging' | 'merged' | 'dropped';
 
-/** What a ticket is doing right now. `launched` flips when the executor has started the work. */
+/**
+ * What a ticket is doing right now. `launched` flips when the executor has started the work. `remindedAgent` is the
+ * agent already reminded to report; `nudged` says a fresh agent took over from one that still didn't.
+ */
 export type Step =
   | { kind: 'starting'; launched: boolean }
-  | { kind: 'agent'; stage: string; visit: number; launched: boolean; agentId: string | null; nudged: boolean; startedAt: number | null }
+  | { kind: 'agent'; stage: string; visit: number; launched: boolean; agentId: string | null; nudged: boolean; remindedAgent?: string; startedAt: number | null }
   | { kind: 'gates'; stage: string; visit: number; launched: boolean; startedAt: number | null }
-  | { kind: 'resolve'; visit: number; launched: boolean; agentId: string | null; nudged: boolean; startedAt: number | null }
+  | { kind: 'resolve'; visit: number; launched: boolean; agentId: string | null; nudged: boolean; remindedAgent?: string; startedAt: number | null }
   /** Waiting for no-mistakes and the pull request (the pull_request stage). Its decisions are an agent step. */
   | { kind: 'pr'; visit: number; launched: boolean; startedAt: number | null }
   | { kind: 'merge'; launched: boolean }
@@ -139,6 +142,8 @@ export type RunState = {
   abandonedAgents: string[];
   /** Agents still running that the run stopped waiting for; the executor tries to stop each once. */
   stopQueue?: string[];
+  /** Agents that ended a turn without reporting, to be reminded. */
+  remindQueue?: string[];
   createdAt: number;
   completedAt: number | null;
 };

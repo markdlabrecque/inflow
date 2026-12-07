@@ -136,21 +136,52 @@ test('sending a ticket back to a stage it visited passes the summary as last fai
   assert.equal(t.lastFailure, '/h/a1.md');
 });
 
-test('an agent that never reports is retried once, then escalated', () => {
+test('an agent that never reports is reminded, retried once with a fresh agent, then escalated', () => {
   const s = run({ '1': [] });
   const t = s.tickets['1']!;
   m.goTo(s, t, 'implement', 0, 'scheduler');
   m.schedule(s, 0);
   m.onAgentSpawned(s, '1', 'a1');
   m.onAgentFinished(s, 'a1', 0);
+  assert.deepEqual(m.schedule(s, 0), [{ kind: 'remind', iid: '1', stage: 'implement', agentId: 'a1', outcomes: ['done', 'escalate'] }]);
+  assert.deepEqual(m.schedule(s, 0), [], 'reminded once');
+  m.onAgentFinished(s, 'a1', 0);
   const again = m.schedule(s, 0);
   assert.deepEqual(again, [{ kind: 'agent', iid: '1', stage: 'implement', visit: 1, nudge: true, model: 'sonnet' }]);
   assert.equal(t.visits.implement, 1, 'a retry is not a visit');
   m.onAgentSpawned(s, '1', 'a2');
   m.onAgentFinished(s, 'a2', 0);
+  assert.equal(m.schedule(s, 0)[0]?.kind, 'remind', 'the fresh agent gets its own reminder');
+  m.onAgentFinished(s, 'a2', 0);
   assert.equal(t.status, 'escalated');
   m.onAgentFinished(s, 'a1', 0);
   assert.equal(t.status, 'escalated', 'a late completion from an abandoned agent changes nothing');
+});
+
+test('a reminded agent that reports moves on; one that cannot be reminded is replaced at once', () => {
+  const s = run({ '1': [], '2': [] });
+  for (const iid of ['1', '2']) m.goTo(s, s.tickets[iid]!, 'implement', 0, 'scheduler');
+  m.schedule(s, 0);
+  m.onAgentSpawned(s, '1', 'a1');
+  m.onAgentSpawned(s, '2', 'b1');
+  m.onAgentFinished(s, 'a1', 0);
+  m.schedule(s, 0);
+  assert.equal(m.recordReport(s, 'a1', { outcome: 'done', summary: 'x', file: '/h/a1.md' }), null);
+  m.onAgentFinished(s, 'a1', 0);
+  assert.equal(s.tickets['1']!.stage, 'verify');
+  m.onAgentFinished(s, 'b1', 0, false);
+  const fresh = m.schedule(s, 0).find((a) => a.kind === 'agent');
+  assert.ok(fresh?.kind === 'agent' && fresh.iid === '2' && fresh.nudge);
+});
+
+test('a bead stopped before its reminder goes out sends none', () => {
+  const s = run({ '1': [] });
+  m.goTo(s, s.tickets['1']!, 'implement', 0, 'scheduler');
+  m.schedule(s, 0);
+  m.onAgentSpawned(s, '1', 'a1');
+  m.onAgentFinished(s, 'a1', 0);
+  m.onTimeout(s, '1', 'a1', 0);
+  assert.deepEqual(m.schedule(s, 0).map((a) => a.kind), ['stop']);
 });
 
 test('escalate outcome, timeouts and setup failures escalate', () => {

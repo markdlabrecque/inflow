@@ -5,7 +5,7 @@ import type { Config } from '../cli/src/config-types.ts';
 import * as m from './core/machine.ts';
 import { bump, closeBoard } from './board-state.ts';
 import { blockReason, completeText, escalationText, haltedText, personLines, type FinishOutcome } from './core/summary.ts';
-import { agentPrompt, agentTypeName, AGENT_SYSTEM_PROMPT, handoffDir, runDir, worktree } from './core/prompt.ts';
+import { agentPrompt, agentTypeName, AGENT_SYSTEM_PROMPT, handoffDir, reportReminder, runDir, worktree } from './core/prompt.ts';
 import type { Group } from './core/groups.ts';
 import type { RunState, Ticket, TicketStatus } from './core/state.ts';
 
@@ -354,6 +354,15 @@ async function stopAgent($: Engine, agentId: string): Promise<void> {
   }
 }
 
+/** Escalate the bead if this agent's turn runs past its stage's timeout. */
+function startTimer($: Engine, s: RunState, iid: string, stage: string | null, agentId: string): void {
+  const timeoutMs = stage === null ? s.config.resolveConflicts.timeoutMs : m.isPrStage(s.config, stage) ? m.prAgentSettings(s.config).timeoutMs : s.config.stages[stage]!.timeoutMs;
+  rt.timers[agentId] = $.clock.after(timeoutMs, () => {
+    delete rt.timers[agentId];
+    void mutate($, (st, now) => m.onTimeout(st, iid, agentId, now));
+  });
+}
+
 /** The text of the notice that something other than the run changed beads. */
 export function outsideNotice(changes: { id: string; change: string; fields?: string[] }[]): string {
   return [
@@ -462,15 +471,27 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
         });
         if (spawned.deny || !spawned.agentId) throw new Error(`the agent was not started: ${spawned.deny ?? 'no agent id'}`);
         const agentId = spawned.agentId;
-        const timeoutMs = a.stage === null ? s.config.resolveConflicts.timeoutMs : isPr ? m.prAgentSettings(s.config).timeoutMs : s.config.stages[a.stage]!.timeoutMs;
-        rt.timers[agentId] = $.clock.after(timeoutMs, () => {
-          delete rt.timers[agentId];
-          void mutate($, (st, now) => m.onTimeout(st, a.iid, agentId, now));
-        });
+        startTimer($, s, a.iid, a.stage, agentId);
         await mutate($, (st) => {
           m.onAgentSpawned(st, a.iid, agentId);
           if (st.tickets[a.iid]!.guidance) st.tickets[a.iid]!.guidance = null;
         });
+        return;
+      }
+
+      case 'remind': {
+        // The resumed turn gets the stage's timeout again. Set before the send: the turn may end before it resolves.
+        startTimer($, s, a.iid, a.stage, a.agentId);
+        let sent = false;
+        try {
+          sent = (await $.session.send({ to: { agentId: a.agentId }, text: reportReminder(a.outcomes) })).isDelivered;
+        } catch {
+          // Not sent.
+        }
+        if (sent) return;
+        rt.timers[a.agentId]?.cancel();
+        delete rt.timers[a.agentId];
+        await mutate($, (st, now) => m.onAgentFinished(st, a.agentId, now, false));
         return;
       }
 
