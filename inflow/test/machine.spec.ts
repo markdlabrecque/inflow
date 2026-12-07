@@ -200,6 +200,18 @@ test('merge conflicts go to resolve_conflicts, then back to merge; gate failures
   assert.equal(t2.lastFailure, '/g');
 });
 
+test('a gate failure at merge clears gatesPassed even when on_gate_fail is not implement', () => {
+  const s = run({ '1': [] });
+  s.config.merge.onGateFail = 'review';
+  const t = s.tickets['1']!;
+  m.goTo(s, t, 'merge', 0, 'agent');
+  t.gatesPassed = { gates: ['test'], commit: 'c1' };
+  m.schedule(s, 0);
+  m.onMergeFinished(s, '1', { status: 'gate_failed', failure: { gate: 'test', reason: 'exit_code', log: '/g' } }, 0);
+  assert.equal(t.stage, 'review');
+  assert.equal(t.gatesPassed, null);
+});
+
 test('resume relaunches process steps but not running agents', () => {
   const s = run({ '1': [], '2': [] });
   m.goTo(s, s.tickets['1']!, 'verify', 0, 'agent');

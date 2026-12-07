@@ -380,6 +380,7 @@ export function onMergeFinished(s: RunState, iid: string, r: MergeResult, now: n
   }
   if (r.status === 'conflict') return enterResolve(s, t, now, r.files);
   t.lastFailure = r.failure.log;
+  t.gatesPassed = null;
   log(t, now, 'merge', 'gate failed at merge', { detail: failureDetail(r.failure) });
   const target = s.config.merge.onGateFail;
   if (!target) return escalate(s, t, `${failedNames(r.failure)} failed at merge and merge.on_gate_fail is not set`, now, 'merge');
