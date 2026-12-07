@@ -178,7 +178,7 @@ export const register: Register = (on) => {
         type: 'object',
         properties: {
           outcome: { type: 'string', description: 'One of the outcomes listed in your task, or "escalate".' },
-          summary: { type: 'string', description: 'One paragraph: what you did, what you found, and anything the next stage must know.' },
+          summary: { type: 'string', description: 'What you did, what you found, and anything the next stage must know. Saved as the note for later stages.' },
         },
         required: ['outcome', 'summary'],
       },

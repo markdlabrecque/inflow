@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { parse } from 'yaml';
 import { validateConfig } from '../cli/src/config.ts';
 import * as m from '../hooks/core/machine.ts';
-import { agentPrompt, beadGates } from '../hooks/core/prompt.ts';
+import { AGENT_SYSTEM_PROMPT, agentPrompt, beadGates } from '../hooks/core/prompt.ts';
 import { newTicket, type RunState } from '../hooks/core/state.ts';
 
 const YAML = `version: 1
@@ -226,6 +226,17 @@ test('agent prompt includes mission, failure, outcomes and nudge', () => {
   assert.match(p, /previous attempt/);
   const r = agentPrompt({ s, t, stage: null, visit: 1, outcomes: ['done', 'escalate'], handoffFiles: [], nudge: false });
   assert.match(r, /merge conflicts with main/);
+});
+
+test('agents are told the report summary is the note, not a handoff folder to write', () => {
+  assert.doesNotMatch(AGENT_SYSTEM_PROMPT, /write .*handoff/i);
+  assert.match(AGENT_SYSTEM_PROMPT, /report summary is saved as the note for later stages/);
+  assert.doesNotMatch(AGENT_SYSTEM_PROMPT, /one-paragraph/);
+  const s = run({ '1': [] });
+  const t = s.tickets['1']!;
+  const p = agentPrompt({ s, t, stage: 'implement', visit: 1, outcomes: ['done'], handoffFiles: ['/h/plan-1.md'], nudge: false });
+  assert.doesNotMatch(p, /Handoff folder/);
+  assert.match(p, /Notes from earlier stages:\n- \/h\/plan-1\.md/);
 });
 
 test('several failed gates count as one attempt and name every gate', () => {

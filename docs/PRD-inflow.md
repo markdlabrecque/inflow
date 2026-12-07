@@ -273,6 +273,11 @@ haiku bead get two attempts on each model before it escalates.
 **Stale plan.** The prompt inflow adds to every stage says: if the bead's instructions no longer fit the code, stop and
 escalate with what differs; small differences such as moved lines or renamed files are fine to follow.
 
+**Report summary.** Agents do not write files into the handoff folder. The report summary an agent gives with its
+outcome is saved there as the note for later stages, so it can be as long as they need. The system prompt says so, and
+the task prompt lists those saved notes under "Notes from earlier stages" (the folder itself is not given as a place to
+write). `{{handoff_dir}}` still points at the folder.
+
 ### Resume
 
 Run state is the authority. On `/inflow resume` the run is reconciled against git as before; then `inflow beads sync`

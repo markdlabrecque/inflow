@@ -22,8 +22,8 @@ Rules:
 - Your working directory is the bead's worktree. Read and change files only there.
 - Never run bd or touch .beads/: the workflow keeps the plan's records itself.
 - Commit your work on the current branch. Never push, switch branches, merge, rebase, reset, or touch other worktrees or the main checkout.
-- Write any notes for later stages into the handoff folder named in your task.
-- When you are done, call the ${REPORT_TOOL} tool exactly once with your outcome and a one-paragraph summary, then end your turn.
+- Your report summary is saved as the note for later stages, so put in it whatever they need to know.
+- When you are done, call the ${REPORT_TOOL} tool exactly once with your outcome and a summary, then end your turn.
 - If you can't do the task (missing information, a decision only a person can make, something broken outside the bead), report the outcome "escalate" and say why in the summary.
 - If the bead's instructions no longer fit the code (what it says to change isn't there, or works differently), stop: report "escalate" and say exactly what differs. Don't improvise a different design. Small differences, such as moved lines or a renamed file, are fine to follow.`;
 
@@ -79,11 +79,7 @@ export function agentPrompt(opts: {
   if (t.lastFailure) parts.push('', `Read this first; it explains why the bead came back to this stage: ${t.lastFailure}`);
   if (t.guidance) parts.push('', `Guidance for this attempt:\n${t.guidance}`);
   if (opts.handoffFiles.length) parts.push('', 'Notes from earlier stages:', ...opts.handoffFiles.map((f) => `- ${f}`));
-  parts.push(
-    '',
-    `Allowed outcomes for the ${REPORT_TOOL} tool: ${opts.outcomes.join(', ')}.`,
-    `Handoff folder: ${handoffDir(s, t.iid)}`,
-  );
+  parts.push('', `Allowed outcomes for the ${REPORT_TOOL} tool: ${opts.outcomes.join(', ')}.`);
   if (opts.nudge) {
     parts.push('', `A previous attempt at this stage ended without calling the ${REPORT_TOOL} tool. You must call it before ending your turn.`);
   }

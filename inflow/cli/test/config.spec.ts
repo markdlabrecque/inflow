@@ -20,14 +20,14 @@ start: plan
 stages:
   plan:
     mission: |
-      Read {{bead_file}}. Write an implementation plan to {{handoff_dir}}/plan.md.
+      Read {{bead_file}}. Write an implementation plan into your report summary.
     model: opus
     effort: high
     tools: [Read, Grep, Glob, Write]
     next: implement
   implement:
     mission: |
-      Implement the plan in {{handoff_dir}}/plan.md. Commit on {{branch}}.
+      Implement the plan from the notes of earlier stages. Commit on {{branch}}.
       If {{last_failure}} is set, fix what it describes first.
     tools: [Read, Grep, Glob, Edit, Write, Bash]
     next: verify
