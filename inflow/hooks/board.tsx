@@ -39,13 +39,13 @@ async function toggle($: Engine, iid: string): Promise<void> {
   $.ui.invalidate('ui.render');
 }
 
-/** Line 2 of a bead's row: what it is doing, waiting for, or how it ended. */
 /** Why a bead is blocked: the detail of its last 'blocked' history entry, if any. */
 function blockReason(t: Ticket): string | undefined {
   for (let i = t.history.length - 1; i >= 0; i--) if (t.history[i]!.event === 'blocked') return t.history[i]!.detail;
   return undefined;
 }
 
+/** Line 2 of a bead's row: what it is doing, waiting for, or how it ended. */
 function detail(s: RunState, t: Ticket): string {
   if (t.status === 'waiting') return m.waitingFor(s, t);
   if (t.status === 'merged') return `merged as ${t.mergeCommit?.slice(0, 10) ?? ''}`;

@@ -701,11 +701,47 @@ test('with 24 beads in a 40-column pane no row label is longer than the pane', a
     expect(label.length > 0).toBe(true)
     expect(label.length <= 40).toBe(true)
   }
-  for (const t of await ui.findAll({ type: 'Text', text: /^dropped: / })) {
+  const droppedRows = await ui.findAll({ type: 'Text', text: /^dropped: / })
+  expect(droppedRows.length).toBe(6)
+  for (const t of droppedRows) {
     expect(t.text.includes('\n')).toBe(false)
     expect(t.text.length <= 38).toBe(true)
   }
   expect(await ui.find({ type: 'Text', text: /^Completed \(6, 6 dropped\)$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('after the run ends the board keeps its final state until the next preview', async ($: any, on: any) => {
+  const h = engine(on)
+  const saved = savedRun()
+  saved.tickets['app-2'] = { ...saved.tickets['app-2'], status: 'merged', mergeCommit: 'c0' } as any
+  saved.tickets['app-1']!.dependsOn = []
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
+  await $.session.start(start())
+  const ui = await $.ui.mount(PANE('terminal'))
+  await ui.press({ key: 'resume' })
+  await settle()
+  await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'Done.', agentId: 'ag-1' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
+  await settle()
+  expect(JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!).status).toBe('complete')
+
+  // The finished run stays on the board, every bead in Completed.
+  expect(await ui.find({ type: 'Text', text: /^Run r1 into main: complete$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^In progress \(0\)$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Queued \(0\)$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Completed \(2\)$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^merged as c1$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^No workflow run/ })).toBeUndefined()
+
+  // The next preview replaces it.
+  await preview($)
+  await settle()
+  expect(await ui.find({ type: 'Text', text: /^Run r1 into main/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^Preview: plan app-e1, 2 bead\(s\) into main$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Queued \(2\)$/ })).toBeDefined()
+  expect(await ui.find({ key: 'start' })).toBeDefined()
   await ui.unmount()
 })
 

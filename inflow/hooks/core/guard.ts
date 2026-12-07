@@ -477,7 +477,12 @@ function readings(command: string): Command[][] {
   let found: Simple[][];
   try {
     scanShell(command, scan);
-    const unread = scan.unclear || scan.out.some((c) => !c.known && mayRunText(c, line));
+    // A shell whose text was all read leaves quoted text harmless only if nothing else runs a
+    // script the line may have written: `echo "..." > s.sh; bash -c "npm test"; ./s.sh`.
+    const unread =
+      scan.unclear ||
+      scan.out.some((c) => !c.known && mayRunText(c, line)) ||
+      (scan.out.some((c) => c.known) && scan.out.some(mayRunScript));
     found = unread ? [scan.out, splitLoosely(command)] : [scan.out];
   } catch {
     found = [splitLoosely(command)];

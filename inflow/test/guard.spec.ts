@@ -264,6 +264,9 @@ test('quoted text beside a shell is allowed only when all the text the shell run
     `bash -c $'echo "\\x22; git merge main; echo \\x22"'`,
     `bash -c "python3 -c 'import os; os.system(\\"true; git merge main\\")'"`,
     `bash -c "echo 'x"; echo "a; git merge main"`,
+    // A script written and run beside a shell whose text was all read.
+    `printf '%s\\n' 'echo x | tee out' > /tmp/s.sh && chmod +x /tmp/s.sh && /tmp/s.sh; bash -c "npm test"`,
+    `bash -c "npm test"; echo 'echo x | tee out' > /tmp/s.sh; nohup /tmp/s.sh`,
   ]);
 });
 
