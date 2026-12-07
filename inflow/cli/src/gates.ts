@@ -13,7 +13,8 @@ export type GateRunResult = {
   status: 'pass' | 'fail';
   tree: string;
   results: { gate: string; status: 'pass' | 'fail'; reused: boolean; log: string | null; exitCode: number | null }[];
-  failure: { gate: string | null; reason: string; log: string } | null;
+  /** The first failure's gate, reason and log. failed names every gate that failed; log is a combined log when several did. */
+  failure: { gate: string | null; reason: string; log: string; failed: string[] } | null;
 };
 
 const recordsFile = (repo: string, runId: string, ticket: string) => join(beadDir(repo, runId, ticket), 'gates.json');
@@ -39,9 +40,11 @@ function nextLogPath(dir: string, gate: string): string {
 }
 
 /**
- * Run gates in the ticket worktree, in order, stopping at the first failure. Gates only run on
- * committed content: uncommitted changes to tracked files, an unfinished merge, or a gate that changes
- * tracked files or HEAD all fail. Untracked files are ignored because they are not part of the merge.
+ * Run gates in the ticket worktree, in order. A gate that exits non-zero or times out does not
+ * stop the run: every gate runs, so one visit reports all failures. The result's failure is the first one's
+ * gate and reason; with several failures its log is a combined log (each gate, reason, full log path and the
+ * last lines). Gates only run on committed content: uncommitted changes to tracked files, an unfinished
+ * merge, or a gate that changes tracked files or HEAD stop the run at once and fail. Untracked files are ignored because they are not part of the merge.
  * With reuse, a gate that already passed on the same tree is not run again.
  */
 export async function runGates(opts: {
@@ -61,7 +64,7 @@ export async function runGates(opts: {
   const failWith = (gate: string | null, reason: string, detail: string, tree: string): GateRunResult => {
     const log = nextLogPath(dir, gate ?? 'precheck');
     writeFileSync(log, `${reason}\n${detail}\n`);
-    return { status: 'fail', tree, results, failure: { gate, reason, log } };
+    return { status: 'fail', tree, results, failure: { gate, reason, log, failed: gate ? [gate] : [] } };
   };
 
   if (mergeInProgress(worktree)) return failWith(null, 'unfinished_merge', 'The worktree has an unfinished merge.', '');
@@ -70,6 +73,7 @@ export async function runGates(opts: {
   const tree = headTree(worktree);
   const records = opts.reuse ? readGateRecords(repo, runId, ticket) : [];
 
+  const failures: { gate: string; reason: string; log: string }[] = [];
   for (const name of opts.gates) {
     if (opts.reuse && hasPass(records, name, tree)) {
       results.push({ gate: name, status: 'pass', reused: true, log: null, exitCode: null });
@@ -88,17 +92,24 @@ export async function runGates(opts: {
     if (after.length || treeAfter !== tree) {
       results.push({ gate: name, status: 'fail', reused: false, log, exitCode: r.code });
       appendRecord(repo, runId, ticket, { gate: name, tree, passed: false, at: new Date().toISOString(), log, exitCode: r.code });
-      return {
-        status: 'fail',
-        tree,
-        results,
-        failure: { gate: name, reason: 'gate_modified_worktree', log },
-      };
+      failures.push({ gate: name, reason: 'gate_modified_worktree', log });
+      break;
     }
     const passed = r.code === 0;
     appendRecord(repo, runId, ticket, { gate: name, tree, passed, at: new Date().toISOString(), log, exitCode: r.code });
     results.push({ gate: name, status: passed ? 'pass' : 'fail', reused: false, log, exitCode: r.code });
-    if (!passed) return { status: 'fail', tree, results, failure: { gate: name, reason: r.timedOut ? 'timeout' : 'exit_code', log } };
+    if (!passed) failures.push({ gate: name, reason: r.timedOut ? 'timeout' : 'exit_code', log });
   }
-  return { status: 'pass', tree, results, failure: null };
+  if (!failures.length) return { status: 'pass', tree, results, failure: null };
+  const first = failures[0]!;
+  const failed = failures.map((f) => f.gate);
+  if (failures.length === 1) return { status: 'fail', tree, results, failure: { ...first, failed } };
+  const combined = nextLogPath(dir, 'failed');
+  const sections = failures.map((f) => {
+    const lines = readFileSync(f.log, 'utf8').split('\n');
+    if (lines.at(-1) === '') lines.pop();
+    return `== ${f.gate}: ${f.reason}\nFull log: ${f.log}\n${lines.slice(-40).join('\n')}\n`;
+  });
+  writeFileSync(combined, `${failures.length} gates failed: ${failed.join(', ')}\n\n${sections.join('\n')}`);
+  return { status: 'fail', tree, results, failure: { gate: first.gate, reason: first.reason, log: combined, failed } };
 }

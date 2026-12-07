@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { parse } from 'yaml';
 import { validateConfig } from '../cli/src/config.ts';
 import * as m from '../hooks/core/machine.ts';
-import { agentPrompt } from '../hooks/core/prompt.ts';
+import { agentPrompt, beadGates } from '../hooks/core/prompt.ts';
 import { newTicket, type RunState } from '../hooks/core/state.ts';
 
 const YAML = `version: 1
@@ -226,4 +226,29 @@ test('agent prompt includes mission, failure, outcomes and nudge', () => {
   assert.match(p, /previous attempt/);
   const r = agentPrompt({ s, t, stage: null, visit: 1, outcomes: ['done', 'escalate'], handoffFiles: [], nudge: false });
   assert.match(r, /merge conflicts with main/);
+});
+
+test('several failed gates count as one attempt and name every gate', () => {
+  const s = run({ '1': [] });
+  const t = s.tickets['1']!;
+  m.goTo(s, t, 'verify', 0, 'agent');
+  m.schedule(s, 0);
+  m.onGatesFinished(s, '1', { status: 'fail', failure: { gate: 'test', reason: 'exit_code', log: '/log/all', failed: ['test', 'lint'] } }, 0);
+  assert.equal(t.stage, 'implement');
+  assert.equal(t.lastFailure, '/log/all');
+  assert.equal(t.visits.verify, 1);
+  assert.ok(t.history.some((h) => /test, lint/.test(h.detail ?? '')));
+});
+
+test('implement prompt lists the gates; none means no section', () => {
+  const s = run({ '1': [] });
+  const t = s.tickets['1']!;
+  const args = { s, t, stage: 'implement', visit: 1, outcomes: ['done'], handoffFiles: [], nudge: false };
+  assert.deepEqual(beadGates(s.config), [{ name: 'test', run: 'true' }]);
+  assert.match(agentPrompt(args), /- test: true/);
+  assert.doesNotMatch(agentPrompt({ ...args, stage: 'review' }), /- test: true/);
+  s.config.gates = {};
+  s.config.merge.requiredGates = [];
+  (s.config.stages.verify as { gates: string[] }).gates = [];
+  assert.doesNotMatch(agentPrompt(args), /Gates this bead/);
 });

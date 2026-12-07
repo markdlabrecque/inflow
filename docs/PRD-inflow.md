@@ -240,6 +240,14 @@ changes nothing.
   closed, it keeps blocking its dependents in beads. `--dependents=detach` removes the edges in beads too, with a note.
   The in-progress label comes off its ticket unless another bead of that ticket is in progress.
 
+**Gate runs.** A gate run (a verify visit, or the gates at merge) runs every gate, not just up to the first failure. One
+visit that fails several gates counts as one failed attempt, and the next implement visit gets one combined log: each
+failed gate, its reason, its full log path and the last 40 lines. A gate that changes tracked files or HEAD, uncommitted
+changes and an unfinished merge still stop the run at once. Gates that already passed on the same tree are not re-run.
+The prompt inflow adds to the `implement` stage lists the bead's gates and their commands (gates in gate stages and
+`merge.required_gates`, in config order, without duplicates) and asks the agent to run them and fix failures before
+reporting done. With no gates the section is left out.
+
 ### Mission variables
 
 `{{bead.id}}`, `{{bead.title}}`, `{{bead.url}}` (ticket link, may be empty), `{{bead_file}}`, `{{handoff_dir}}`,
