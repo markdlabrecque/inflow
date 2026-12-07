@@ -6,7 +6,7 @@ import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { droppedLines, readTickets, updateTicket } from '../src/plan/tickets.ts';
-import { checkShape, writePlan, type PlanFile } from '../src/plan/write.ts';
+import { checkShape, checkTickets, writePlan, type PlanFile } from '../src/plan/write.ts';
 import { FakeTracker } from '../src/tracker/fake.ts';
 import { fakeTracker, makeRepo } from './helpers.ts';
 
@@ -66,18 +66,43 @@ test('a refused ticket update stops the whole plan before any beads exist', () =
   const { repo, tracker } = setup();
   const plan: PlanFile = {
     title: 'Blocks',
-    tickets: [{ ref: '#1', update: 'refused' }, { ref: '#2', update: 'none' }],
+    tickets: [{ ref: '#1', update: 'refused', gaps: ['no acceptance criteria'] }, { ref: '#2', update: 'none', gaps: [] }],
     beads: [bead('reg', { ticket: '#1' }), bead('data', { ticket: '#2', deps: [{ key: 'reg', reason: 'rows need the types' }] })],
   };
   assert.throws(() => writePlan(repo, plan, { tracker }), (e: any) => e.kind === 'plan_refused' && /#1: permission refused/.test(e.message) && /run \/inflow:plan again/.test(e.message));
   assert.equal(existsSync(join(repo, '.beads')), false);
 });
 
+test('a ticket with gaps and update none is refused, and nothing is written', () => {
+  const { repo, tracker } = setup();
+  const plan: PlanFile = { title: 't', tickets: [{ ref: '#1', update: 'none', gaps: ['no acceptance criteria', 'scope unclear'] }], beads: [bead('a', { ticket: '#1' })] };
+  assert.throws(() => writePlan(repo, plan, { tracker }), (e: any) => e.kind === 'plan_refused' && /#1 has gaps/.test(e.message) && /no acceptance criteria; scope unclear/.test(e.message) && /run \/inflow:plan again/.test(e.message));
+  assert.equal(existsSync(join(repo, '.beads')), false);
+});
+
+test('updated with gaps passes the ticket check', () => {
+  const { repo } = setup();
+  const tracker = new FakeTracker(fakeTracker({ issues }));
+  readTickets(repo, tracker, ['1']);
+  updateTicket(repo, tracker, '1', 'Register the new blocks.\n\n## Acceptance\n- hero block');
+  const plan: PlanFile = { title: 't', tickets: [{ ref: '#1', update: 'updated', gaps: ['no acceptance criteria'] }], beads: [bead('a', { ticket: '#1' })] };
+  assert.deepEqual(checkTickets(repo, tracker, plan).problems, []);
+});
+
+test('a missing or malformed gaps list is refused', () => {
+  const { repo, tracker } = setup();
+  for (const gaps of [undefined, 'none', [''], [3]]) {
+    const plan = { title: 't', tickets: [{ ref: '#1', update: 'none', gaps }], beads: [bead('a', { ticket: '#1' })] } as unknown as PlanFile;
+    assert.throws(() => writePlan(repo, plan, { tracker }), /#1: gaps is required/);
+  }
+  assert.equal(existsSync(join(repo, '.beads')), false);
+});
+
 test('a failed update, or one claimed but never made through inflow, refuses too', () => {
   const { repo, tracker } = setup();
-  const failed: PlanFile = { title: 't', tickets: [{ ref: '#1', update: 'failed' }], beads: [bead('a', { ticket: '#1' })] };
+  const failed: PlanFile = { title: 't', tickets: [{ ref: '#1', update: 'failed', gaps: ['no acceptance criteria'] }], beads: [bead('a', { ticket: '#1' })] };
   assert.throws(() => writePlan(repo, failed, { tracker }), /#1: update failed/);
-  const claimed: PlanFile = { title: 't', tickets: [{ ref: '#1', update: 'updated' }], beads: [bead('a', { ticket: '#1' })] };
+  const claimed: PlanFile = { title: 't', tickets: [{ ref: '#1', update: 'updated', gaps: ['no acceptance criteria'] }], beads: [bead('a', { ticket: '#1' })] };
   assert.throws(() => writePlan(repo, claimed, { tracker }), /no record of updating it/);
   assert.equal(existsSync(join(repo, '.beads')), false);
 });
@@ -85,14 +110,14 @@ test('a failed update, or one claimed but never made through inflow, refuses too
 test('a ticket edited after it was read refuses the plan', () => {
   const { repo } = setup();
   const file = fakeTracker({ issues: { ...issues, 'group/app#1': { title: 'Register block types', description: 'Someone rewrote it.' } } });
-  const plan: PlanFile = { title: 't', tickets: [{ ref: '#1', update: 'none' }], beads: [bead('a', { ticket: '#1' })] };
+  const plan: PlanFile = { title: 't', tickets: [{ ref: '#1', update: 'none', gaps: [] }], beads: [bead('a', { ticket: '#1' })] };
   assert.throws(() => writePlan(repo, plan, { tracker: new FakeTracker(file) }), /changed since it was read/);
 });
 
 test('a closed ticket, or a bead naming a ticket the plan does not list, is refused', () => {
   const { repo, tracker } = setup();
   readTickets(repo, tracker, ['9']);
-  const plan: PlanFile = { title: 't', tickets: [{ ref: '#9', update: 'none' }], beads: [bead('a', { ticket: '#9' }), bead('b', { ticket: '#2' })] };
+  const plan: PlanFile = { title: 't', tickets: [{ ref: '#9', update: 'none', gaps: [] }], beads: [bead('a', { ticket: '#9' }), bead('b', { ticket: '#2' })] };
   assert.throws(() => writePlan(repo, plan, { tracker }), (e: any) => /group\/app#9 is closed/.test(e.message) && /names group\/app#2, which is not in the plan's tickets/.test(e.message));
 });
 
