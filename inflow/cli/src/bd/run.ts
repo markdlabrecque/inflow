@@ -27,6 +27,10 @@ export function bdEnv(dataDir: string, beads: string, base: NodeJS.ProcessEnv = 
   env[`GIT_CONFIG_VALUE_${n}`] = 'maintainer';
   env.BEADS_DIR = beads;
   env.BD_NO_DEP_TYPE_WARNING = '1';
+  // Every inflow write is made as one actor, the one that holds the claims, so a run can release its own
+  // claim (a dropped bead) without --force. bd refuses to reassign a claim another actor holds.
+  env.BEADS_ACTOR = 'inflow';
+  env.BD_ACTOR = 'inflow';
   delete env.BD_LAST_TOUCHED_FALLBACK;
   return env;
 }

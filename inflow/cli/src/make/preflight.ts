@@ -72,7 +72,8 @@ function pickPlan(bd: BdRunner, epic: string | undefined, r: MakePreflight): Pla
   const open = listPlans(bd)
     .filter((e) => e.status !== 'closed')
     .map((e) => loadPlan(bd, e.id))
-    .filter((p) => p.beads.some((b) => b.status !== 'closed' && !b.labels.includes(DROPPED_LABEL)));
+    // Dropped beads count as open work here, so the person hears which beads were left out and why.
+    .filter((p) => p.beads.some((b) => b.status !== 'closed'));
   if (!open.length) {
     r.problems.push(`There is no plan with open work in this repository. ${PLAN_FIRST}`);
     r.next = 'plan';

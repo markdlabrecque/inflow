@@ -69,7 +69,13 @@ export function dropBead(repo: string, id: string, reason: string): { id: string
 export function detachBead(repo: string, dependent: string, blocker: string, reason: string): { dependent: string; blocker: string } {
   const bd = bdRunner(repo);
   bd.raw(['dep', 'remove', checkBead(dependent), checkBead(blocker)]);
-  bd.json(['update', dependent, `--append-notes=No longer waits for ${blocker}: ${reason}`]);
+  // Keep the plan's own record of the edge in line with beads. The plan then differs from what was approved,
+  // so the next /inflow:make asks for it to be reviewed and approved again.
+  const raw: any = bd.json<any[]>(['show', dependent])[0] ?? {};
+  const meta = raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {};
+  const blockerKey = toBead(bd.json<any[]>(['show', blocker])[0]).meta.key;
+  const inflow = { ...(meta.inflow ?? {}), deps: ((meta.inflow?.deps ?? []) as any[]).filter((d) => d.key !== blockerKey) };
+  bd.json(['update', dependent, `--metadata=${JSON.stringify({ ...meta, inflow })}`, `--append-notes=No longer waits for ${blocker}: ${reason}`]);
   return { dependent, blocker };
 }
 

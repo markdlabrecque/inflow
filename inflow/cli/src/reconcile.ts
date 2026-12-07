@@ -10,7 +10,7 @@ export type RunState = {
   runId: string;
   integration: { root: string; branch: string; startHead: string; lastMergeHead?: string | null };
   /** The mod writes `status`; `state` is accepted from older files. */
-  tickets: Record<string, { status?: string; state?: string }>;
+  tickets: Record<string, { status?: string; state?: string; step?: { kind?: string } | null }>;
 };
 
 /** Bead states that own a branch and a worktree. */
@@ -44,6 +44,9 @@ export function reconcile(repo: string, cfg: Config, runId: string): ReconcileRe
   for (const [ticket, t] of Object.entries(state.tickets)) {
     const status = t.status ?? t.state ?? '';
     if (!LIVE.includes(status)) continue;
+    // Still starting: the session may have died before the branch and worktree were made. Resume relaunches the
+    // start, which makes them (or adopts them if they exist), so their absence is expected here.
+    if (t.step?.kind === 'starting') continue;
     const b = branchName(cfg, runId, ticket);
     const w = worktreePath(repo, cfg, runId, ticket);
     if (!branchExists(repo, b)) problems.push(`${ticket} is ${status} but its branch ${b} is missing`);
