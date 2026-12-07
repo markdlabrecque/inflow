@@ -32,7 +32,7 @@ bead's position in the plan file is saved with it.
 - `<main worktree>/.beads/`: the beads database, excluded through `.git/info/exclude`.
 - `<git common dir>/inflow/`: `tickets.json` (what plan read and wrote on each ticket) and `active-run.json`.
 - `.claude/inflow-runs/<run-id>/<bead>/`: `bead.json`, `bead.md`, `gates.json` (gate records by tree hash),
-  `gates/<gate>-<n>.log`, `setup.log`, `teardown.log`, and the mod's `state.json`. Worktrees go under `worktree.root`.
+  `gates/<gate>-<n>.log` (plus `gates/failed-<n>.log`, the combined log when several gates fail in one run), `setup.log`, `teardown.log`, and the mod's `state.json`. Worktrees go under `worktree.root`.
   Both folders should be gitignored; `inflow check` warns if not.
 
 ## Tests

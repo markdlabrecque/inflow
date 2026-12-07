@@ -45,7 +45,7 @@ dropped bead goes back to open with the `inflow:dropped` label, so whatever depe
 ## Implementer model
 
 Each bead names a model (`haiku`, `sonnet` or `opus`) for the `implement` stage. `stages.implement.model` in
-`inflow.yaml`, if set, overrides every bead's. After two failed attempts (gates failed, or review asked for changes)
+`inflow.yaml`, if set, overrides every bead's. After two failed attempts (gates failed, or review asked for changes; one run that fails several gates is one attempt)
 the next attempt steps up a model; the board shows step-ups.
 
 ## Commands

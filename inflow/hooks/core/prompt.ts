@@ -42,6 +42,13 @@ export function missionVars(s: RunState, t: Ticket, visit: number): Record<strin
   };
 }
 
+/** The gates a bead must pass: those in gate stages and merge.required_gates, in config order, once each. */
+export function beadGates(cfg: Config): { name: string; run: string }[] {
+  const wanted = new Set<string>(cfg.merge.requiredGates);
+  for (const stage of Object.values(cfg.stages)) if (stage.kind === 'gate') for (const g of stage.gates) wanted.add(g);
+  return Object.values(cfg.gates).filter((g) => wanted.has(g.name)).map((g) => ({ name: g.name, run: g.run }));
+}
+
 /** The task prompt for one agent visit. stage null is the built-in resolve_conflicts stage. */
 export function agentPrompt(opts: {
   s: RunState;
@@ -61,6 +68,14 @@ export function agentPrompt(opts: {
     '',
     renderTemplate(template, missionVars(s, t, visit)).trim(),
   ];
+  const gates = stage === 'implement' ? beadGates(cfg) : [];
+  if (gates.length) {
+    parts.push(
+      '',
+      'Gates this bead must pass before it can merge. Run each from the worktree root and fix what fails before you report done:',
+      ...gates.map((g) => `- ${g.name}: ${g.run}`),
+    );
+  }
   if (t.lastFailure) parts.push('', `Read this first; it explains why the bead came back to this stage: ${t.lastFailure}`);
   if (t.guidance) parts.push('', `Guidance for this attempt:\n${t.guidance}`);
   if (opts.handoffFiles.length) parts.push('', 'Notes from earlier stages:', ...opts.handoffFiles.map((f) => `- ${f}`));
