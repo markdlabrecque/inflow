@@ -12,41 +12,45 @@ const CONFIG = {
   gates: { test: { name: 'test', run: 'true', timeoutMs: 600_000 } },
   start: 'implement',
   stages: {
-    implement: { kind: 'agent', name: 'implement', mission: 'Do {{ticket.ref}} in {{worktree}}', model: 'opus', effort: 'high', tools: ['Read', 'Edit'], timeoutMs: 1_800_000, maxVisits: 5, onExhausted: 'escalate', next: 'verify', outcomes: null },
+    // No model set: each bead's own model applies to implement.
+    implement: { kind: 'agent', name: 'implement', mission: 'Do {{bead.id}} in {{worktree}}', model: 'sonnet', modelSet: false, effort: 'high', tools: ['Read', 'Edit'], timeoutMs: 1_800_000, maxVisits: 5, onExhausted: 'escalate', next: 'verify', outcomes: null },
     verify: { kind: 'gate', name: 'verify', gates: ['test'], outcomes: { pass: 'merge', fail: 'implement' }, timeoutMs: 1_800_000, maxVisits: 3, onExhausted: 'escalate' },
   },
-  merge: { requiredGates: ['test'], onGateFail: 'implement', message: 'Merge {{ticket.ref}}' },
+  merge: { requiredGates: ['test'], onGateFail: 'implement', message: 'Merge {{bead.id}}' },
   resolveConflicts: { model: 'sonnet', effort: 'high', mission: 'Resolve', timeoutMs: 1_800_000, maxVisits: 2 },
 }
 
+/** What `inflow make preflight` prints for an approved plan of two beads, app-2 after app-1. */
 const PREFLIGHT = {
   ok: true,
+  next: null,
   problems: [],
   warnings: [],
   integration: { root: '/repo', branch: 'main', head: 'h0' },
-  tracker: { provider: 'gitlab', host: 'git.example.test', project: 'group/app' },
-  graph: {
-    ok: true,
-    tickets: [
-      { key: 'group/app#1', ref: '#1', iid: 1, title: 'One', url: 'u1', dependsOn: [] },
-      { key: 'group/app#2', ref: '#2', iid: 2, title: 'Two', url: 'u2', dependsOn: [{ key: 'group/app#1', ref: '#1', sources: ['description'] }] },
-    ],
-    ready: ['group/app#1'],
-    satisfied: [],
-    problems: [],
-    warnings: [],
-  },
+  epic: { id: 'app-e1', title: 'Blocks' },
+  beads: [
+    { id: 'app-1', title: 'One', dependsOn: [], model: 'haiku', modelReason: 'mechanical', ticket: 'group/app#1', ticketUrl: 'u1', status: 'open' },
+    { id: 'app-2', title: 'Two', dependsOn: ['app-1'], model: 'sonnet', modelReason: 'normal', ticket: 'group/app#2', ticketUrl: 'u2', status: 'open' },
+  ],
+  ready: ['app-1'],
+  excluded: [],
+  tickets: [
+    { key: 'group/app#1', url: 'u1', beads: ['app-1'], openElsewhere: false },
+    { key: 'group/app#2', url: 'u2', beads: ['app-2'], openElsewhere: false },
+  ],
+  tracker: null,
+  config: CONFIG,
+  configErrors: [],
 }
 
 const settle = async () => {
   for (let i = 0; i < 40; i++) await new Promise<void>((r) => setTimeout(() => r(), 10))
 }
 
-
 type Harness = {
   inflowCalls: string[]
   files: Map<string, string>
-  spawned: { prompt: string; cwd: string; subagentType: string }[]
+  spawned: { prompt: string; cwd: string; subagentType: string; model?: string }[]
   registeredAgents: any[]
   notices: string[]
 }
@@ -89,7 +93,7 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
   on('fs.list', () => ({ value: [] }))
   // Core sets a spawned agent's id, so a stand-in can only record the request.
   on('agent.spawn', (_: unknown, e: any) => {
-    h.spawned.push({ prompt: e.prompt, cwd: e.cwd, subagentType: e.subagentType ?? e.subagent_type })
+    h.spawned.push({ prompt: e.prompt, cwd: e.cwd, subagentType: e.subagentType ?? e.subagent_type, model: e.model })
     return { model: 'opus' }
   })
   on('process.run', (_: unknown, e: any) => ({ value: { exitCode: 0, stdout: e.argv[0] === 'git' ? '/repo\n' : 'v24\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
@@ -97,13 +101,21 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
     const argv: string[] = e.argv
     const args = argv.slice(2, argv.indexOf('--repo'))
     expect(argv[argv.indexOf('--repo') + 1]).toBe('/repo')
-    const cmd = ['check', 'preflight', 'init'].includes(args[0]!) ? args[0]! : `${args[0]} ${args[1]}`
-    const ticket = args.includes('--ticket') ? ` ${args[args.indexOf('--ticket') + 1]}` : ''
-    h.inflowCalls.push(`${cmd}${ticket}`)
+    const cmd = ['check', 'init'].includes(args[0]!) ? args[0]! : `${args[0]} ${args[1]}`
+    const flag = args.includes('--bead') ? '--bead' : args.includes('--ticket') ? '--ticket' : null
+    const id = flag ? ` ${args[args.indexOf(flag) + 1]}` : ''
+    h.inflowCalls.push(`${cmd}${id}`)
     const defaults: Record<string, unknown> = {
-      preflight: PREFLIGHT,
+      'make preflight': PREFLIGHT,
+      'make start': { ok: true },
+      'make finish': { ok: true, cleared: true, epicClosed: true },
       check: { ok: true, errors: [], warnings: [], config: CONFIG },
-      'tracker fetch': { ok: true },
+      'beads fetch': { ok: true },
+      'beads claim': { ok: true },
+      'beads close': { ok: true },
+      'beads drop': { ok: true },
+      'beads detach': { ok: true },
+      'beads sync': { ok: true, corrected: [] },
       'tracker label': { ok: true },
       'git start': { ok: true, status: 'started' },
       'git gate': { ok: true, status: 'pass', results: [], failure: null },
@@ -119,70 +131,90 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
 }
 
 const start = (cwd = '/repo') => ({ cwd, surface: 'terminal', isInteractive: true })
+const preview = ($: any) => $.tool.call({ tool: 'mcp__inflow__preview_run' })
+const startRun = ($: any) => $.tool.call({ tool: 'mcp__inflow__start_run' })
 
-test('run previews, start begins the first ready ticket with its stage settings', async ($: any, on: any) => {
+test('make previews the approved plan; start begins the first ready bead with its stage settings and its own model', async ($: any, on: any) => {
   const h = engine(on)
   await $.session.start(start())
-  const previewed = await $.command.run({ command: 'inflow', args: 'run 1 2' })
-  expect(previewed.text).toContain('Ready to run 2 ticket(s) into main')
-  expect(previewed.text).toContain('#2 Two, after #1 (description)')
-  expect(previewed.text).toContain('Run /inflow-start (or /inflow start) to begin, or press Start on the Inflow board.')
-  expect(h.inflowCalls).toEqual(['preflight'])
+  const previewed = await preview($)
+  expect(previewed.result).toContain('Ready to run plan app-e1 (Blocks): 2 bead(s) into main.')
+  expect(previewed.result).toContain('- app-2 Two [sonnet], after app-1 (u2)')
+  expect(previewed.result).toContain('Press Start on the Inflow board')
+  expect(h.inflowCalls).toEqual(['make preflight'])
 
-  const started = await $.command.run({ command: 'inflow', args: 'start' })
-  expect(started.text).toContain('Started run 20261203-120000')
+  const started = await startRun($)
+  expect(started.result).toContain('Started run 20261203-120000 on plan app-e1 (Blocks)')
   await settle()
 
   const implement = h.registeredAgents.find((a) => a.name === 'stage-implement')
-  expect(implement.model).toBe('opus')
+  expect(implement.model).toBe('sonnet')
   expect(implement.effort).toBe('high')
   expect(implement.tools).toEqual(['Read', 'Edit', 'mcp__inflow__report'])
   expect(h.registeredAgents.find((a) => a.name === 'resolve-conflicts').tools).toBeUndefined()
 
-  expect(h.inflowCalls).toEqual(['preflight', 'check', 'preflight', 'tracker fetch 1', 'tracker label 1', 'git start 1'])
+  // The preflight runs again at start; the bead is read, claimed in beads, its ticket labelled, then its worktree made.
+  expect(h.inflowCalls).toEqual(['make preflight', 'make preflight', 'make start', 'beads fetch app-1', 'beads claim app-1', 'tracker label group/app#1', 'git start app-1'])
   expect(h.spawned.length).toBe(1)
   expect(h.spawned[0]!.subagentType).toBe('inflow:stage-implement')
-  expect(h.spawned[0]!.cwd).toBe('/repo/.claude/worktrees/20261203-120000/1')
-  expect(h.spawned[0]!.prompt).toContain('Do #1 in /repo/.claude/worktrees/20261203-120000/1')
+  expect(h.spawned[0]!.model).toBe('haiku')
+  expect(h.spawned[0]!.cwd).toBe('/repo/.claude/worktrees/20261203-120000/app-1')
+  expect(h.spawned[0]!.prompt).toContain('Do app-1 in /repo/.claude/worktrees/20261203-120000/app-1')
   expect(h.spawned[0]!.prompt).toContain('Allowed outcomes for the report tool: done, escalate.')
   expect(h.files.get('/repo/.claude/inflow-runs/active')).toBe('20261203-120000\n')
 
-  // Here core started no agent, so the ticket escalates and the main conversation hears about it.
-  expect(h.notices.some((n) => n.includes('ticket #1 (One) escalated at implement'))).toBe(true)
+  // Here core started no agent, so the bead escalates and the main conversation hears about it.
+  expect(h.notices.some((n) => n.includes('bead app-1 (One) escalated at implement'))).toBe(true)
   const status = await $.command.run({ command: 'inflow', args: 'status' })
-  expect(status.text).toContain('#2 Two: waiting on #1')
+  expect(status.text).toContain('app-2 Two: waiting on app-1')
+  expect(status.text).toContain('implement model: haiku')
 })
 
-test('preflight problems stop the run before anything starts', async ($: any, on: any) => {
-  const h = engine(on, { preflight: { ...PREFLIGHT, ok: false, problems: ['the label "ip" does not exist in group/app'] } })
+test('make without an approved plan says to run /inflow:plan and starts nothing', async ($: any, on: any) => {
+  const h = engine(on, {
+    'make preflight': { ok: false, next: 'approve', problems: ['Plan app-e1 (Blocks) is not approved. Run /inflow:plan to review and approve it.'], warnings: [] },
+  })
   await $.session.start(start())
-  const r = await $.command.run({ command: 'inflow', args: 'run 1 2' })
-  expect(r.text).toContain('Preflight found problems, so nothing was started:')
-  expect(r.text).toContain('the label "ip" does not exist')
-  expect((await $.command.run({ command: 'inflow', args: 'start' })).text).toContain('Nothing to start')
-  expect(h.inflowCalls).toEqual(['preflight'])
+  const r = await preview($)
+  expect(r.result).toContain('Make needs an approved plan, so nothing was started.')
+  expect(r.result).toContain('Run /inflow:plan to review and approve it.')
+  expect((await startRun($)).result).toContain('Nothing to start. Run /inflow:make')
+  expect(h.inflowCalls).toEqual(['make preflight'])
+  expect(h.files.has('/repo/.claude/inflow-runs/active')).toBe(false)
 })
 
-/** A run saved mid-flight: #1 is in implement with agent ag-1 running, #2 waits on #1. */
+test('/inflow run and /inflow start no longer exist', async ($: any, on: any) => {
+  const h = engine(on)
+  await $.session.start(start())
+  for (const args of ['run 1 2', 'start']) {
+    const r = await $.command.run({ command: 'inflow', args })
+    expect(r.text).toContain('/inflow:make [epic id]')
+  }
+  expect(h.inflowCalls).toEqual([])
+})
+
+/** A run saved mid-flight: app-1 is in implement with agent ag-1 running, app-2 waits on app-1. */
 function savedRun() {
   const ticket = (iid: string, extra: object) => ({
-    iid, ref: `#${iid}`, title: iid === '1' ? 'One' : 'Two', url: '', dependsOn: iid === '2' ? ['1'] : [],
+    iid, ref: iid, title: iid === 'app-1' ? 'One' : 'Two', url: '', ticket: iid === 'app-1' ? 'group/app#1' : 'group/app#2',
+    model: { current: 'sonnet', fails: 0, stepUps: [] }, detached: [],
+    dependsOn: iid === 'app-2' ? ['app-1'] : [],
     status: 'waiting', stage: null, step: null, visits: {}, lastFailure: null, guidance: null, escalation: null,
     lastSummary: null, mergeCommit: null, warnings: [], history: [], ...extra,
   })
   return {
     version: 1, runId: 'r1', status: 'running',
     integration: { root: '/repo', branch: 'main', startHead: 'h0', lastMergeHead: null },
-    config: CONFIG, order: ['1', '2'],
+    config: CONFIG, epic: { id: 'app-e1', title: 'Blocks' }, order: ['app-1', 'app-2'],
     tickets: {
-      '1': ticket('1', { status: 'active', stage: 'implement', visits: { implement: 1 }, step: { kind: 'agent', stage: 'implement', visit: 1, launched: true, agentId: 'ag-1', nudged: false, startedAt: 0 } }),
-      '2': ticket('2', {}),
+      'app-1': ticket('app-1', { status: 'active', stage: 'implement', visits: { implement: 1 }, step: { kind: 'agent', stage: 'implement', visit: 1, launched: true, agentId: 'ag-1', nudged: false, startedAt: 0 } }),
+      'app-2': ticket('app-2', {}),
     },
     mergeQueue: [], reports: {}, abandonedAgents: [], createdAt: 0, completedAt: null,
   }
 }
 
-test('a saved run pauses on session start, resumes, and finishes through report, gates and merge', async ($: any, on: any) => {
+test('a saved run pauses on session start, resumes, and finishes a bead through report, gates, merge and close', async ($: any, on: any) => {
   const h = engine(on)
   h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
   h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(savedRun()))
@@ -191,7 +223,7 @@ test('a saved run pauses on session start, resumes, and finishes through report,
 
   const resumed = await $.command.run({ command: 'inflow', args: 'resume' })
   expect(resumed.text).toContain('Resumed run r1')
-  expect(h.inflowCalls).toEqual(['git reconcile'])
+  expect(h.inflowCalls).toEqual(['git reconcile', 'beads sync'])
 
   const bad = await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'approve', summary: 'x', agentId: 'ag-1' })
   expect(String(bad.result)).toContain('outcome must be one of: done, escalate')
@@ -199,53 +231,55 @@ test('a saved run pauses on session start, resumes, and finishes through report,
   expect(String(stranger.result)).toContain('not running a workflow step')
   const good = await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'Implemented.', agentId: 'ag-1' })
   expect(String(good.result)).toContain('Recorded outcome "done"')
-  expect(h.files.get('/repo/.claude/inflow-runs/r1/1/handoff/implement-1.md')).toContain('Implemented.')
+  expect(h.files.get('/repo/.claude/inflow-runs/r1/app-1/handoff/implement-1.md')).toContain('Implemented.')
 
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
   await settle()
-  expect(h.inflowCalls.slice(1)).toEqual([
-    'git gate 1', 'git merge 1', 'tracker label 1', 'git cleanup 1',
-    'tracker fetch 2', 'tracker label 2', 'git start 2',
+  expect(h.inflowCalls.slice(2)).toEqual([
+    'git gate app-1', 'git merge app-1', 'beads close app-1', 'tracker label group/app#1', 'git cleanup app-1',
+    'beads fetch app-2', 'beads claim app-2', 'tracker label group/app#2', 'git start app-2',
   ])
   const status = await $.command.run({ command: 'inflow', args: 'status' })
-  expect(status.text).toContain('#1 One: merged as c1')
+  expect(status.text).toContain('app-1 One: merged as c1')
   const state = JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!)
   expect(state.integration.lastMergeHead).toBe('c1')
-  expect(state.tickets['1'].status).toBe('merged')
+  expect(state.tickets['app-1'].status).toBe('merged')
 })
 
-test('a resume lists escalated tickets and what waits on them', async ($: any, on: any) => {
-  const h = engine(on)
+test('a resume brings beads in line with the run, and lists escalated beads and what waits on them', async ($: any, on: any) => {
+  const h = engine(on, { 'beads sync': { ok: true, corrected: [{ id: 'app-1', from: 'open', to: 'in_progress' }] } })
   const saved = savedRun()
-  saved.tickets['1'].status = 'escalated'
-  saved.tickets['1'].step = null
-  saved.tickets['1'].escalation = { reason: 'merging failed: uncommitted changes', stage: 'merge', at: 0 }
+  saved.tickets['app-1'].status = 'escalated'
+  saved.tickets['app-1'].step = null
+  saved.tickets['app-1'].escalation = { reason: 'merging failed: uncommitted changes', stage: 'merge', at: 0 } as any
   h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
   h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
   await $.session.start(start())
   const r = await $.command.run({ command: 'inflow', args: 'resume' })
+  expect(r.text).toContain('Corrected in beads to match the run:\n- app-1: open to in_progress')
   expect(r.text).toContain('Waiting for a decision')
-  expect(r.text).toContain('#1 escalated at merge: merging failed: uncommitted changes (#2 waits on it)')
-  expect(r.text).toContain('/inflow resolve 1 retry    run the merge again')
-  expect(r.text).toContain('/inflow drop 1 --dependents=detach    drop it, keeping its branch; #2 continues without it')
-  expect(r.text).toContain('or in chat: "retry #1" or "drop #1"')
+  expect(r.text).toContain('app-1 escalated at merge: merging failed: uncommitted changes (app-2 waits on it)')
+  expect(r.text).toContain('/inflow resolve app-1 retry    run the merge again')
+  expect(r.text).toContain('/inflow drop app-1 --dependents=detach    drop it, keeping its branch; app-2 continues without it')
+  expect(r.text).toContain('or in chat: "retry app-1" or "drop app-1"')
 })
 
-test('a resume that does not match git is refused', async ($: any, on: any) => {
-  const h = engine(on, { 'git reconcile': { ok: true, consistent: false, problems: ['#1 is active but its worktree is missing'] } })
+test('a resume that does not match git is refused before beads are touched', async ($: any, on: any) => {
+  const h = engine(on, { 'git reconcile': { ok: true, consistent: false, problems: ['app-1 is active but its worktree is missing'] } })
   h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
   h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(savedRun()))
   await $.session.start(start())
   const r = await $.command.run({ command: 'inflow', args: 'resume' })
   expect(r.text).toContain("doesn't match git, so it was not resumed")
   expect(r.text).toContain('worktree is missing')
+  expect(h.inflowCalls).toEqual(['git reconcile'])
 })
 
-test('the last ticket merging completes the run and tells the main conversation', async ($: any, on: any) => {
+test('the last bead merging completes the run, closes the plan and tells the main conversation', async ($: any, on: any) => {
   const h = engine(on)
   const saved = savedRun()
-  saved.tickets['2'] = { ...saved.tickets['2'], status: 'merged', mergeCommit: 'c0' } as any
-  saved.tickets['1']!.dependsOn = []
+  saved.tickets['app-2'] = { ...saved.tickets['app-2'], status: 'merged', mergeCommit: 'c0' } as any
+  saved.tickets['app-1']!.dependsOn = []
   h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
   h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
   await $.session.start(start())
@@ -256,20 +290,21 @@ test('the last ticket merging completes the run and tells the main conversation'
   const state = JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!)
   expect(state.status).toBe('complete')
   expect(h.files.has('/repo/.claude/inflow-runs/active')).toBe(false)
+  expect(h.inflowCalls).toContain('make finish')
   const final = h.notices.find((n) => n.includes('Workflow run r1 is complete'))
   expect(final).toContain('nothing was pushed')
-  expect(final).toContain('- merged #1 One as c1')
+  expect(final).toContain('- merged app-1 One as c1')
+  expect(final).toContain('Plan app-e1 is closed: every bead merged.')
 })
 
-test('argument-free commands and chat tools preview and start a run; guardrails hold during it', async ($: any, on: any) => {
+test('chat tools preview and start a run; guardrails hold during it; dropping marks the beads dropped', async ($: any, on: any) => {
   const h = engine(on)
   on('session.cwd', () => ({ value: '/repo' }))
   await $.session.start(start())
-  expect((await $.command.run({ command: 'inflow-start', args: '' })).text).toContain('Nothing to start')
+  expect((await startRun($)).result).toContain('Nothing to start')
 
-  const previewed = await $.tool.call({ tool: 'mcp__inflow__preview_run', tickets: ['1', '2'] })
-  expect(previewed.result).toContain('Ready to run 2 ticket(s) into main')
-  expect((await $.command.run({ command: 'inflow-start', args: '' })).text).toContain('Started run')
+  expect((await preview($)).result).toContain('Ready to run plan app-e1')
+  expect((await startRun($)).result).toContain('Started run')
   await settle()
   expect(h.spawned.length).toBe(1)
 
@@ -280,31 +315,49 @@ test('argument-free commands and chat tools preview and start a run; guardrails 
   const append = await $.tool.call({ tool: 'Bash', command: "echo 'Appended line.' >> README.md && git diff README.md" })
   expect(append.deny).toContain('writes /repo/README.md')
 
-  // The stand-in spawn has no agent id, so ticket 1 escalates; the main conversation is told.
-  expect(h.notices.some((n) => n.includes('#1 (One) escalated at implement'))).toBe(true)
-  const ask = await $.tool.call({ tool: 'mcp__inflow__resolve', ticket: '1', decision: 'ask_user' })
+  // The stand-in spawn has no agent id, so app-1 escalates; the main conversation is told.
+  expect(h.notices.some((n) => n.includes('app-1 (One) escalated at implement'))).toBe(true)
+  const ask = await $.tool.call({ tool: 'mcp__inflow__resolve', ticket: 'app-1', decision: 'ask_user' })
   expect(ask.result).toContain('stays escalated')
-  const bad = await $.tool.call({ tool: 'mcp__inflow__resolve', ticket: '1', decision: 'goto', stage: 'nope' })
+  const bad = await $.tool.call({ tool: 'mcp__inflow__resolve', ticket: 'app-1', decision: 'goto', stage: 'nope' })
   expect(bad.result).toContain('is not a stage')
-  const drop = await $.command.run({ command: 'inflow', args: 'drop 1' })
-  expect(drop.text).toContain('#2 depends on #1')
-  const dropped = await $.command.run({ command: 'inflow', args: 'drop 1 --dependents=drop not needed' })
-  expect(dropped.text).toContain('Dropped #1. Its branch is kept. Also dropped #2.')
+  const drop = await $.command.run({ command: 'inflow', args: 'drop app-1' })
+  expect(drop.text).toContain('app-2 depends on app-1')
+  const dropped = await $.command.run({ command: 'inflow', args: 'drop app-1 --dependents=drop not needed' })
+  expect(dropped.text).toContain('Dropped app-1. Its branch is kept. Also dropped app-2.')
   await settle()
-  expect(h.inflowCalls.filter((c) => c.startsWith('tracker label') || c.startsWith('git cleanup'))).toEqual(['tracker label 1', 'tracker label 1'])
-  expect(h.notices.at(-1)).toContain('dropped #1')
+  // Both beads are marked dropped in beads (left open, so nothing downstream unblocks); only app-1 had started.
+  expect(h.inflowCalls.filter((c) => c.startsWith('tracker label') || c.startsWith('beads drop') || c.startsWith('git cleanup')).sort()).toEqual([
+    'beads drop app-1', 'beads drop app-2', 'tracker label group/app#1', 'tracker label group/app#1',
+  ])
+  expect(h.notices.at(-1)).toContain('dropped app-1')
+  expect(h.notices.at(-1)).toContain('Dropped beads stay open in the plan')
+})
+
+test('dropping with --dependents=detach removes the edge in beads and the dependent starts', async ($: any, on: any) => {
+  const h = engine(on)
+  await $.session.start(start())
+  await preview($)
+  await startRun($)
+  await settle()
+  const r = await $.command.run({ command: 'inflow', args: 'drop app-1 --dependents=detach out of scope' })
+  expect(r.text).toContain('app-2 no longer wait for it.')
+  await settle()
+  expect(h.inflowCalls).toContain('beads drop app-1')
+  expect(h.inflowCalls).toContain('beads detach app-2')
+  expect(h.inflowCalls).toContain('git start app-2')
 })
 
 test('start checks again and refuses if the checkout became dirty after the preview', async ($: any, on: any) => {
   const answers: Record<string, unknown> = {}
   const h = engine(on, answers)
   await $.session.start(start())
-  await $.command.run({ command: 'inflow', args: 'run 1 2' })
-  answers.preflight = { ok: false, problems: ['the checkout has uncommitted changes to 1 tracked file(s)'], warnings: [] }
-  const r = await $.command.run({ command: 'inflow-start', args: '' })
-  expect(r.text).toContain('Things changed since the preview, so nothing was started')
-  expect(r.text).toContain('uncommitted changes')
-  expect(h.inflowCalls).toEqual(['preflight', 'check', 'preflight'])
+  await preview($)
+  answers['make preflight'] = { ok: false, next: 'fix', problems: ['the checkout has uncommitted changes to 1 tracked file(s)'], warnings: [] }
+  const r = await startRun($)
+  expect(r.result).toContain('Things changed since the preview.')
+  expect(r.result).toContain('uncommitted changes')
+  expect(h.inflowCalls).toEqual(['make preflight', 'make preflight'])
   expect((await $.command.run({ command: 'inflow', args: 'status' })).text).toContain('A run is previewed')
 })
 
@@ -319,11 +372,11 @@ const PANE = (surface: 'terminal' | 'desktop') => ({
 test('the board previews a run, starts it from a button, and resolves an escalation', async ($: any, on: any) => {
   const h = engine(on)
   await $.session.start(start())
-  await $.command.run({ command: 'inflow', args: 'run 1 2' })
+  await preview($)
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount(PANE(surface))
-    expect((await ui.find({ type: 'Text', text: /Preview: 2 ticket/ }))?.text).toContain('into main')
+    expect((await ui.find({ type: 'Text', text: /Preview: plan app-e1/ }))?.text).toContain('2 bead(s) into main')
     expect(await ui.find({ key: 'cancel' })).toBeDefined()
     await ui.unmount()
   }
@@ -331,28 +384,28 @@ test('the board previews a run, starts it from a button, and resolves an escalat
   const ui = await $.ui.mount(PANE('desktop'))
   await ui.press({ key: 'start' })
   await settle()
-  expect(h.inflowCalls).toContain('git start 1')
-  // The stand-in spawn has no agent id, so #1 escalates.
+  expect(h.inflowCalls).toContain('git start app-1')
+  // The stand-in spawn has no agent id, so app-1 escalates.
   expect((await ui.find({ type: 'Text', text: /^Run \d/ }))?.text).toContain('running')
-  expect(await ui.find({ key: 'retry-1' })).toBeDefined()
-  expect(await ui.find({ key: 'block-1' })).toBeDefined()
-  expect(await ui.find({ key: 'retry-2' })).toBeUndefined()
+  expect(await ui.find({ key: 'retry-app-1' })).toBeDefined()
+  expect(await ui.find({ key: 'block-app-1' })).toBeDefined()
+  expect(await ui.find({ key: 'retry-app-2' })).toBeUndefined()
 
-  await ui.press({ key: 'guide-1' })
-  await ui.input({ key: 'guidance-1', text: 'use the helper' })
+  await ui.press({ key: 'guide-app-1' })
+  await ui.input({ key: 'guidance-app-1', text: 'use the helper' })
   await settle()
   const st = JSON.parse([...h.files.entries()].find(([k]) => k.endsWith('state.json'))![1])
-  const resolved = st.tickets['1'].history.find((x: any) => x.event === 'resolved: retry')
+  const resolved = st.tickets['app-1'].history.find((x: any) => x.event === 'resolved: retry')
   expect(resolved.source).toBe('pane')
   expect(resolved.detail).toBe('use the helper')
 
-  // #1 escalated again (the spawn fails each time); drop it and detach #2.
-  await ui.press({ key: 'drop-1' })
-  expect((await ui.find({ type: 'Text', text: /Drop #1\?/ }))?.text).toContain('#2 depends on it')
-  await ui.press({ key: 'dropdetach-1' })
+  // app-1 escalated again (the spawn fails each time); drop it and detach app-2.
+  await ui.press({ key: 'drop-app-1' })
+  expect((await ui.find({ type: 'Text', text: /Drop app-1\?/ }))?.text).toContain('app-2 depends on it')
+  await ui.press({ key: 'dropdetach-app-1' })
   await settle()
-  expect((await ui.find({ type: 'Text', text: /dropped from the board; branch kept/ }))).toBeDefined()
-  expect(h.inflowCalls).toContain('git start 2')
+  expect(await ui.find({ type: 'Text', text: /dropped from the board; branch kept/ })).toBeDefined()
+  expect(h.inflowCalls).toContain('git start app-2')
   await ui.unmount()
 })
 
@@ -365,7 +418,7 @@ test('the board offers Resume on a paused run', async ($: any, on: any) => {
   expect((await ui.find({ type: 'Text', text: /^Run r1/ }))?.text).toContain('paused')
   await ui.press({ key: 'resume' })
   await settle()
-  expect(h.inflowCalls).toEqual(['git reconcile'])
+  expect(h.inflowCalls).toEqual(['git reconcile', 'beads sync'])
   expect((await ui.find({ type: 'Text', text: /^Run r1/ }))?.text).toContain('running')
   expect(await ui.find({ key: 'resume' })).toBeUndefined()
   await ui.unmount()
@@ -374,24 +427,24 @@ test('the board offers Resume on a paused run', async ($: any, on: any) => {
 test('a board the surface does not place says how to show it', async ($: any, on: any) => {
   engine(on, { 'ui.open': { isPlaced: false, reason: 'terminal narrower than 144 columns' } })
   await $.session.start(start())
-  const r = await $.command.run({ command: 'inflow', args: 'run 1 2' })
-  expect(r.text).toContain('The Inflow board is open but not shown yet (terminal narrower than 144 columns). Run /inflow-status to show it.')
+  const r = await preview($)
+  expect(r.result).toContain('The Inflow board is open but not shown yet (terminal narrower than 144 columns). Run /inflow-status to show it.')
 })
 
 test('retry with guidance opens its field on the terminal too', async ($: any, on: any) => {
   const h = engine(on)
   await $.session.start(start())
-  await $.command.run({ command: 'inflow', args: 'run 1 2' })
-  await $.command.run({ command: 'inflow-start', args: '' })
+  await preview($)
+  await startRun($)
   await settle()
   const ui = await $.ui.mount(PANE('terminal'))
-  expect(await ui.find({ key: 'guide-1' })).toBeDefined()
-  await ui.press({ key: 'guide-1' })
-  expect(await ui.find({ key: 'guidance-1' })).toBeDefined()
-  await ui.input({ key: 'guidance-1', text: 'negative: throw' })
+  expect(await ui.find({ key: 'guide-app-1' })).toBeDefined()
+  await ui.press({ key: 'guide-app-1' })
+  expect(await ui.find({ key: 'guidance-app-1' })).toBeDefined()
+  await ui.input({ key: 'guidance-app-1', text: 'negative: throw' })
   await settle()
   const st = JSON.parse([...h.files.entries()].find(([k]) => k.endsWith('state.json'))![1])
-  expect(st.tickets['1'].history.find((x: any) => x.event === 'resolved: retry')?.detail).toBe('negative: throw')
+  expect(st.tickets['app-1'].history.find((x: any) => x.event === 'resolved: retry')?.detail).toBe('negative: throw')
   await ui.unmount()
 })
 
@@ -413,6 +466,7 @@ test('init writes the workflow file and says what to review; check points to ini
   expect(r.text).toContain('- test: vendor/bin/phpunit   (from phpunit.xml.dist)')
   expect(r.text).toContain('Added to .gitignore: .claude/inflow-runs/')
   expect(r.text).toContain('warning, worktree.setup: DDEV project')
+  expect(r.text).toContain('/inflow:plan, and /inflow:make')
   expect(h.inflowCalls).toEqual(['check', 'init'])
 })
 
