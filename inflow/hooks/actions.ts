@@ -2,7 +2,8 @@
 import type { EngineInterface as Engine } from 'claude-code';
 import * as m from './core/machine.ts';
 import { repoRoot } from './core/root.ts';
-import { newTicket, type Decision, type RunState } from './core/state.ts';
+import { buildRunState, runIdAt } from './core/start.ts';
+import { type Decision, type RunState } from './core/state.ts';
 import { bump } from './board-state.ts';
 import { activeFile, beadWrite, board, loadActive, mutate, registerAgentTypes, rt, save, inflow, inflowError } from './runtime.ts';
 
@@ -45,37 +46,8 @@ export async function startRun($: Engine): Promise<string> {
   const pf = fresh.out;
   p.preflight = pf;
   const now = await $.clock.now();
-  const runId = new Date(now).toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
-  const own = m.usesBeadModel(pf.config);
-  const s: RunState = {
-    version: 1,
-    runId,
-    status: 'running',
-    integration: { root: p.root, branch: pf.integration.branch, startHead: pf.integration.head, lastMergeHead: null },
-    config: pf.config,
-    epic: pf.epic,
-    trackerTickets: pf.tickets.map((t: any) => ({ key: t.key, beads: t.beads, openElsewhere: t.openElsewhere })),
-    order: pf.beads.map((b: any) => b.id),
-    tickets: Object.fromEntries(
-      pf.beads.map((b: any) => [
-        b.id,
-        newTicket({
-          iid: b.id,
-          ref: b.id,
-          title: b.title,
-          url: b.ticketUrl ?? '',
-          dependsOn: b.dependsOn,
-          ticket: b.ticket,
-          model: own ? { current: b.model, fails: 0, stepUps: [] } : null,
-        }),
-      ]),
-    ),
-    mergeQueue: [],
-    reports: {},
-    abandonedAgents: [],
-    createdAt: now,
-    completedAt: null,
-  };
+  const runId = runIdAt(now);
+  const s: RunState = buildRunState({ ...pf, integration: { ...pf.integration, root: p.root } }, runId, now);
   const marked = await beadWrite($, p.root, ['make', 'start', '--run-id', runId, '--epic', pf.epic.id]);
   if (marked.code !== 0) return `Nothing was started: ${inflowError(marked)}`;
   await registerAgentTypes($, s.config);

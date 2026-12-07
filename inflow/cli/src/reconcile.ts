@@ -9,10 +9,11 @@ import { branchName, runDir, worktreePath } from './paths.ts';
 export type RunState = {
   runId: string;
   integration: { root: string; branch: string; startHead: string; lastMergeHead?: string | null };
-  tickets: Record<string, { state: string }>;
+  /** The mod writes `status`; `state` is accepted from older files. */
+  tickets: Record<string, { status?: string; state?: string }>;
 };
 
-/** Ticket states that own a branch and a worktree. */
+/** Bead states that own a branch and a worktree. */
 const LIVE = ['active', 'escalated', 'blocked', 'merging'];
 
 export type ReconcileResult = { consistent: boolean; problems: string[] };
@@ -41,11 +42,12 @@ export function reconcile(repo: string, cfg: Config, runId: string): ReconcileRe
     .filter((l) => l.startsWith('worktree '))
     .map((l) => l.slice('worktree '.length));
   for (const [ticket, t] of Object.entries(state.tickets)) {
-    if (!LIVE.includes(t.state)) continue;
+    const status = t.status ?? t.state ?? '';
+    if (!LIVE.includes(status)) continue;
     const b = branchName(cfg, runId, ticket);
     const w = worktreePath(repo, cfg, runId, ticket);
-    if (!branchExists(repo, b)) problems.push(`#${ticket} is ${t.state} but its branch ${b} is missing`);
-    if (!existsSync(w) || !worktrees.some((p) => samePath(p, w))) problems.push(`#${ticket} is ${t.state} but its worktree ${w} is missing`);
+    if (!branchExists(repo, b)) problems.push(`${ticket} is ${status} but its branch ${b} is missing`);
+    if (!existsSync(w) || !worktrees.some((p) => samePath(p, w))) problems.push(`${ticket} is ${status} but its worktree ${w} is missing`);
   }
   return { consistent: problems.length === 0, problems };
 }

@@ -188,13 +188,14 @@ test('reconcile compares the saved run to git', async () => {
   await start('1');
   const head = sh(repo, 'rev-parse', 'main');
   const stateFile = join(repo, '.claude/inflow-runs', RUN, 'state.json');
-  const write = (tickets: Record<string, { state: string }>, lastMergeHead: string | null = null) =>
+  const write = (tickets: Record<string, { status: string }>, lastMergeHead: string | null = null) =>
     writeFileSync(stateFile, JSON.stringify({ runId: RUN, integration: { root: repo, branch: 'main', startHead: head, lastMergeHead }, tickets }));
 
-  write({ '1': { state: 'active' }, '2': { state: 'waiting' } });
+  // The mod's state.json says `status`; reconcile must read it, or it never checks anything.
+  write({ '1': { status: 'active' }, '2': { status: 'waiting' } });
   assert.deepEqual(reconcile(repo, cfg, RUN), { consistent: true, problems: [] });
 
-  write({ '1': { state: 'active' }, '3': { state: 'escalated' } }, 'f'.repeat(40));
+  write({ '1': { status: 'active' }, '3': { status: 'escalated' } }, 'f'.repeat(40));
   const r = reconcile(repo, cfg, RUN);
   assert.equal(r.consistent, false);
   assert.equal(r.problems.length, 3);
