@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { droppedLines, readTickets, updateTicket } from '../src/plan/tickets.ts';
+import { createTicket, droppedLines, readTickets, updateTicket } from '../src/plan/tickets.ts';
 import { checkShape, checkTickets, writePlan, type PlanFile } from '../src/plan/write.ts';
 import { FakeTracker } from '../src/tracker/fake.ts';
 import { fakeTracker, makeRepo } from './helpers.ts';
@@ -86,6 +86,13 @@ test('updated with gaps passes the ticket check', () => {
   readTickets(repo, tracker, ['1']);
   updateTicket(repo, tracker, '1', 'Register the new blocks.\n\n## Acceptance\n- hero block');
   const plan: PlanFile = { title: 't', tickets: [{ ref: '#1', update: 'updated', gaps: ['no acceptance criteria'] }], beads: [bead('a', { ticket: '#1' })] };
+  assert.deepEqual(checkTickets(repo, tracker, plan).problems, []);
+});
+
+test('created with gaps passes the ticket check', () => {
+  const { repo, tracker } = setup();
+  const made = createTicket(repo, tracker, 'New work', 'Describe it.');
+  const plan: PlanFile = { title: 't', tickets: [{ ref: made.ref, update: 'created', gaps: ['no ticket existed'] }], beads: [bead('a', { ticket: made.ref })] };
   assert.deepEqual(checkTickets(repo, tracker, plan).problems, []);
 });
 

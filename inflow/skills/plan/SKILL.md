@@ -25,8 +25,9 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
 ## Rules that are not negotiable
 
 - **Nothing is written to beads before the ticket step passes.** You write the whole graph once, at the end, with
-  `inflow plan write`. It refuses (and writes nothing) if a ticket lists gaps but was not updated through inflow. Finding the gaps is your
-  judgement: the command checks only that each ticket lists them and that a ticket with gaps was not left as it was.
+  `inflow plan write`. It refuses (and writes nothing) if a ticket lists gaps but was not updated through
+  inflow. Finding the gaps is your judgement: the command checks only that each ticket lists them and that a
+  ticket with gaps was not left as it was.
 - **Never edit, comment on or create a tracker ticket without the person saying yes in this session**, after they
   have seen the exact text.
 - **If the person refuses an update to any input ticket, or an update fails, the plan stops.** Write no beads, not
@@ -55,9 +56,9 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
    migrations, registrations, tests. Note the files.
 
 4. **Shape.** For each ticket, list its gaps: what it leaves unsettled that a person had to decide, or that changes a
-   requirement. Details the code answers are not gaps. List the gaps and ambiguities: missing acceptance criteria, unclear scope, decisions nobody made,
-   conflicts between tickets, things the code contradicts. Answer what you can from the code. Ask the person the
-   rest, one at a time, with a recommendation.
+   requirement: missing acceptance criteria, unclear scope, decisions nobody made, conflicts between tickets,
+   things the code contradicts. Details the code answers are not gaps: answer them from the code and don't
+   record them. Ask the person the rest, one at a time, with a recommendation.
 
 5. **Tickets.**
    - *Ticket input with gaps.* For each such ticket, write the updated description: keep the author's text as it
