@@ -22,6 +22,8 @@ export type BeadMeta = {
   deps: DepMeta[];
   /** The ticket key (group/repo#12) when the bead comes from a ticket. */
   ticket: string | null;
+  /** Where the bead stood in the plan file, so beads with no ordering between them always list the same way. Absent in older plans. */
+  order?: number;
 };
 
 export type Bead = {
@@ -59,6 +61,7 @@ export function parseMeta(raw: unknown, id: string): BeadMeta {
       ? (m!.deps as any[]).filter((d) => d && typeof d.key === 'string').map((d) => ({ key: d.key, type: d.type === 'related' ? 'related' : 'blocks', reason: str(d.reason) }))
       : [],
     ticket: str(m?.ticket) || null,
+    ...(typeof m?.order === 'number' && Number.isFinite(m.order) ? { order: m.order } : {}),
   };
 }
 
@@ -200,8 +203,10 @@ export function planProblems(p: Plan): string[] {
 export function renderPlan(p: Plan): string {
   const byId = new Map(p.beads.map((b) => [b.id, b]));
   const byKey = new Map(p.beads.map((b) => [b.meta.key, b]));
+  // Beads without a saved position come first, as given; the rest by position, then key.
+  const sorted = [...p.beads.filter((b) => b.meta.order === undefined), ...p.beads.filter((b) => b.meta.order !== undefined).sort((x, y) => x.meta.order! - y.meta.order! || x.meta.key.localeCompare(y.meta.key))];
   const order = topoOrder(
-    p.beads.map((b) => b.id),
+    sorted.map((b) => b.id),
     new Map(p.beads.map((b) => [b.id, b.blockedBy])),
   );
   const lines = [`Plan ${p.epic.id}: ${p.epic.title} (${p.epic.approved ? 'approved' : 'not approved'})`, ''];

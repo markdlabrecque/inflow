@@ -63,7 +63,8 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
 5. **Tickets.**
    - *Ticket input with gaps.* For each such ticket, write the updated description: keep the author's text as it
      is and add the settled requirements (acceptance criteria, scope, decisions). Requirements belong in the ticket;
-     implementation detail can live only in the bead. Show the exact new text per ticket and ask permission.
+     implementation detail can live only in the bead. Show the exact new text per ticket and ask permission (through
+     a coordinator, you may ask together with graph approval: see step 9).
      - Yes: save the text to a file, then `inflow tracker update --ticket 12 --body-file /tmp/...`. It re-reads the
        ticket and refuses if someone changed it since you read it, or if your text drops any of the author's lines.
        On `ticket_changed`, read it again and re-check with the person.

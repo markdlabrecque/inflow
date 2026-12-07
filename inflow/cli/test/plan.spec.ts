@@ -2,11 +2,11 @@
 // asked for (no beads unless every ticket with gaps was updated with permission). Integration tier:
 // real git and files, the fake tracker; no bd, because a refused plan must never reach it.
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createTicket, droppedLines, readTickets, updateTicket } from '../src/plan/tickets.ts';
-import { checkShape, checkTickets, dryRunPlan, writePlan, type PlanFile } from '../src/plan/write.ts';
+import { checkShape, checkTickets, dryRunPlan, planClash, writePlan, type PlanFile } from '../src/plan/write.ts';
 import { FakeTracker } from '../src/tracker/fake.ts';
 import { fakeTracker, makeRepo } from './helpers.ts';
 
@@ -225,4 +225,48 @@ test('dry run of a re-plan with no database is a problem, not a new database', (
   assert.equal(r.ok, false);
   assert.match(r.problems.join('\n'), /no beads database yet/);
   assert.equal(gitState(repo).beads, false);
+});
+
+test('dry run reports a ticket rewritten since it was read, also when its update is only claimed', () => {
+  const { repo } = setup();
+  const rewritten = new FakeTracker(fakeTracker({ issues: { ...issues, 'group/app#1': { title: 'x', description: 'Someone rewrote it.' } } }));
+  const claimed: PlanFile = { title: 't', tickets: [{ ref: '#1', update: 'updated', gaps: ['x'] }], beads: [bead('a', { ticket: '#1' })] };
+  const r = dryRunPlan(repo, claimed, { tracker: rewritten });
+  assert.equal(r.ok, false);
+  assert.match(r.problems.join('\n'), /changed since it was read/);
+});
+
+test('plan files with no beads, or a null bead, give shape problems and not a crash', () => {
+  const { repo, tracker } = setup();
+  for (const p of [{ title: 't' }, { title: 't', beads: [null] }, { title: 't', tickets: [{ ref: '#1', update: 'none', gaps: [] }] }] as unknown as PlanFile[]) {
+    const r = dryRunPlan(repo, p, { tracker });
+    assert.equal(r.ok, false);
+    assert.ok(r.problems.length > 0);
+    assert.throws(() => writePlan(repo, p, { tracker }), (e: any) => e.kind === 'plan_refused');
+  }
+  assert.deepEqual(checkTickets(repo, tracker, { title: 't' } as unknown as PlanFile).problems, []);
+});
+
+test('dry run refuses a foreign database and a beads folder with no database, and touches neither', () => {
+  const { repo, tracker } = setup();
+  mkdirSync(join(repo, '.beads'));
+  const plan: PlanFile = { title: 't', beads: [bead('a')] };
+  const partial = dryRunPlan(repo, plan, { tracker });
+  assert.equal(partial.ok, false);
+  assert.match(partial.problems.join('\n'), /holds no beads database/);
+  writeFileSync(join(repo, '.beads', 'metadata.json'), '{"dolt_mode":"server"}');
+  assert.throws(() => dryRunPlan(repo, plan, { tracker }), (e: any) => e.kind === 'beads_foreign');
+  assert.deepEqual(readdirSync(join(repo, '.beads')), ['metadata.json']);
+});
+
+test('a ticket already in another open plan is refused by planClash, and a plan may share its own', () => {
+  const { tracker } = setup();
+  const epic = (id: string, status: string) => ({ id, title: `Plan ${id}`, status, description: '', labels: ['inflow:plan'], metadata: {} });
+  const child = { id: 'o-2', title: 'x', status: 'open', labels: ['inflow:bead'], metadata: { inflow: { key: 'a', ticket: 'group/app#1' } } };
+  const bd: any = {
+    json: (args: string[]) => (args[0] === 'list' && args.includes('--type') ? [epic('o-1', 'open'), epic('o-9', 'closed')] : args[0] === 'list' ? [child] : [{ ...epic(args[1]!, 'open'), issue_type: 'epic' }]),
+  };
+  const plan: PlanFile = { title: 't', beads: [bead('b', { ticket: '#1' })] };
+  assert.match(planClash(bd, plan, null, tracker) ?? '', /group\/app#1 is already in plan o-1 \(Plan o-1\)/);
+  assert.equal(planClash(bd, plan, { epic: { id: 'o-1' } } as any, tracker), null);
 });

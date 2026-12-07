@@ -185,7 +185,9 @@ graph in one step, approval.
    deleted. It writes nothing: no database, no `.git/info/exclude` entry, no bead, no tracker change. Everything else
    stays a problem: refused or failed updates, shape errors, cycles, closed or changed tickets, tickets in another open plan.
 7. **Approve.** `inflow plan show` prints the graph: beads in dependency order, each edge with its reason, model and
-   reason, ticket links. When the person is reached through a coordinator, the skill may put the ticket updates and the graph (the dry run's text) in one message. If the graph written afterwards differs from what they approved, it asks again. The skill asks for approval and runs `inflow plan approve` only on a yes. Approval stores a
+   reason, ticket links. When the person is reached through a coordinator, the skill may put the ticket updates and
+   the graph (the dry run's text) in one message. If the graph written afterwards differs from what they approved,
+   it asks again. The skill asks for approval and runs `inflow plan approve` only on a yes. Approval stores a
    hash of the graph. Any later write resets approval, and make refuses a plan whose graph no longer matches the hash.
 
 ### Re-planning

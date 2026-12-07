@@ -3,7 +3,7 @@
 // with gaps that has no recorded update, refuses the whole write, so no beads exist for any of them.
 // What the code enforces: every ticket carries a `gaps` list, and a ticket with gaps and `update: none`
 // is refused. Finding the gaps is the agent's judgement; the code cannot check the list is complete.
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initBeads } from '../bd/init.ts';
@@ -109,9 +109,10 @@ export function checkShape(p: PlanFile, existingKeys: Set<string> = new Set()): 
       if (!nonEmpty(d?.reason)) problems.push(`${at}: say why this edge exists (reason)`);
     }
   }
+  const objs = beads.filter((b) => b && typeof b === 'object');
   const cycle = findCycle(
-    beads.map((b) => b.key),
-    new Map(beads.map((b) => [b.key, (b.deps ?? []).filter((d) => (d.type ?? 'blocks') === 'blocks').map((d) => d.key)])),
+    objs.map((b) => b.key),
+    new Map(objs.map((b) => [b.key, (b.deps ?? []).filter((d) => (d.type ?? 'blocks') === 'blocks').map((d) => d.key)])),
   );
   if (cycle) problems.push(`dependency cycle: ${cycle.join(' -> ')}`);
   return problems;
@@ -132,8 +133,9 @@ export function checkTickets(
   const problems: string[] = [];
   const pending: PendingUpdate[] = [];
   const tickets = new Map<string, TicketInfo>();
-  const listed = p.tickets ?? [];
-  const used = p.beads.filter((b) => b.ticket).map((b) => b.ticket!);
+  const listed = Array.isArray(p.tickets) ? p.tickets : [];
+  const beadList = Array.isArray(p.beads) ? p.beads : [];
+  const used = beadList.filter((b) => b?.ticket).map((b) => b.ticket!);
   if (!listed.length && !used.length) return { problems, tickets, pending };
   if (!tracker) return { problems: ['the plan names tickets but this repository has no tracker (no origin remote)'], tickets, pending };
   const records = readRecords(repo);
@@ -187,6 +189,7 @@ export function checkTickets(
     const now = textHash(issue.description);
     if (opts.dryRun && t.update === 'updated' && !rec.updatedHash && !rec.created) {
       pending.push({ ref: t.ref, update: t.update, gaps: t.gaps });
+      if (now !== rec.readHash) problems.push(`${key} changed since it was read. Read it again and check the plan still fits.`);
     } else if (t.update === 'updated' && (!rec.updatedHash || rec.created)) {
       problems.push(`${key} is marked updated but inflow tracker update has no record of updating it. Ask the person, then update it through inflow.`);
     } else if (t.update === 'created' && !rec.created) {
@@ -217,7 +220,7 @@ function notesFor(b: PlanBeadInput): string {
   return lines.join('\n');
 }
 
-function metaFor(b: PlanBeadInput, ticketKey: string | null): { inflow: BeadMeta } {
+function metaFor(b: PlanBeadInput, ticketKey: string | null, order: number): { inflow: BeadMeta } {
   return {
     inflow: {
       key: b.key,
@@ -226,6 +229,7 @@ function metaFor(b: PlanBeadInput, ticketKey: string | null): { inflow: BeadMeta
       files: b.files ?? [],
       deps: (b.deps ?? []).map((d): DepMeta => ({ key: d.key, type: d.type === 'related' ? 'related' : 'blocks', reason: d.reason })),
       ticket: ticketKey,
+      order,
     },
   };
 }
@@ -237,9 +241,9 @@ function ticketKeyOf(tracker: Tracker | null, b: PlanBeadInput): string | null {
 }
 
 /** The message for a ticket this plan shares with another open plan, or null. */
-function planClash(bd: BdRunner, p: PlanFile, existing: Plan | null, tracker: Tracker | null): string | null {
+export function planClash(bd: BdRunner, p: PlanFile, existing: Plan | null, tracker: Tracker | null): string | null {
   const others = listPlans(bd).filter((e) => e.status !== 'closed' && e.id !== existing?.epic.id);
-  const ourTickets = new Set(p.beads.map((b) => ticketKeyOf(tracker, b)).filter((k): k is string => !!k));
+  const ourTickets = new Set((Array.isArray(p.beads) ? p.beads : []).filter(Boolean).map((b) => ticketKeyOf(tracker, b)).filter((k): k is string => !!k));
   for (const e of others) {
     const clash = loadPlan(bd, e.id).beads.find((b) => b.meta.ticket && ourTickets.has(b.meta.ticket));
     if (clash) return `${clash.meta.ticket} is already in plan ${e.id} (${e.title}). Update that plan instead: set "epic": "${e.id}".`;
@@ -292,6 +296,7 @@ export function writePlan(repo: string, p: PlanFile, opts: { tracker?: Tracker |
 
 function applyPlan(bd: BdRunner, p: PlanFile, existing: Plan | null, tickets: Map<string, TicketInfo>, tracker: Tracker | null): WriteResult {
   const ticketKey = (b: PlanBeadInput) => ticketKeyOf(tracker, b);
+  const orderOf = (key: string) => p.beads.findIndex((b) => b.key === key);
 
   // Plans this write must not duplicate.
   const clash = planClash(bd, p, existing, tracker);
@@ -332,7 +337,7 @@ function applyPlan(bd: BdRunner, p: PlanFile, existing: Plan | null, tickets: Ma
       notes: notesFor(b),
       ...(tk ? { external_ref: tickets.get(tk)?.url ?? '' } : {}),
       labels: [BEAD_LABEL],
-      metadata: metaFor(b, tk),
+      metadata: metaFor(b, tk, orderOf(b.key)),
       ...(existing ? { parent_id: existing.epic.id } : { parent_key: '__epic' }),
     });
   }
@@ -377,7 +382,7 @@ function applyPlan(bd: BdRunner, p: PlanFile, existing: Plan | null, tickets: Ma
       `--design=${b.plan}`,
       `--notes=${notesFor(b)}`,
       `--external-ref=${tk ? (tickets.get(tk)?.url ?? '') : ''}`,
-      `--metadata=${JSON.stringify(metaFor(b, tk))}`,
+      `--metadata=${JSON.stringify(metaFor(b, tk, orderOf(b.key)))}`,
       ...(e.labels.includes(DROPPED_LABEL) ? [`--remove-label=${DROPPED_LABEL}`] : []),
     ]);
     const want = new Map((b.deps ?? []).filter((d) => !isFresh.has(d.key)).map((d) => [byKey.get(d.key)!.id, d.type === 'related' ? 'related' : 'blocks']));
@@ -447,6 +452,7 @@ export function dryRunPlan(repo: string, p: PlanFile, opts: { tracker?: Tracker 
   // Existing plans are read through the runner only, and only when a database of ours is there.
   const db = dbState(repo);
   if (db.kind === 'foreign') throw new InflowError('beads_foreign', describeForeign(db));
+  if (db.kind === 'missing' && existsSync(db.beads)) problems.push(`${db.beads} exists but holds no beads database. Move it aside and try again.`);
   const bd = db.kind === 'ok' ? bdRunner(repo, { dataDir: opts.dataDir }) : null;
   let existing: Plan | null = null;
   if (p.epic) {
@@ -475,6 +481,7 @@ export function dryRunPlan(repo: string, p: PlanFile, opts: { tracker?: Tracker 
   const byKey = new Map((existing?.beads ?? []).map((b) => [b.meta.key, b]));
   const planKeys = new Set(p.beads.map((b) => b.key));
   const idOf = (key: string) => byKey.get(key)?.id ?? key;
+  const orderOf = (key: string) => p.beads.findIndex((b) => b.key === key);
   const beads: Bead[] = [];
   for (const b of p.beads) {
     const e = byKey.get(b.key);
@@ -494,7 +501,7 @@ export function dryRunPlan(repo: string, p: PlanFile, opts: { tracker?: Tracker 
       notes: notesFor(b),
       ticketUrl: tk ? (tickets.get(tk)?.url ?? '') : '',
       labels: e ? e.labels.filter((l) => l !== DROPPED_LABEL) : [BEAD_LABEL],
-      meta: metaFor(b, tk).inflow,
+      meta: metaFor(b, tk, orderOf(b.key)).inflow,
       blockedBy: (b.deps ?? []).filter((d) => (d.type ?? 'blocks') === 'blocks').map((d) => idOf(d.key)),
       related: (b.deps ?? []).filter((d) => d.type === 'related').map((d) => idOf(d.key)),
     });

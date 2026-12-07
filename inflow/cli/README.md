@@ -23,8 +23,8 @@ database, touching `.git/info/exclude` or changing the tracker. It prints `{ ok,
 pendingUpdates, problems, changes }`. A ticket with gaps whose update is still waiting for permission is listed in
 `pendingUpdates` with its gaps; a real write refuses it. Refused or failed tickets, shape errors, cycles, closed or
 changed tickets and tickets already in another open plan are `problems` (exit code 1, `text` empty). With `epic` set,
-`changes` lists what would be added, updated, kept and deleted. Beads with no ordering between them may list in a
-different order than `plan show` after the write.
+`changes` lists what would be added, updated, kept and deleted. The order matches `plan show` after the write: each
+bead's position in the plan file is saved with it.
 
 ## Data
 
