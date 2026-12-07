@@ -577,3 +577,128 @@ for (const [name, head, noted] of [['is the gate commit', 'gc1', true], ['is ano
     expect(review!.prompt.includes('already passed on commit gc1')).toBe(noted)
   })
 }
+
+const PANE_AT = (columns: number) => ({ ...PANE('terminal'), props: { ...PANE('terminal').props, bodyColumns: columns } }) as any
+
+const headingTexts = async (ui: any) => {
+  const out: Record<string, boolean> = {}
+  for (const h of ['In progress', 'Queued', 'Completed']) out[h] = !!(await ui.find({ type: 'Text', text: new RegExp(`^${h} \\(`) }))
+  return out
+}
+
+test('the board shows In progress, Queued and Completed with counts, empty groups too', async ($: any, on: any) => {
+  const h = engine(on)
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(slotRun()))
+  await $.session.start(start())
+  const ui = await $.ui.mount(PANE('terminal'))
+  expect(await headingTexts(ui)).toEqual({ 'In progress': true, Queued: true, Completed: true })
+  expect(await ui.find({ type: 'Text', text: /^In progress \(1\)$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Queued \(1\)$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Completed \(0\)$/ })).toBeDefined()
+  // The running bead shows stage, attempt and model on line 2, and no buttons until opened.
+  expect(await ui.find({ type: 'Text', text: /^implement · attempt 1 · sonnet$/ })).toBeDefined()
+  expect(await ui.find({ key: 'stop-app-1' })).toBeUndefined()
+  expect(await ui.find({ key: 'drop-app-2' })).toBeUndefined()
+  await ui.press({ key: 'x-app-1' })
+  expect(await ui.find({ key: 'stop-app-1' })).toBeDefined()
+  await ui.press({ key: 'x-app-2' })
+  expect(await ui.find({ key: 'drop-app-2' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a bead moves from Queued through In progress to Completed in one mounted pane', async ($: any, on: any) => {
+  const h = engine(on)
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(slotRun()))
+  await $.session.start(start())
+  const ui = await $.ui.mount(PANE('terminal'))
+  await ui.press({ key: 'resume' })
+  await settle()
+  expect(await ui.find({ type: 'Text', text: /^Queued \(1\)$/ })).toBeDefined()
+
+  // app-1 merges; app-2 leaves Queued and, as the stand-in spawn has no agent id, escalates.
+  await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'Done.', agentId: 'ag-1' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
+  await settle()
+  expect(await ui.find({ type: 'Text', text: /^Queued \(0\)$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Completed \(1\)$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^In progress \(1\)$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^merged as c1$/ })).toBeDefined()
+  expect(await ui.find({ key: 'retry-app-2' })).toBeDefined()
+
+  // Dropping it moves it to Completed, marked dropped and not counted as merged.
+  await ui.press({ key: 'drop-app-2' })
+  await ui.press({ key: 'dropok-app-2' })
+  await settle()
+  expect(await ui.find({ type: 'Text', text: /^In progress \(0\)$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Completed \(1, 1 dropped\)$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^dropped: dropped from the board; branch kept$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a bead that needs a decision is listed first with its buttons, a running bead only when opened', async ($: any, on: any) => {
+  const h = engine(on)
+  const saved = slotRun()
+  saved.tickets['app-2'].status = 'escalated'
+  saved.tickets['app-2'].stage = 'verify'
+  saved.tickets['app-2'].escalation = { reason: 'gates failed three times', stage: 'verify', at: 0 } as any
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
+  await $.session.start(start())
+  const ui = await $.ui.mount(PANE('terminal'))
+  const two = await ui.find({ key: 'x-app-2' })
+  const one = await ui.find({ key: 'x-app-1' })
+  expect(two).toBeDefined()
+  expect(one).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^needs a decision · verify · attempt 1 · / })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /gates failed three times/ })).toBeDefined()
+  for (const k of ['retry', 'guide', 'goto', 'block', 'drop']) expect(await ui.find({ key: `${k}-app-2` })).toBeDefined()
+  expect(await ui.find({ key: 'stop-app-1' })).toBeUndefined()
+  expect(await ui.find({ key: 'drop-app-1' })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('the preview puts every bead in Queued, with Start and Cancel', async ($: any, on: any) => {
+  engine(on)
+  await $.session.start(start())
+  await preview($)
+  const ui = await $.ui.mount(PANE('terminal'))
+  expect(await ui.find({ type: 'Text', text: /^In progress \(0\)$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Queued \(2\)$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^Completed \(0\)$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^starts now · haiku$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^waiting on app-1 · sonnet$/ })).toBeDefined()
+  expect(await ui.find({ key: 'start' })).toBeDefined()
+  expect(await ui.find({ key: 'cancel' })).toBeDefined()
+  await ui.unmount()
+})
+
+test('with 24 beads in a 40-column pane no row label is longer than the pane', async ($: any, on: any) => {
+  const h = engine(on)
+  const saved = slotRun()
+  const base = saved.tickets['app-1']
+  saved.order = []
+  saved.tickets = {} as any
+  const statuses = ['active', 'waiting', 'merged', 'dropped']
+  for (let i = 0; i < 24; i++) {
+    const id = `app-${i + 1}`
+    saved.order.push(id)
+    saved.tickets[id] = {
+      ...base, iid: id, ref: id, dependsOn: [], title: `A rather long title for bead number ${i + 1} that cannot fit`,
+      status: statuses[i % 4], stage: i % 4 === 0 ? 'implement' : null, step: null, visits: i % 4 === 0 ? { implement: 1 } : {},
+      mergeCommit: 'abcdef0123456789', dropped: { by: 'pane', reason: 'no longer needed because of a long reason', at: 0 },
+    }
+  }
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
+  await $.session.start(start())
+  const ui = await $.ui.mount(PANE_AT(40))
+  for (let i = 1; i <= 24; i++) {
+    const label = (await ui.find({ key: `x-app-${i}` }))?.text ?? ''
+    expect(label.length > 0).toBe(true)
+    expect(label.length <= 40).toBe(true)
+  }
+  expect(await ui.find({ type: 'Text', text: /^Completed \(6, 6 dropped\)$/ })).toBeDefined()
+  await ui.unmount()
+})

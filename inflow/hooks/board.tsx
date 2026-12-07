@@ -12,10 +12,11 @@ const view = atom({ plugin: 'inflow', key: 'view' } as const, { expanded: [], pa
 import * as m from './core/machine.ts';
 import { handoffDir, worktree } from './core/prompt.ts';
 import type { RunState, Ticket, TicketStatus } from './core/state.ts';
+import { boardGroups, needsDecision, progressLine, shorten, type Group } from './core/groups.ts';
 import { rt } from './runtime.ts';
 
-const COUNT_ORDER: TicketStatus[] = ['active', 'merging', 'waiting', 'escalated', 'blocked', 'merged', 'dropped'];
 const STATUS_COLOR: Partial<Record<TicketStatus, string>> = { escalated: 'red', blocked: 'yellow', merged: 'green', active: 'cyan' };
+const HEADINGS: Record<Group, string> = { progress: 'In progress', queued: 'Queued', completed: 'Completed' };
 
 /** Run an action from a button: show its answer as a toast and redraw. */
 async function act($: Engine, fn: () => Promise<string>, close = true): Promise<void> {
@@ -38,13 +39,20 @@ async function toggle($: Engine, iid: string): Promise<void> {
   $.ui.invalidate('ui.render');
 }
 
-function where(s: RunState, t: Ticket): string {
+/** Line 2 of a bead's row: what it is doing, waiting for, or how it ended. */
+function detail(s: RunState, t: Ticket): string {
   if (t.status === 'waiting') return m.waitingFor(s, t);
-  if (t.status === 'escalated') return `at ${t.escalation?.stage ?? 'start'}: ${t.escalation?.reason ?? ''}`;
-  if (t.status === 'merged') return `as ${t.mergeCommit?.slice(0, 10) ?? ''}`;
-  if (t.status === 'dropped') return `${t.dropped?.reason ?? ''}; branch kept`;
-  if (t.stage) return `${t.stage}${t.visits[t.stage] ? `, visit ${t.visits[t.stage]}` : ''}`;
-  return '';
+  if (t.status === 'merged') return `merged as ${t.mergeCommit?.slice(0, 10) ?? ''}`;
+  if (t.status === 'dropped') return `dropped: ${t.dropped?.reason ?? ''}; branch kept`;
+  if (needsDecision(t)) return `needs a decision · ${progressLine(s, t)}`;
+  return progressLine(s, t);
+}
+
+/** The three headings' text, with counts. Dropped beads are counted apart from merged ones. */
+function heading(group: Group, list: Ticket[]): string {
+  if (group !== 'completed') return `${HEADINGS[group]} (${list.length})`;
+  const dropped = list.filter((t) => t.status === 'dropped').length;
+  return `Completed (${list.length - dropped}${dropped ? `, ${dropped} dropped` : ''})`;
 }
 
 const time = (at: number) => new Date(at).toISOString().slice(11, 19);
@@ -135,6 +143,7 @@ export async function renderBoard($: Engine, e: any) {
   if (!s || (s.status === 'complete' && p)) {
     if (!p) return <Text dimColor>No workflow run. Run /inflow:make to preview one.</Text>;
     const g = p.preflight;
+    const width = e.props?.bodyColumns ?? 80;
     return (
       <Box flexDirection="column" gap={1}>
         <Text bold>
@@ -143,16 +152,21 @@ export async function renderBoard($: Engine, e: any) {
         <Text>
           Checkout: {p.root} (branch {g.integration.branch})
         </Text>
+        <Text bold>In progress (0)</Text>
+        <Text bold>Queued ({g.beads.length})</Text>
         <Box flexDirection="column">
           {g.beads.map((b: any) => (
-            <Text key={b.id}>
-              {b.id} {b.title}
-              <Text dimColor> [{b.model}]</Text>
-              {b.dependsOn.length ? <Text dimColor> after {b.dependsOn.join(', ')}</Text> : ''}
-              {g.ready.includes(b.id) ? <Text color="cyan"> starts now</Text> : ''}
-            </Text>
+            <Box key={b.id} flexDirection="column">
+              <Text>{shorten(`${b.id} ${b.title}`, width)}</Text>
+              <Box paddingLeft={2}>
+              <Text dimColor>
+                {shorten(`${g.ready.includes(b.id) ? 'starts now' : b.dependsOn.length ? `waiting on ${b.dependsOn.join(', ')}` : 'waiting for a free slot'} · ${b.model}`, width - 2)}
+              </Text>
+              </Box>
+            </Box>
           ))}
         </Box>
+        <Text bold>Completed (0)</Text>
         {p.preflight.warnings.map((w: string) => (
           <Text color="yellow">Warning: {w}</Text>
         ))}
@@ -168,22 +182,17 @@ export async function renderBoard($: Engine, e: any) {
     );
   }
 
+  const width = e.props?.bodyColumns ?? 80;
   const tickets = s.order.map((iid) => s.tickets[iid]!);
-  const counts = COUNT_ORDER.map((st) => [st, tickets.filter((t) => t.status === st).length] as const)
-    .filter(([, n]) => n > 0)
-    .map(([st, n]) => `${n} ${st}`)
-    .join(' · ');
+  const groups = boardGroups(s);
   const labelFailed = tickets.some((t) => (t.labelFailures ?? []).length > 0);
-  const stages = [...Object.keys(s.config.stages), 'merge'];
 
-  const rows = [];
-  for (const t of tickets) {
+  const row = async (t: Ticket) => {
     const open = v.expanded.includes(t.iid);
     const panel = v.panel?.iid === t.iid ? v.panel.kind : null;
     const stuck = t.status === 'escalated' || t.status === 'blocked';
     const canDrop = !['merging', 'merged', 'dropped'].includes(t.status);
-    const deps = canDrop ? m.dependentsOf(s, t.iid) : [];
-    const summary = t.lastSummary ? t.lastSummary.split('/').pop() : null;
+    const showActions = (open || stuck) && t.status !== 'merging';
 
     let notes: string[] = [];
     if (open) {
@@ -194,26 +203,41 @@ export async function renderBoard($: Engine, e: any) {
       }
     }
 
-    rows.push(
-      <Box key={`t-${t.iid}`} flexDirection="column" borderStyle="round" borderDimColor paddingX={1}>
-        <Box flexDirection="row" gap={1}>
-          <Button key={`x-${t.iid}`} plain onPress={() => toggle($, t.iid)}>
-            {open ? '▾' : '▸'} {t.ref} {t.title}
-          </Button>
-          {t.status !== 'waiting' && <Text color={STATUS_COLOR[t.status]}>{t.status}</Text>}
-          <Text dimColor>{where(s, t)}</Text>
-        </Box>
-        {t.model && (
-          <Text dimColor>
-            implement model: {t.model.current}
-            {t.model.stepUps.length ? ` (stepped up ${t.model.stepUps.map((u) => `${u.from} to ${u.to}`).join(', ')})` : ''}
-          </Text>
-        )}
-        {summary && !open && <Text dimColor>last: {summary}</Text>}
-        {(t.labelFailures ?? []).length > 0 && <Text color="yellow">label write failed: {(t.labelFailures ?? []).join(', ')}</Text>}
+    const failed = (t.labelFailures ?? []).length > 0;
+    const suffix = failed ? ' · label write failed' : '';
+    const second = `${shorten(detail(s, t), Math.max(width - 2 - suffix.length, 1))}${suffix}`;
+    const first = open ? `▾ ${t.ref} ${t.title}` : shorten(`▸ ${t.ref} ${t.title}`, width);
 
-        {t.status !== 'merging' && (
-          <Box flexDirection="row" gap={2} flexWrap="wrap">
+    return (
+      <Box key={`t-${t.iid}`} flexDirection="column">
+        <Button key={`x-${t.iid}`} plain onPress={() => toggle($, t.iid)}>
+          {first}
+        </Button>
+        <Box paddingLeft={2}>
+          <Text color={failed ? 'yellow' : stuck ? STATUS_COLOR[t.status] : undefined} dimColor={!failed && !stuck}>
+            {second}
+          </Text>
+        </Box>
+        {stuck && (
+          <Box paddingLeft={2}>
+            <Text color={STATUS_COLOR[t.status]}>{`${t.status} at ${t.escalation?.stage ?? t.stage ?? 'start'}: ${t.escalation?.reason ?? ''}`}</Text>
+          </Box>
+        )}
+        {open && t.model && (
+          <Box paddingLeft={2}>
+          <Text dimColor>
+            {`implement model: ${t.model.current}${t.model.stepUps.length ? ` (stepped up ${t.model.stepUps.map((u) => `${u.from} to ${u.to}`).join(', ')})` : ''}`}
+          </Text>
+          </Box>
+        )}
+        {open && failed && (
+          <Box paddingLeft={2}>
+            <Text color="yellow">{`label write failed: ${(t.labelFailures ?? []).join(', ')}`}</Text>
+          </Box>
+        )}
+
+        {showActions && (
+          <Box flexDirection="row" gap={2} flexWrap="wrap" paddingLeft={2}>
             {stuck && (
               <Button key={`retry-${t.iid}`} onPress={() => act($, () => decide($, t.iid, { kind: 'retry' }, 'pane'))}>
                 Retry
@@ -278,6 +302,19 @@ export async function renderBoard($: Engine, e: any) {
             ))}
           </Box>
         )}
+      </Box>
+    );
+  };
+
+  const sections = [];
+  for (const group of ['progress', 'queued', 'completed'] as Group[]) {
+    const list = groups[group];
+    const rows = [];
+    for (const t of list) rows.push(await row(t));
+    sections.push(
+      <Box key={`g-${group}`} flexDirection="column">
+        <Text bold>{heading(group, list)}</Text>
+        {rows}
       </Box>,
     );
   }
@@ -288,7 +325,6 @@ export async function renderBoard($: Engine, e: any) {
         <Text bold>
           Run {s.runId} into {s.integration.branch}: {s.status}
         </Text>
-        <Text dimColor>{counts}</Text>
       </Box>
       {(s.status === 'paused' || labelFailed) && (
         <Box flexDirection="row" gap={2}>
@@ -305,7 +341,7 @@ export async function renderBoard($: Engine, e: any) {
         </Box>
       )}
       {actionPanel($, s, v, { Box, Text, Button, Input, Select })}
-      {rows}
+      {sections}
       {s.mergeQueue.length > 0 && <Text dimColor>Merge queue: {s.mergeQueue.join(' → ')}</Text>}
     </Box>
   );

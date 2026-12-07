@@ -65,6 +65,25 @@ Each bead names a model (`haiku`, `sonnet` or `opus`) for the `implement` stage.
 `inflow.yaml`, if set, overrides every bead's. After two failed attempts (gates failed, or review asked for changes; one run that fails several gates is one attempt)
 the next attempt steps up a model; the board shows step-ups.
 
+## Board
+
+The board pane groups the run's beads under three headings with counts, in this order:
+
+- **In progress**: active and merging beads, plus escalated and blocked ones. Escalated and blocked beads come
+  first, are marked "needs a decision", and show their actions (Retry, Retry with guidance, Go to stage, Block, Drop)
+  without being opened. Each row shows the bead id and title, then its current stage, attempt and model.
+- **Queued**: waiting beads, each saying which beads it waits on, or that it waits for a free slot.
+- **Completed**: merged beads, and dropped ones, marked "dropped" with the branch kept. The heading counts merged
+  beads and gives dropped ones apart: "Completed (3, 1 dropped)".
+
+An empty group still shows its heading, with 0. Other beads show their actions only when you open them; opening one
+also shows its full title, worktree link, last failure, handoff notes, history and model step-ups. Titles are
+shortened to the pane width rather than wrapped.
+
+Before a run the board is the preview: every bead is in Queued ("starts now", "waiting on ...", or "waiting for a free
+slot", with its model), with the checkout folder and branch, any warnings, and Start and Cancel. After a run ends the
+final state stays on the board until the next preview replaces it.
+
 ## Commands
 
 ```
