@@ -8,8 +8,15 @@
     "allowImportingTsExtensions": true,
     "erasableSyntaxOnly": true,
     "verbatimModuleSyntax": true,
-    "types": ["node"],
+    "types": [
+      "node"
+    ],
     "skipLibCheck": true
   },
-  "include": ["cli", "hooks/core", "test"]
+  "include": [
+    "cli",
+    "hooks/core",
+    "test",
+    "e2e"
+  ]
 }

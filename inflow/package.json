@@ -2,7 +2,7 @@
   "name": "inflow",
   "version": "0.1.0",
   "private": true,
-  "description": "Ticket workflow mod for Claude Code, with its inflow CLI",
+  "description": "inflow for Claude Code: /inflow:plan writes a beads task graph, /inflow:make runs it",
   "type": "module",
   "bin": {
     "inflow": "./cli/bin/inflow.ts"
@@ -12,7 +12,8 @@
   },
   "scripts": {
     "test": "node --test --test-reporter=spec 'cli/test/**/*.spec.ts' 'test/**/*.spec.ts'",
-    "typecheck": "tsc -p tsconfig.node.json"
+    "typecheck": "tsc -p tsconfig.node.json",
+    "test:e2e": "node --test --test-reporter=spec 'e2e/**/*.e2e.ts'"
   },
   "dependencies": {
     "yaml": "^2.9.1"

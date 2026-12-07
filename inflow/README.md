@@ -1,10 +1,16 @@
 # inflow
 
-A Claude Code mod that runs a batch of GitLab or GitHub tickets through the stages defined in a
-project's `.claude/inflow.yaml`. Each ticket gets its own branch and worktree cut from the session's
-current branch. Each stage runs as a subagent with its own mission, model, effort and tools, or as shell
-gates. A ticket merges back into the session's branch with `--no-ff` once its gates pass on the exact
-content being merged. Nothing is pushed.
+A Claude Code plugin in two phases, each a skill:
+
+- **`/inflow:plan <idea | ticket refs>`** reads the input and the code, asks only what they can't answer, settles
+  gaps in the tickets (updating a ticket only with your permission), investigates dependencies, sizes the work into
+  beads with an implementer model each, and writes the whole graph to beads in one step. The plan is done when you
+  approve it. If you refuse an update to a ticket that has gaps, planning stops and no beads are written.
+- **`/inflow:make [epic id]`** checks for `bd`, a beads database and an approved plan with open work, and refuses,
+  changing nothing, if any is missing. Otherwise it previews the run; you press Start on the board or say to start.
+  Each bead gets its own branch and worktree cut from the session's branch, runs through the stages in
+  `.claude/inflow.yaml` (subagents with their own mission, model and tools, or shell gates), and merges back with
+  `--no-ff` once its gates pass on the exact content being merged. Nothing is pushed.
 
 The design is in [docs/PRD-inflow.md](../docs/PRD-inflow.md). An example workflow file is in
 [examples/inflow.yaml](examples/inflow.yaml).
@@ -18,37 +24,65 @@ claude plugin install inflow@inflow
 
 ## Requirements
 
+- macOS or Linux, x64 or arm64. Other platforms get a "not supported" message.
 - Node 22.18 or later, for the `inflow` CLI.
-- `glab` or `gh`, signed in to the project's tracker.
-- Run `npm install` in this folder once.
+- `glab` or `gh`, signed in, only when plans come from tracker tickets.
+- `bd` comes with the plugin: at the first session start inflow downloads beads 1.3.4 for your OS and
+  architecture (48 to 54 MB) from the official GitHub release into `${CLAUDE_PLUGIN_DATA}/bd/1.3.4/`, checks it
+  against the SHA-256 pinned in `cli/src/bd/pins.ts`, and always uses that copy. It never installs anything
+  system-wide or changes your PATH. Offline, the session starts anyway; plan and make retry the download.
+
+## Beads
+
+The beads database lives in `.beads/` at the root of the repository's main worktree and is shared by its linked
+worktrees. It stays on this machine: inflow keeps it out of git through `.git/info/exclude`, and creates it without
+letting `bd init` commit, edit `.gitignore`, install hooks or touch `AGENTS.md`/`CLAUDE.md`. If `.beads/` was made by
+another `bd`, inflow stops and asks you before touching it.
+
+During a run only the orchestrator writes beads: a bead is claimed when it starts and closed when it merges. A
+dropped bead goes back to open with the `inflow:dropped` label, so whatever depends on it stays blocked.
+
+## Implementer model
+
+Each bead names a model (`haiku`, `sonnet` or `opus`) for the `implement` stage. `stages.implement.model` in
+`inflow.yaml`, if set, overrides every bead's. After two failed attempts (gates failed, or review asked for changes)
+the next attempt steps up a model; the board shows step-ups.
 
 ## Commands
 
 ```
+/inflow:plan <idea | ticket refs>
+/inflow:make [epic id]
 /inflow init [--force]
 /inflow check
-/inflow run <tickets> [--after A:B] [--ignore-edge A:B] [--yes]
-/inflow start
 /inflow status
 /inflow resume
+/inflow resolve <bead> retry [guidance] | goto <stage> [guidance] | block [reason]
+/inflow drop <bead> [--dependents=drop|detach] [reason]
+/inflow stop <bead>
+/inflow cancel
+/inflow sync-labels
 ```
 
 `/inflow init` writes `.claude/inflow.yaml` from what the repository holds: it picks gates from `package.json`,
 `composer.json`, phpunit, phpcs, phpstan, Cargo, Go, pytest, ruff or a Makefile, notes a DDEV project, and gitignores
 the run folders. With no test command found, it writes a placeholder gate that fails until you replace it.
 
-`/inflow run` checks everything first and shows the dependency graph; `/inflow start` begins the run.
-
 ## Layout
 
-- `hooks/register.ts`: commands, the `report` tool, agent offers and turn completion.
-- `hooks/runtime.ts`: calls `inflow`, spawns agents, saves `state.json`, posts notices.
-- `hooks/core/`: the run's state machine and prompts, pure and tested with Node.
-- `cli/`: the deterministic CLI, `inflow`, for config, tracker, graph, worktrees, gates and merging.
+- `skills/plan`, `skills/make`: the two phases.
+- `hooks/register.ts`: the mod: `/inflow` controls, the `preview_run`/`start_run`/`resolve`/`report` tools, guardrails.
+- `hooks/runtime.ts`: calls `inflow`, spawns agents, saves `state.json`, serializes bead writes, posts notices.
+- `hooks/core/`: the run's state machine, model routing and prompts, pure and tested with Node.
+- `cli/`: the deterministic CLI, `inflow`: bd install, plans, tickets, make preflight, beads, worktrees, gates, merging.
 
 ## Tests
 
 ```bash
-npm test
+npm test              # unit and integration
 npm run typecheck
+npm run test:e2e      # plan, approval and a run against the real pinned bd (downloads it once)
+claude plugin test    # the mod
 ```
+
+CI runs all four on Linux and macOS, x64 and arm64 (`.github/workflows/test.yml`).
