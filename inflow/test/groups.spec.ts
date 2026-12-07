@@ -1,38 +1,8 @@
 // The board's groups: status to group, the board row and shortening. Unit tier, no engine.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { parse } from 'yaml';
-import { validateConfig } from '../cli/src/config.ts';
 import { boardRow, groupOf, shorten } from '../hooks/core/groups.ts';
-import { newTicket, type RunState, type TicketStatus } from '../hooks/core/state.ts';
-
-const YAML = `version: 1
-defaults: { model: sonnet, max_parallel: 1 }
-gates: { test: "true" }
-start: implement
-stages:
-  implement:
-    mission: Implement {{bead.id}}.
-    max_visits: 6
-    next: verify
-  verify:
-    gates: [test]
-    outcomes: { pass: merge, fail: implement }
-    max_visits: 6
-merge: { on_gate_fail: implement }
-`;
-
-function run(ids: string[]): RunState {
-  const config = validateConfig(parse(YAML)).config!;
-  assert.ok(config);
-  const tickets: RunState['tickets'] = {};
-  for (const id of ids) tickets[id] = newTicket({ iid: id, ref: id, title: id, url: '', dependsOn: [], model: { current: 'haiku', fails: 0, stepUps: [] } });
-  return {
-    version: 1, runId: 'r1', status: 'running',
-    integration: { root: '/repo', branch: 'main', startHead: 'a', lastMergeHead: null },
-    config, order: ids, tickets, mergeQueue: [], reports: {}, abandonedAgents: [], createdAt: 0, completedAt: null,
-  };
-}
+import type { TicketStatus } from '../hooks/core/state.ts';
 
 test('every status is in exactly one group', () => {
   const all: Record<TicketStatus, string> = {

@@ -50,7 +50,9 @@ are `/inflow:plan` and `/inflow:make`. Neither sets `disable-model-invocation`, 
 approval and the go-ahead to start a run still come from the person: a yes relayed by a coordinator counts only when
 it is the person's own answer to that question.
 
-`/inflow:make` is the only way to start a run. It previews the run, and the person starts it by saying so, which calls the `start_run` tool. Starting re-runs the preflight. `/inflow run` and `/inflow start`
+`/inflow:make` is the only way to start a run. It previews the run, and the person starts it by
+saying so, which calls the `start_run` tool. Starting re-runs the preflight. `/inflow run` and
+`/inflow start`
 are gone. The `/inflow` command keeps the controls of a run that exists:
 
 ```

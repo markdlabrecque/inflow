@@ -1,4 +1,4 @@
-// Run actions shared by the commands, and the main-conversation tools.
+// Run actions shared by the commands and the main-conversation tools.
 import type { EngineInterface as Engine } from 'claude-code';
 import * as m from './core/machine.ts';
 import { repoRoot } from './core/root.ts';
