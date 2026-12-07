@@ -294,10 +294,11 @@ test('a re-plan that makes a finished bead depend on a new bead is refused and w
   assert.match(dry.problems[0], /schema -> extra: .*already started or finished.*kept as it is.*remove the dependency or put the work in a new bead/i);
   const w = inflow(main, 'plan', 'write', '--file', f);
   assert.equal(w.code, 1);
-  assert.equal(w.out.error.kind ?? w.out.kind, 'plan_refused');
+  assert.equal(w.out.error.kind, 'plan_refused');
   const shown = ok(main, 'plan', 'show');
   assert.ok(!shown.plan.beads.some((b: any) => b.key === 'extra'));
-  assert.equal(shown.approved, true, 'the approval still stands, so the graph still matches its hash');
+  assert.deepEqual(shown.problems, [], 'beads and the plan still agree on every blocker');
+  assert.equal(shown.approved, true, 'the epic was not rewritten, so the approval still stands');
 });
 
 test('nothing leaked: main untouched, merges only on feature, beads never in git, HOME clean', () => {

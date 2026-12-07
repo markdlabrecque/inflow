@@ -9,7 +9,7 @@ import { renderPlan, toBead, type Plan } from '../src/plan/model.ts';
 import { bdPath } from '../src/bd/install.ts';
 import { BD_VERSION } from '../src/bd/pins.ts';
 import { createTicket, droppedLines, readTickets, updateTicket } from '../src/plan/tickets.ts';
-import { lockedEdgeProblems, checkShape, checkTickets, dryRunPlan, planClash, writePlan, type PlanFile } from '../src/plan/write.ts';
+import { checkShape, checkTickets, dryRunPlan, lockedEdgeProblems, planClash, writePlan, type PlanFile } from '../src/plan/write.ts';
 import { FakeTracker } from '../src/tracker/fake.ts';
 import { fakeTracker, makeRepo, tmp } from './helpers.ts';
 
