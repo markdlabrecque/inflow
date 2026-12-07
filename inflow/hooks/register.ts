@@ -15,7 +15,7 @@ const AGENT_PREFIX = 'inflow:';
 
 const HELP = `inflow runs in two phases, each a skill:
   /inflow:plan <idea, or ticket refs>   shape the work and write an approved beads task graph
-  /inflow:make [epic id]                run the approved graph: preview, then Start
+  /inflow:make [epic id]                run the approved graph: preview, then start when you say so
 
 Controls for a run:
   /inflow init [--force]   write .claude/inflow.yaml from what the repository holds
@@ -132,11 +132,11 @@ async function handle($: Engine, sub: string, rest: string[]): Promise<string> {
         rt.pending = { root, epic, preflight: r.out };
         await bump($);
         const shown = await openBoard($);
-        return [preview(r.out, rt.pending.root), 'Press Start on the Inflow board, or tell me to start and I will call start_run.', shown].filter(Boolean).join('\n\n');
+        return [preview(r.out, rt.pending.root), 'Tell me to start and I will call start_run, or /inflow cancel to discard the preview.', shown].filter(Boolean).join('\n\n');
       }
       case 'status': {
         const shown = await openBoard($);
-        return [rt.state ? board(rt.state) : rt.pending ? 'A run is previewed: press Start on the Inflow board, or say to start it.' : 'No workflow run in this session. Run /inflow:make to preview one.', shown].filter(Boolean).join('\n\n');
+        return [rt.state ? board(rt.state) : rt.pending ? 'A run is previewed. Say to start it, or /inflow cancel to discard it.' : 'No workflow run in this session. Run /inflow:make to preview one.', shown].filter(Boolean).join('\n\n');
       }
       case 'cancel':
         return cancelPreview($);

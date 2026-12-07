@@ -133,6 +133,12 @@ export function statusLine(s: RunState): string {
   return `inflow ${s.runId}${s.status === 'running' ? '' : ` (${s.status})`}: ${parts.join(' · ')}`;
 }
 
+/** Why a bead is blocked: the detail of its last 'blocked' history entry, if any. */
+function blockReason(t: Ticket): string | undefined {
+  for (let i = t.history.length - 1; i >= 0; i--) if (t.history[i]!.event === 'blocked') return t.history[i]!.detail;
+  return undefined;
+}
+
 export function board(s: RunState): string {
   const lines = [`Run ${s.runId} into ${s.integration.branch}, ${s.status}. ${statusLine(s).split(': ')[1] ?? ''}`, ''];
   for (const iid of s.order) {
@@ -142,7 +148,10 @@ export function board(s: RunState): string {
     else if (t.status === 'escalated') where = `${t.status} at ${t.escalation?.stage ?? 'start'}: ${t.escalation?.reason ?? ''}`;
     else if (t.status === 'merged') where = `${t.status} as ${t.mergeCommit?.slice(0, 10) ?? ''}`;
     else if (t.status === 'dropped') where = `${t.status} (${t.dropped?.reason ?? ''}; branch kept)`;
-    else if (t.status === 'blocked') where = `${t.status} until you retry, send it to a stage or drop it`;
+    else if (t.status === 'blocked') {
+      const reason = blockReason(t);
+      where = `${t.status}${reason ? ` (${reason})` : ''} until you retry, send it to a stage or drop it`;
+    }
     else if (t.stage) where = `${t.status} in ${t.stage}${t.visits[t.stage] ? ` (visit ${t.visits[t.stage]})` : ''}`;
     else where = t.status;
     lines.push(`- ${t.ref} ${t.title}: ${where}`);

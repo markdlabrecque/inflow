@@ -1,4 +1,4 @@
-// Run actions shared by the commands, the main-conversation tools and the board pane.
+// Run actions shared by the commands, and the main-conversation tools.
 import type { EngineInterface as Engine } from 'claude-code';
 import * as m from './core/machine.ts';
 import { repoRoot } from './core/root.ts';
@@ -7,8 +7,8 @@ import { type Decision, type RunState } from './core/state.ts';
 import { bump } from './board-state.ts';
 import { activeFile, beadWrite, board, loadActive, mutate, registerAgentTypes, rt, save, inflow, inflowError } from './runtime.ts';
 
-/** Apply a decision from a command, the resolve tool or the pane: the one resolver. */
-export async function decide($: Engine, iid: string, d: Decision, source: 'command' | 'main' | 'pane'): Promise<string> {
+/** Apply a decision from a command or the resolve tool: the one resolver. */
+export async function decide($: Engine, iid: string, d: Decision, source: 'command' | 'main'): Promise<string> {
   if (!rt.state || rt.state.status === 'complete') return 'No workflow run is active in this session.';
   const id = iid.replace(/^#/, '');
   const out = await mutate($, (st, now) => m.resolve(st, id, d, now, source));
@@ -111,7 +111,7 @@ export async function cancelPreview($: Engine): Promise<string> {
 }
 
 /** A person stops an active ticket; it escalates with "stopped by person". */
-export async function stopTicket($: Engine, iid: string, source: 'pane' | 'command'): Promise<string> {
+export async function stopTicket($: Engine, iid: string, source: 'command'): Promise<string> {
   if (!rt.state || rt.state.status === 'complete') return 'No workflow run is active in this session.';
   const out = await mutate($, (st, now) => m.stopByPerson(st, iid, now, source));
   return out?.message ?? 'No workflow run is active in this session.';

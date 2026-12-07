@@ -7,7 +7,7 @@ A Claude Code plugin in two phases, each a skill:
   beads with an implementer model each, and writes the whole graph to beads in one step. The plan is done when you
   approve it. If you refuse an update to a ticket that has gaps, planning stops and no beads are written.
 - **`/inflow:make [epic id]`** checks for `bd`, a beads database and an approved plan with open work, and refuses,
-  changing nothing, if any is missing. Otherwise it previews the run; you press Start on the board or say to start.
+  changing nothing, if any is missing. Otherwise it previews the run; you tell the main conversation to start.
   Each bead gets its own branch and worktree cut from the session's branch, runs through the stages in
   `.claude/inflow.yaml` (subagents with their own mission, model and tools, or shell gates), and merges back with
   `--no-ff` once its gates pass on the exact content being merged. Nothing is pushed.
@@ -63,26 +63,24 @@ dropped bead goes back to open with the `inflow:dropped` label, so whatever depe
 
 Each bead names a model (`haiku`, `sonnet` or `opus`) for the `implement` stage. `stages.implement.model` in
 `inflow.yaml`, if set, overrides every bead's. After two failed attempts (gates failed, or review asked for changes; one run that fails several gates is one attempt)
-the next attempt steps up a model; the board shows step-ups.
+the next attempt steps up a model; `/inflow status` shows step-ups.
 
 ## Board
 
-The board pane groups the run's beads under three headings with counts, in this order:
+The board pane is a read-only list: the first line is `Integration branch: <branch>`, then one line per bead in run
+order, with its state, id and title. The state is always one of three words:
 
-- **In progress**: active and merging beads, plus escalated and blocked ones. Escalated and blocked beads come
-  first, are marked "needs a decision", and show their actions (Retry, Retry with guidance, Go to stage, Block, Drop)
-  without being opened. Each row shows the bead id and title, then its current stage, attempt and model.
-- **Queued**: waiting beads, each saying which beads it waits on, or that it waits for a free slot.
-- **Completed**: merged beads, and dropped ones, marked "dropped" with the branch kept. The heading counts merged
-  beads and gives dropped ones apart: "Completed (3, 1 dropped)".
+- **in progress**: active and merging beads, plus escalated and blocked ones.
+- **queued**: waiting beads.
+- **completed**: merged and dropped beads.
 
-An empty group still shows its heading, with 0. Other beads show their actions only when you open them; opening one
-also shows its full title, worktree link, last failure, handoff notes, history and model step-ups. Titles are
-shortened to the pane width rather than wrapped.
+Each bead has exactly one line, cut to the pane width rather than wrapped. The board draws no buttons, fields,
+links, group headings, counts or second lines. You act through the `/inflow` commands (`/inflow status` shows a
+bead's stage, step-ups, why it waits or is blocked, and its block reason) or by telling the main conversation.
 
-Before a run the board is the preview: every bead is in Queued ("starts now", "waiting on ...", or "waiting for a free
-slot", with its model), with the checkout folder and branch, any warnings, and Start and Cancel. After a run ends the
-final state stays on the board until the next preview replaces it.
+Before a run the board is the preview: the integration branch and every bead as queued. The same first line
+shows during a run (running or paused) and after it ends, and the final state stays on the board until the next
+preview replaces it.
 
 ## Commands
 

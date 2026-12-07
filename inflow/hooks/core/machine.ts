@@ -572,7 +572,7 @@ export function onDropped(s: RunState, iid: string, warnings: string[], now: num
   log(t, now, 'scheduler', 'cleaned up', { detail: warnings.join('; ') || undefined });
 }
 
-/** A person stops an active ticket from the pane: its agent or gate is abandoned and it escalates. */
+/** A person stops an active ticket by a person: its agent or gate is abandoned and it escalates. */
 export function stopByPerson(s: RunState, iid: string, now: number, source: Source): Outcome {
   const t = s.tickets[iid];
   if (!t) return { ok: false, message: `${iid} is not in this run.` };
