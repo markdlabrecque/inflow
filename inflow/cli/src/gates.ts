@@ -92,12 +92,8 @@ export async function runGates(opts: {
     if (after.length || treeAfter !== tree) {
       results.push({ gate: name, status: 'fail', reused: false, log, exitCode: r.code });
       appendRecord(repo, runId, ticket, { gate: name, tree, passed: false, at: new Date().toISOString(), log, exitCode: r.code });
-      return {
-        status: 'fail',
-        tree,
-        results,
-        failure: { gate: name, reason: 'gate_modified_worktree', log, failed: [name] },
-      };
+      failures.push({ gate: name, reason: 'gate_modified_worktree', log });
+      break;
     }
     const passed = r.code === 0;
     appendRecord(repo, runId, ticket, { gate: name, tree, passed, at: new Date().toISOString(), log, exitCode: r.code });

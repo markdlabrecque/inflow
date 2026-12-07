@@ -93,6 +93,22 @@ test('a gate that modifies files stops the run before later gates', async () => 
   assert.deepEqual(r.results.map((x) => x.gate), ['test']);
 });
 
+test('a modifying gate after a normal failure keeps the earlier failure and skips later gates', async () => {
+  const yaml = INFLOW_YAML.replace('lint: "true"', 'lint: "echo changed >> shared.txt"\n  extra: "true"');
+  const { repo, cfg, start } = await setup(yaml);
+  const { worktree } = await start('1');
+  commitFile(worktree, 'FAIL', 'x');
+  const r = await runGates({ repo, cfg, runId: RUN, ticket: '1', gates: ['test', 'lint', 'extra'], reuse: false });
+  assert.equal(r.status, 'fail');
+  assert.equal(r.failure?.gate, 'test');
+  assert.equal(r.failure?.reason, 'exit_code');
+  assert.deepEqual(r.failure?.failed, ['test', 'lint']);
+  assert.deepEqual(r.results.map((x) => x.gate), ['test', 'lint']);
+  const log = readFileSync(r.failure!.log, 'utf8');
+  assert.match(log, /== test: exit_code/);
+  assert.match(log, /== lint: gate_modified_worktree/);
+});
+
 test('reuse skips passed gates and reruns only the failed one', async () => {
   const { repo, cfg, start } = await setup();
   const { worktree } = await start('1');
