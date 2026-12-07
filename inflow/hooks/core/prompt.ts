@@ -20,7 +20,7 @@ export const AGENT_SYSTEM_PROMPT = `You are one stage of a workflow, working on 
 
 Rules:
 - Your working directory is the bead's worktree. Read and change files only there.
-- Never run bd or touch .beads/: the workflow keeps the plan's records itself.
+- The project's own beads are off limits, reading included, whether through bd, the inflow CLI or files in .beads/: the workflow keeps the plan's records itself, and the guard refuses bd run directly. Using bd on temporary repositories, from tests and scripts, is fine.
 - Commit your work on the current branch. Never push, switch branches, merge, rebase, reset, or touch other worktrees or the main checkout.
 - Your report summary is saved as the note for later stages, so put in it whatever they need to know.
 - When you are done, call the ${REPORT_TOOL} tool exactly once with your outcome and a summary, then end your turn.
@@ -49,6 +49,13 @@ export function beadGates(cfg: Config): { name: string; run: string }[] {
   return Object.values(cfg.gates).filter((g) => wanted.has(g.name)).map((g) => ({ name: g.name, run: g.run }));
 }
 
+/** Lines for one gate: "- name: command", or an indented block when the command has several lines. */
+export function gateLines(name: string, run: string): string[] {
+  const lines = run.replace(/\n+$/, '').split('\n');
+  if (lines.length <= 1) return [`- ${name}: ${lines[0] ?? ''}`];
+  return [`- ${name}:`, ...lines.map((l) => `    ${l}`)];
+}
+
 /** The task prompt for one agent visit. stage null is the built-in resolve_conflicts stage. */
 export function agentPrompt(opts: {
   s: RunState;
@@ -58,6 +65,8 @@ export function agentPrompt(opts: {
   outcomes: string[];
   handoffFiles: string[];
   nudge: boolean;
+  /** The worktree's HEAD just before the spawn; the passed-gates note shows only when it equals the gate commit. */
+  head?: string | null;
 }): string {
   const { s, t, stage, visit } = opts;
   const cfg: Config = s.config;
@@ -73,16 +82,16 @@ export function agentPrompt(opts: {
     parts.push(
       '',
       'Gates this bead must pass before it can merge. Run each from the worktree root and fix what fails before you report done:',
-      ...gates.map((g) => `- ${g.name}: ${g.run}`),
+      ...gates.flatMap((g) => gateLines(g.name, g.run)),
     );
   }
   const passed = stage !== 'implement' ? t.gatesPassed : null;
-  if (passed && passed.gates.length) {
+  if (passed && passed.gates.length && opts.head && opts.head === passed.commit) {
     const byName = new Map(beadGates(cfg).map((g) => [g.name, g.run]));
     parts.push(
       '',
       `These gates already passed on commit ${passed.commit}. Do not rerun them without a specific reason; you may still run a targeted command to check a concern:`,
-      ...passed.gates.map((g) => `- ${g}${byName.has(g) ? `: ${byName.get(g)}` : ''}`),
+      ...passed.gates.flatMap((g) => (byName.has(g) ? gateLines(g, byName.get(g)!) : [`- ${g}`])),
     );
   }
   if (t.lastFailure) parts.push('', `Read this first; it explains why the bead came back to this stage: ${t.lastFailure}`);

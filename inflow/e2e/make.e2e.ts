@@ -236,6 +236,7 @@ test('make runs from the linked worktree in dependency order; a crash between me
   const rec = ok(linked, 'git', 'reconcile', '--run-id', runId);
   assert.equal(rec.consistent, true, JSON.stringify(rec.problems));
   const synced = ok(linked, 'beads', 'sync', '--run-id', runId);
+  assert.equal(synced.changedOutside, undefined, 'a normal run reports nothing');
   assert.ok(synced.corrected.some((c: any) => c.id === ids.schema && c.to === 'closed'), JSON.stringify(synced));
   assert.equal(bead(main, ids.schema!).status, 'closed');
   m.prepareResume(s);
@@ -282,6 +283,57 @@ test('a dry run of a re-plan after the run keeps the beads the run touched', () 
   assert.equal(bead(main, ids.schema!).status, 'closed');
 });
 
+test('a re-plan that makes a finished bead depend on a new bead is refused and writes nothing', () => {
+  const extra = { ...PLAN.beads[0]!, key: 'extra', title: 'Extra', deps: [] };
+  const beads = [...PLAN.beads.map((b) => (b.key === 'schema' ? { ...b, deps: [{ key: 'extra', type: 'blocks', reason: 'needs it' }] } : b)), extra];
+  const f = join(scratch, 'plan-locked-edge.json');
+  writeFileSync(f, JSON.stringify({ ...PLAN, beads }));
+  const dryRun = inflow(main, 'plan', 'write', '--dry-run', '--file', f);
+  assert.equal(dryRun.code, 1);
+  const dry = dryRun.out;
+  assert.equal(dry.problems.length, 1);
+  assert.match(dry.problems[0], /schema -> extra: .*already started or finished.*kept as it is.*remove the dependency or put the work in a new bead/i);
+  const w = inflow(main, 'plan', 'write', '--file', f);
+  assert.equal(w.code, 1);
+  assert.equal(w.out.error.kind, 'plan_refused');
+  const shown = ok(main, 'plan', 'show');
+  assert.ok(!shown.plan.beads.some((b: any) => b.key === 'extra'));
+  assert.deepEqual(shown.problems, [], 'beads and the plan still agree on every blocker');
+  assert.equal(shown.approved, true, 'the epic was not rewritten, so the approval still stands');
+});
+
+test('a change made behind the run\'s back is reported once, with the bead and field; the run\'s own writes never are', () => {
+  const bd = join(dataDir, 'bd', '1.3.4', 'bd');
+  const env = { ...process.env, BD_DISABLE_METRICS: '1', DO_NOT_TRACK: '1', BD_NON_INTERACTIVE: '1', DOLT_ROOT_PATH: join(dataDir, 'dolt-root') };
+  const direct = (...args: string[]) => {
+    const r = spawnSync(bd, args, { cwd: main, env, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  const seen = join(main, '.git', 'inflow', 'beads-seen.json');
+  const runId = 'e2e-outside';
+  ok(linked, 'make', 'start', '--run-id', runId, '--epic', epic);
+  assert.equal(existsSync(seen), true, 'starting a run saves the first snapshot');
+
+  // The run's own write reports nothing.
+  const own = ok(linked, 'beads', 'drop', '--bead', ids.docs!, '--reason', 'still out of scope');
+  assert.equal(own.changedOutside, undefined);
+
+  direct('update', ids.ui!, '--add-label=outside-edit');
+  const first = ok(linked, 'beads', 'drop', '--bead', ids.docs!, '--reason', 'still out of scope');
+  assert.deepEqual(first.changedOutside, [{ id: ids.ui, change: 'changed', fields: ['labels'] }]);
+  assert.equal(first.outsideCheckError, undefined);
+  const second = ok(linked, 'beads', 'drop', '--bead', ids.docs!, '--reason', 'still out of scope');
+  assert.equal(second.changedOutside, undefined, 'reported once');
+
+  // Put it back; finish reports that change too, and removes the snapshot with the marker.
+  direct('update', ids.ui!, '--remove-label=outside-edit');
+  const done = ok(linked, 'make', 'finish', '--run-id', runId, '--epic', epic);
+  assert.equal(done.cleared, true);
+  assert.deepEqual(done.changedOutside, [{ id: ids.ui, change: 'changed', fields: ['labels'] }]);
+  assert.equal(existsSync(seen), false);
+  assert.equal(ok(main, 'plan', 'context').activeRun, null);
+});
+
 test('nothing leaked: main untouched, merges only on feature, beads never in git, HOME clean', () => {
   assert.equal(sh(main, 'log', '-1', '--format=%s', 'main'), 'initial');
   assert.equal(sh(main, 'status', '--porcelain'), '');
@@ -320,7 +372,7 @@ function drive(opts: { skipClose?: Set<string>; stopWhen?: (s: RunState) => bool
     switch (a.kind) {
       case 'start': {
         ok(root, 'beads', 'fetch', ...run);
-        ok(root, 'beads', 'claim', '--bead', a.iid);
+        assert.equal(ok(root, 'beads', 'claim', '--bead', a.iid).changedOutside, undefined);
         const st = ok(root, 'git', 'start', ...run, '--integration-branch', s.integration.branch);
         m.onStarted(s, a.iid, st.status === 'setup_failed' ? { status: 'setup_failed', setupLog: st.setupLog } : { status: 'started' }, now());
         break;
@@ -358,13 +410,13 @@ function drive(opts: { skipClose?: Set<string>; stopWhen?: (s: RunState) => bool
         break;
       }
       case 'finish': {
-        if (!opts.skipClose?.has(a.iid)) ok(root, 'beads', 'close', '--bead', a.iid, '--reason', `merged as ${s.tickets[a.iid]!.mergeCommit}`);
+        if (!opts.skipClose?.has(a.iid)) assert.equal(ok(root, 'beads', 'close', '--bead', a.iid, '--reason', `merged as ${s.tickets[a.iid]!.mergeCommit}`).changedOutside, undefined);
         ok(root, 'git', 'cleanup', ...run, '--integration-branch', s.integration.branch);
         m.onFinished(s, a.iid, [], now());
         break;
       }
       case 'drop': {
-        ok(root, 'beads', 'drop', '--bead', a.iid, '--reason', s.tickets[a.iid]!.dropped?.reason ?? 'dropped');
+        assert.equal(ok(root, 'beads', 'drop', '--bead', a.iid, '--reason', s.tickets[a.iid]!.dropped?.reason ?? 'dropped').changedOutside, undefined);
         for (const dep of a.detach) ok(root, 'beads', 'detach', '--bead', dep, '--blocker', a.iid, '--reason', 'dropped');
         if (existsSync(worktreeOf(s, a.iid))) ok(root, 'git', 'cleanup', ...run, '--integration-branch', s.integration.branch, '--keep-branch');
         m.onDropped(s, a.iid, [], now());

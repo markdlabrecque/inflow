@@ -138,13 +138,14 @@ export function board(s: RunState): string {
   for (const iid of s.order) {
     const t = s.tickets[iid]!;
     let where = '';
-    if (t.status === 'waiting') where = `on ${t.dependsOn.filter((d) => s.tickets[d]?.status !== 'merged').join(', ')}`;
-    else if (t.status === 'escalated') where = `at ${t.escalation?.stage ?? 'start'}: ${t.escalation?.reason ?? ''}`;
-    else if (t.status === 'merged') where = `as ${t.mergeCommit?.slice(0, 10) ?? ''}`;
-    else if (t.status === 'dropped') where = `(${t.dropped?.reason ?? ''}; branch kept)`;
-    else if (t.status === 'blocked') where = 'until you retry, send it to a stage or drop it';
-    else if (t.stage) where = `in ${t.stage}${t.visits[t.stage] ? ` (visit ${t.visits[t.stage]})` : ''}`;
-    lines.push(`- ${t.ref} ${t.title}: ${t.status}${where ? ` ${where}` : ''}`);
+    if (t.status === 'waiting') where = m.waitingFor(s, t);
+    else if (t.status === 'escalated') where = `${t.status} at ${t.escalation?.stage ?? 'start'}: ${t.escalation?.reason ?? ''}`;
+    else if (t.status === 'merged') where = `${t.status} as ${t.mergeCommit?.slice(0, 10) ?? ''}`;
+    else if (t.status === 'dropped') where = `${t.status} (${t.dropped?.reason ?? ''}; branch kept)`;
+    else if (t.status === 'blocked') where = `${t.status} until you retry, send it to a stage or drop it`;
+    else if (t.stage) where = `${t.status} in ${t.stage}${t.visits[t.stage] ? ` (visit ${t.visits[t.stage]})` : ''}`;
+    else where = t.status;
+    lines.push(`- ${t.ref} ${t.title}: ${where}`);
     if (t.model) {
       const ups = t.model.stepUps.map((u) => `${u.from} to ${u.to}`).join(', ');
       lines.push(`  implement model: ${t.model.current}${ups ? ` (stepped up ${ups})` : ''}`);
@@ -238,12 +239,38 @@ async function stopAgent($: Engine, agentId: string): Promise<void> {
   }
 }
 
+/** The text of the notice that something other than the run changed beads. */
+export function outsideNotice(changes: { id: string; change: string; fields?: string[] }[]): string {
+  return [
+    "Something other than this run changed the project's beads while it was running:",
+    ...changes.map((c) => `- ${c.id}: ${c.change === 'changed' ? `changed ${(c.fields ?? []).join(', ')}` : c.change}`),
+    'The run continues. Bead status follows the run: it will set the beads it works on to match the run.',
+  ].join('\n');
+}
+
+/** Say once that something other than the run changed beads. The run goes on; a failed notice fails nothing. */
+async function reportOutside($: Engine, r: InflowOut): Promise<void> {
+  try {
+    const changes = r.out?.changedOutside;
+    if (!Array.isArray(changes) || !changes.length) return;
+    const text = outsideNotice(changes);
+    await notify($, text, true);
+    $.ui.toast(`inflow: ${changes.length} bead${changes.length === 1 ? '' : 's'} changed outside the run (${changes.map((c) => c.id).join(', ')})`);
+  } catch {
+    // The write itself succeeded.
+  }
+}
+
 /**
  * Run a bead write through one queue. Embedded Dolt takes one writer, so the orchestrator never runs two
  * bead writes at once, even when several beads finish together.
  */
 export function beadWrite($: Engine, root: string, args: string[]): Promise<InflowOut> {
-  const work = rt.beadChain.then(() => inflow($, root, args));
+  const work = rt.beadChain.then(async () => {
+    const r = await inflow($, root, args);
+    await reportOutside($, r);
+    return r;
+  });
   rt.beadChain = work.catch(() => undefined);
   return work;
 }
@@ -295,7 +322,14 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
         } catch {
           // No notes yet.
         }
-        const prompt = agentPrompt({ s, t, stage: a.stage, visit: a.visit, outcomes: m.allowedOutcomes(s.config, t), handoffFiles, nudge: a.nudge });
+        let head: string | null = null;
+        try {
+          const r = await $.process.run(['git', '-C', worktree(s, a.iid), 'rev-parse', 'HEAD'], { timeoutMs: 10_000 });
+          if (r.exitCode === 0) head = String(r.stdout ?? '').trim() || null;
+        } catch {
+          // HEAD unreadable: the passed-gates note is left out.
+        }
+        const prompt = agentPrompt({ s, t, stage: a.stage, visit: a.visit, outcomes: m.allowedOutcomes(s.config, t), handoffFiles, nudge: a.nudge, head });
         const spawned = await $.agent.spawn({
           subagentType: type,
           prompt,

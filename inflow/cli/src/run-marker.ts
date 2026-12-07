@@ -6,6 +6,9 @@ import { git } from './git.ts';
 
 const markerFile = (repo: string) => join(git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']), 'inflow', 'active-run.json');
 
+/** The beads the run last saw, beside the marker: see make/outside.ts. */
+export const seenFile = (repo: string) => join(markerFile(repo), '..', 'beads-seen.json');
+
 export type ActiveRun = { runId: string; root: string; epic: string; at: string };
 
 export function activeRun(repo: string): ActiveRun | null {
@@ -28,5 +31,6 @@ export function clearActive(repo: string, runId: string): boolean {
   const cur = activeRun(repo);
   if (!cur || (cur.runId !== runId && cur.runId !== 'unknown')) return false;
   rmSync(markerFile(repo), { force: true });
+  rmSync(seenFile(repo), { force: true });
   return true;
 }

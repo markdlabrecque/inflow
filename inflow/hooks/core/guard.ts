@@ -49,18 +49,33 @@ const IN_PLACE = new Set(['sed', 'gsed', 'perl', 'ruby']);
 /** A path we can resolve: not a variable, home or process substitution. */
 const resolvable = (w: string) => !!w && !/^[~$<]/.test(w) && !w.startsWith('/dev/');
 
-/** One word of a command, quotes removed. A command substitution in it reads `$()`. */
-type Word = { text: string; quoted: boolean };
-/** A simple command: its words, and the files its redirections write. `grouped` when it follows a `{`. */
-type Simple = { words: Word[]; writes: string[]; grouped?: boolean };
+/** One word of a command, quotes removed. A command substitution in it reads `$()`. `literal` when nothing in it is expanded. */
+type Word = { text: string; quoted: boolean; literal?: boolean };
+/** A subshell, a substitution or text a shell runs: a `cd` in it ends with it. */
+type Scope = { parent?: Scope };
+/**
+ * A simple command: its words, and the files its redirections write. `grouped` when it follows a `{`.
+ * `known` when it is a shell and all the text it runs was read.
+ */
+type Simple = { words: Word[]; writes: string[]; grouped?: boolean; scope?: Scope; known?: boolean };
 type Heredoc = { end: Word; tabs: boolean; reader: Simple; pipeline: Simple[] };
-/** Shared by the nested scans of one command. The limits keep deep nesting from hanging the guard. */
-type Scan = { out: Simple[]; depth: number; steps: number };
+/**
+ * What the whole line mentions: calls that start a shell from other code, and changes to the files
+ * or programs a shell starts with.
+ */
+type LineFacts = { startsShell: boolean; changesStartup: boolean };
+/**
+ * Shared by the nested scans of one command. The limits keep deep nesting from hanging the guard.
+ * `unclear` when some text a shell runs could not be followed.
+ */
+type Scan = { out: Simple[]; depth: number; steps: number; scope: Scope; unclear: boolean; line: LineFacts };
 const MAX_DEPTH = 100;
 const MAX_STEPS = 10_000;
 
 /** Shell keywords that a command can follow. */
 const KEYWORDS = ['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!'];
+/** Words that a `case` can follow. Missing one would end a subshell at a pattern's `)`. */
+const BEFORE_CASE = [...KEYWORDS, 'time', '-p', 'coproc'];
 const REDIRECT = /&>>?\|?|>>?[|&]?|<<<|<<-?|<[&>]?/y;
 
 /** Where the command name is: past env assignments, the given wrapper words, `timeout 5`, and substitutions, which can be empty. */
@@ -83,17 +98,63 @@ const ONLY_NAMES = new Set(['echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'w
 /** An interpreter, and the calls with which its code starts a shell. */
 const INTERPRETER = /^(\S*\/)?(python|node|perl|ruby|php|[gmn]?awk|deno|bun)[\d.]*$/;
 const STARTS_SHELL = /\b(subprocess|child_process|popen)\b|\bsystem\s*[("'`]/i;
+/** Settings and files that make a shell run more than its text, or run another program under a known name. */
+const CHANGES_STARTUP = /\b(BASH_ENV|ENV|ZDOTDIR)\b|\b(HOME|PATH)=|\.(bash|zsh|zprofile|zlogin|profile)/;
+/** Wrappers that build commands from their input, so a shell's text may not be what the line says. */
+const BUILDS_COMMANDS = /^(\S*\/)?(xargs|parallel)$/;
+/** Words that commandIndex doesn't skip and that run a command found among their arguments. */
+const MORE_WRAPPERS = new Set(['nohup', 'setsid', 'stdbuf', 'ionice', 'doas', 'find', 'builtin', 'coproc', 'function']);
 
 /**
  * Whether a command may run text found elsewhere in the line: `bash -c "..."`, `eval`, `... | sh`,
- * a script the line just wrote. Any argument naming a shell counts, since wrappers are many.
+ * a script the line just wrote. Any argument naming a shell counts, since wrappers are many. It says
+ * nothing about whether that text was read: see textIsKnown.
  */
-function mayRunText(cmd: Simple, line: string): boolean {
+function mayRunText(cmd: Simple, line: LineFacts): boolean {
   const ws = cmd.words.map((w) => w.text);
   const i = commandIndex(ws, [...SKIP_WORDS, ...KEYWORDS]);
   const name = ws[i] ?? '';
-  if (STARTS_SHELL.test(line) && ws.slice(i).some((w) => INTERPRETER.test(w))) return true;
+  if (line.startsShell && ws.slice(i).some((w) => INTERPRETER.test(w))) return true;
   return RUNS_TEXT.has(name) || SHELL.test(name) || (!ONLY_NAMES.has(name) && ws.slice(i).some((w) => SHELL.test(w)));
+}
+
+/** The text in `bash -c "text"`, also behind wrappers and after simple options (`-lc`), or null. */
+function shellText(cmd: Simple): Word | null {
+  const ws = cmd.words.map((w) => w.text);
+  const i = commandIndex(ws, [...SKIP_WORDS, ...KEYWORDS]);
+  if (ONLY_NAMES.has(ws[i] ?? '')) return null;
+  for (let j = i; j < ws.length; j++) {
+    if (!SHELL.test(ws[j]!)) continue;
+    let k = j + 1;
+    while (/^-[celixuvn]+$/.test(ws[k] ?? '')) k++;
+    // After -c, a word like `+x` or `--` is one more option, not the text.
+    if (k > j + 1 && ws[k - 1]!.includes('c') && k < ws.length && !/^[-+]/.test(ws[k]!)) return cmd.words[k]!;
+  }
+  return null;
+}
+
+/**
+ * Whether a command may run a script by its path, which the line may have just written, or, behind
+ * a wrapper, a builtin that runs text.
+ */
+function mayRunScript(cmd: Simple): boolean {
+  const ws = cmd.words.map((w) => w.text);
+  const i = commandIndex(ws, [...SKIP_WORDS, ...KEYWORDS]);
+  const name = ws[i] ?? '';
+  if (name.includes('/')) return true;
+  return (name.startsWith('-') || MORE_WRAPPERS.has(name)) && ws.slice(i).some((w) => w.includes('/') || RUNS_TEXT.has(w));
+}
+
+/** Whether `text`, which `cmd` gives a shell, is all that the shell runs. `inner` are the commands found in it. */
+function textIsKnown(cmd: Simple, text: Word, inner: Simple[], line: LineFacts): boolean {
+  const ws = cmd.words.map((w) => w.text);
+  const name = ws[commandIndex(ws, [...SKIP_WORDS, ...KEYWORDS])] ?? '';
+  const shells = cmd.words.filter((w) => SHELL.test(w.text));
+  if (line.changesStartup || !text.literal || text.text.includes('{}')) return false;
+  if (shells.length !== 1 || !shells[0]!.literal) return false;
+  if (RUNS_TEXT.has(name) || (name.includes('/') && !SHELL.test(name)) || ws.some((w) => BUILDS_COMMANDS.test(w))) return false;
+  if (line.startsShell && ws.some((w) => INTERPRETER.test(w))) return false;
+  return inner.every((c) => !mayRunScript(c) && (c.known || !mayRunText(c, line)));
 }
 
 /** Whether a command is a shell, which runs what it reads. After a wrapper's options (`sudo -u x bash`), any word counts. */
@@ -112,10 +173,44 @@ function isShell(cmd: Simple): boolean {
 function scanShell(src: string, scan: Scan, textOnly = false): void {
   let i = 0;
 
-  const nested = (run: () => void) => {
+  /** Run a nested scan in a new scope. */
+  const nested = (run: () => void, parent = scan.scope) => {
     if (++scan.depth > MAX_DEPTH || ++scan.steps > MAX_STEPS) throw new Error('too much nesting');
+    const before = scan.scope;
+    scan.scope = { parent };
     run();
+    scan.scope = before;
     scan.depth--;
+  };
+
+  /** Scan text that `cmd` runs as shell. Returns its commands, or null, leaving the scan unclear, if it can't be followed. */
+  const runText = (text: string, cmd: Simple): Simple[] | null => {
+    const { depth, scope } = scan;
+    const start = scan.out.length;
+    scan.steps += Math.floor(text.length / 100); // nested text is read again at each level
+    try {
+      nested(() => scanShell(text, scan), cmd.scope);
+      return scan.out.slice(start);
+    } catch {
+      scan.depth = depth;
+      scan.scope = scope;
+      scan.unclear = true;
+      return null;
+    }
+  };
+
+  /** Add the commands in the text that a finished command runs: `bash -c "text"` or `eval text`. */
+  const readText = (cmd: Simple): void => {
+    const ws = cmd.words.map((w) => w.text);
+    const at = commandIndex(ws, [...SKIP_WORDS, ...KEYWORDS]);
+    if (ws[at] === 'eval') {
+      runText(ws.slice(at + 1).join(' '), cmd);
+      scan.unclear = true;
+      return;
+    }
+    const text = shellText(cmd);
+    const inner = text && runText(text.text, cmd);
+    if (text && inner) cmd.known = textIsKnown(cmd, text, inner, scan.line);
   };
 
   /** The index of the `))` that closes the `$((` at i, or -1 if it is a subshell in a substitution. */
@@ -235,10 +330,11 @@ function scanShell(src: string, scan: Scan, textOnly = false): void {
       continued = !end.quoted && /\\*$/.exec(raw)![0].length % 2 === 1;
       body += `${line}\n`;
     }
-    if (!end.quoted) nested(() => scanShell(body, scan, true));
+    // The reader's scope may have ended before the body starts: `(cd x && cat <<EOF)`.
+    if (!end.quoted) nested(() => scanShell(body, scan, true), reader.scope);
     // A shell later in the pipeline counts too: `cat <<EOF | bash`.
     if (pipeline.slice(pipeline.indexOf(reader)).some(isShell)) {
-      nested(() => scanShell(end.quoted ? body : body.replace(/\\([$`\\])/g, '$1'), scan));
+      nested(() => scanShell(end.quoted ? body : body.replace(/\\([$`\\])/g, '$1'), scan), reader.scope);
     }
   };
 
@@ -246,9 +342,10 @@ function scanShell(src: string, scan: Scan, textOnly = false): void {
   const commands = (inSubstitution: boolean): void => {
     const open: ('(' | 'case')[] = []; // in a case, a pattern's `)` closes nothing
     const heredocs: Heredoc[] = [];
-    let cmd: Simple = { words: [], writes: [] };
+    let cmd: Simple = { words: [], writes: [], scope: scan.scope };
     let pipeline = [cmd];
     let word = null as Word | null;
+    let wordStart = i;
     let redirect = ''; // the operator waiting for its target
     scan.out.push(cmd);
 
@@ -257,7 +354,7 @@ function scanShell(src: string, scan: Scan, textOnly = false): void {
     };
     const endWord = () => {
       if (!word) return;
-      const w = word;
+      const w: Word = { ...word, literal: !/[$`]|[<>]\(/.test(src.slice(wordStart, i)) };
       const op = redirect;
       word = null;
       redirect = '';
@@ -274,7 +371,7 @@ function scanShell(src: string, scan: Scan, textOnly = false): void {
             return;
           }
           if (first && w.text === 'esac' && open.at(-1) === 'case') open.pop();
-          if (w.text === 'case' && cmd.words.every((k) => KEYWORDS.includes(k.text))) open.push('case');
+          if (w.text === 'case' && cmd.words.every((k) => BEFORE_CASE.includes(k.text))) open.push('case');
         }
         cmd.words.push(w);
       }
@@ -283,7 +380,8 @@ function scanShell(src: string, scan: Scan, textOnly = false): void {
       endWord();
       if (redirect === '<<' || redirect === '<<-') throw new Error('heredoc without a delimiter');
       redirect = '';
-      cmd = { words: [], writes: [] };
+      readText(cmd);
+      cmd = { words: [], writes: [], scope: scan.scope };
       scan.out.push(cmd);
       if (piped) pipeline.push(cmd);
       else pipeline = [cmd];
@@ -292,6 +390,7 @@ function scanShell(src: string, scan: Scan, textOnly = false): void {
     while (i < src.length) {
       const c = src[i]!;
       const next = src[i + 1];
+      if (!word) wordStart = i;
       if (c === '\n') {
         endCommand();
         i++;
@@ -327,12 +426,15 @@ function scanShell(src: string, scan: Scan, textOnly = false): void {
       } else if (c === '(') {
         endCommand();
         open.push('(');
+        cmd.scope = scan.scope = { parent: scan.scope };
         i++;
       } else if (c === ')') {
         endCommand();
         i++;
-        if (open.at(-1) === '(') open.pop();
-        else if (!open.length && inSubstitution) {
+        if (open.at(-1) === '(') {
+          open.pop();
+          cmd.scope = scan.scope = scan.scope.parent!;
+        } else if (!open.length && inSubstitution) {
           if (heredocs.length) throw new Error('unclosed heredoc');
           return;
         }
@@ -361,19 +463,27 @@ function splitLoosely(command: string): Simple[] {
   });
 }
 
-type Command = { words: string[]; writes: string[]; grouped?: boolean };
+type Command = { words: string[]; writes: string[]; grouped?: boolean; scope?: Scope };
 
 /**
- * The simple commands in a shell command, including those in substitutions. Best effort. When the
- * command may run text as shell, the loose split is a second reading, because it looks inside quotes
- * and heredocs.
+ * The simple commands in a shell command, including those in substitutions and in `bash -c` text.
+ * Best effort. When the command may run other text as shell (a script file, a variable, piped input,
+ * `eval`), or text that can't be followed, the loose split is a second reading, because it looks
+ * inside all quotes and heredocs.
  */
 function readings(command: string): Command[][] {
-  const scan: Scan = { out: [], depth: 0, steps: 0 };
+  const line: LineFacts = { startsShell: STARTS_SHELL.test(command), changesStartup: CHANGES_STARTUP.test(command) };
+  const scan: Scan = { out: [], depth: 0, steps: 0, scope: {}, unclear: false, line };
   let found: Simple[][];
   try {
     scanShell(command, scan);
-    found = scan.out.some((c) => mayRunText(c, command)) ? [scan.out, splitLoosely(command)] : [scan.out];
+    // A shell whose text was all read leaves quoted text harmless only if nothing else runs a
+    // script the line may have written: `echo "..." > s.sh; bash -c "npm test"; ./s.sh`.
+    const unread =
+      scan.unclear ||
+      scan.out.some((c) => !c.known && mayRunText(c, line)) ||
+      (scan.out.some((c) => c.known) && scan.out.some(mayRunScript));
+    found = unread ? [scan.out, splitLoosely(command)] : [scan.out];
   } catch {
     found = [splitLoosely(command)];
   }
@@ -390,11 +500,19 @@ export function shellWrites(command: string, cwd: string): string[] {
 
 function writesOf(cmds: Command[], cwd: string): string[] {
   const out: string[] = [];
-  let dirs = [cwd]; // the folders the command may be in
+  const folders = new Map<Scope | undefined, string[]>(); // the folders each scope may be in
+  /** A scope seen for the first time starts where its parent is now. */
+  const foldersOf = (scope?: Scope): string[] => {
+    const known = folders.get(scope) ?? (scope?.parent ? foldersOf(scope.parent) : [cwd]);
+    folders.set(scope, known);
+    return known;
+  };
+  let dirs = [cwd]; // those of the current command
   const add = (path: string) => {
     if (resolvable(path)) out.push(...dirs.map((d) => normalize(path, d)));
   };
-  for (const { words: ws, writes, grouped } of cmds) {
+  for (const { words: ws, writes, grouped, scope } of cmds) {
+    dirs = foldersOf(scope);
     writes.forEach(add);
     const i = commandIndex(ws, SKIP_WORDS);
     const cmd = (ws[i] ?? '').replace(/^.*\//, '');
@@ -402,7 +520,7 @@ function writesOf(cmds: Command[], cwd: string): string[] {
     if (cmd === 'cd') {
       const next = dirs.map((d) => (args[0] && resolvable(args[0]) ? normalize(args[0], d) : '/unknown'));
       // A group may be a function never called or one side of a pipe, so its cd may not last.
-      dirs = grouped ? [...new Set([...dirs, ...next])].slice(0, 20) : [...new Set(next)];
+      folders.set(scope, grouped ? [...new Set([...dirs, ...next])].slice(0, 20) : [...new Set(next)]);
       continue;
     }
     let paths: string[] = [];
@@ -495,7 +613,7 @@ function mainGit({ sub, args }: GitCall): string | null {
 export const inBeads = (path: string) => /(^|\/)\.beads(\/|$)/.test(path);
 
 const BEADS_DENIED =
-  'Workflow agents never run bd or change .beads/: embedded Dolt takes one writer, and the run itself keeps the plan in beads up to date.';
+  'Workflow agents never run bd directly or change .beads/: embedded Dolt takes one writer, and the run itself keeps the plan in beads up to date. Tests and scripts may use bd on temporary repositories.';
 
 /** Whether a shell command runs bd, bare or by path, past env assignments and wrappers. Best effort. */
 export function runsBd(command: string): boolean {

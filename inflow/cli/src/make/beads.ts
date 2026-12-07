@@ -7,6 +7,7 @@ import { InflowError } from '../errors.ts';
 import { beadDir, checkBead, runDir } from '../paths.ts';
 import { DROPPED_LABEL, loadPlan, toBead, type Bead } from '../plan/model.ts';
 import { activeRun, clearActive, markActive } from '../run-marker.ts';
+import { startSnapshot, withOutsideCheck, type OutsideChange } from './outside.ts';
 
 export const RUN_ACTOR = 'inflow';
 
@@ -133,19 +134,35 @@ export function startRun(repo: string, runId: string, epic: string): { runId: st
   const cur = activeRun(repo);
   if (cur && cur.runId !== runId) throw new InflowError('run_active', `run ${cur.runId} is already active in this repository (${cur.root})`);
   markActive(repo, { runId, root: repo, epic, at: new Date().toISOString() });
+  startSnapshot(repo, runId);
   return { runId };
 }
 
 /** The run is over: clear the marker, and close the epic when every bead in it is closed. */
-export function finishRun(repo: string, runId: string, epic: string | null): { cleared: boolean; epicClosed: boolean } {
-  let epicClosed = false;
-  if (epic) {
+export function finishRun(repo: string, runId: string, epic: string | null): { cleared: boolean; epicClosed: boolean; changedOutside?: OutsideChange[]; outsideCheckError?: string } {
+  const checked = withOutsideCheck(repo, epic ? [epic] : [], () => {
+    if (!epic) return false;
     const bd = bdRunner(repo);
     const p = loadPlan(bd, epic);
     if (p.beads.length && p.beads.every((b) => b.status === 'closed') && p.epic.status !== 'closed') {
       bd.json(['close', epic, '--reason', `every bead merged; inflow run ${runId}`]);
-      epicClosed = true;
+      return true;
     }
+    return false;
+  });
+  return { cleared: clearActive(repo, runId), epicClosed: checked.result, ...outsideFields(checked) };
+}
+
+/** The extra keys a bead write reports when the outside check had something to say. */
+export function outsideFields(c: { changedOutside: OutsideChange[]; outsideCheckError?: string }): { changedOutside?: OutsideChange[]; outsideCheckError?: string } {
+  return { ...(c.changedOutside.length ? { changedOutside: c.changedOutside } : {}), ...(c.outsideCheckError ? { outsideCheckError: c.outsideCheckError } : {}) };
+}
+
+/** Every bead a run's state names: what a sync may write. */
+export function runBeadIds(repo: string, runId: string): string[] {
+  try {
+    return Object.keys((JSON.parse(readFileSync(join(runDir(repo, runId), 'state.json'), 'utf8')) as SavedRun).tickets);
+  } catch {
+    return [];
   }
-  return { cleared: clearActive(repo, runId), epicClosed };
 }

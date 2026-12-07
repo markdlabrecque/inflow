@@ -124,6 +124,27 @@ export function checkShape(p: PlanFile, existingKeys: Set<string> = new Set()): 
   return problems;
 }
 
+/**
+ * A bead a run has started or finished is kept as it is, so it can't be given a dependency on a bead
+ * that is new in this write. One message per such edge.
+ */
+export function lockedEdgeProblems(p: PlanFile, existing: Plan): string[] {
+  const byKey = new Map(existing.beads.map((b) => [b.meta.key, b]));
+  const inFile = new Set(list(p.beads).map((b) => b?.key));
+  const problems: string[] = [];
+  for (const b of list(p.beads)) {
+    const e = b ? byKey.get(b.key) : undefined;
+    if (!e || !LOCKED.includes(e.status)) continue;
+    for (const d of list(b.deps)) {
+      if (!d || !inFile.has(d.key) || byKey.has(d.key)) continue;
+      problems.push(
+        `${b.key} -> ${d.key}: ${b.key} was already started or finished in a run and is kept as it is, so it can't depend on ${d.key}, a new bead. Remove the dependency or put the work in a new bead.`,
+      );
+    }
+  }
+  return problems;
+}
+
 type TicketInfo = { key: string; url: string; state: 'open' | 'closed' };
 
 /**
@@ -295,7 +316,7 @@ export function writePlan(repo: string, p: PlanFile, opts: { tracker?: Tracker |
   if (existing && existing.epic.status === 'closed') refuse([`plan ${p.epic} is closed; start a new plan`]);
   if (existing) {
     const existingKeys = new Set(existing.beads.filter((b) => LOCKED.includes(b.status)).map((b) => b.meta.key));
-    const shape = checkShape(p, existingKeys);
+    const shape = [...checkShape(p, existingKeys), ...lockedEdgeProblems(p, existing)];
     if (shape.length) refuse(shape);
   }
   return applyPlan(bd, p, existing, t.tickets, tracker);
@@ -474,7 +495,7 @@ export function dryRunPlan(repo: string, p: PlanFile, opts: { tracker?: Tracker 
     if (existing?.epic.status === 'closed') problems.push(`plan ${p.epic} is closed; start a new plan`);
     if (existing) {
       const locked = new Set(existing.beads.filter((b) => LOCKED.includes(b.status)).map((b) => b.meta.key));
-      problems.push(...checkShape(p, locked));
+      problems.push(...checkShape(p, locked), ...lockedEdgeProblems(p, existing));
     }
   }
   if (bd) {

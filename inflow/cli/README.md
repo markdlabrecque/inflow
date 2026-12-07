@@ -26,11 +26,18 @@ changed tickets and tickets already in another open plan are `problems` (exit co
 `changes` lists what would be added, updated, kept and deleted. The order matches `plan show` after the write: each
 bead's position in the plan file is saved with it.
 
+## Bead writes during a run
+
+`beads claim | close | drop | detach | sync` and `make finish` print `{ ok: true, ... }`. When something other than the
+run changed the project's beads since the run's last bead write, the output also has
+`changedOutside: [{ id, change: 'added' | 'deleted' | 'changed', fields }]`, reported once. If the check itself fails,
+the write still counts and the output has `outsideCheckError`, next to any changes found before the write. Beads the run wrote are left out of the next check. The run's own writes are never reported.
+
 ## Data
 
 - `${CLAUDE_PLUGIN_DATA}/bd/1.3.4/bd`: inflow's copy of `bd`; `dolt-root/` holds Dolt's config, so nothing goes to `~`.
 - `<main worktree>/.beads/`: the beads database, excluded through `.git/info/exclude`.
-- `<git common dir>/inflow/`: `tickets.json` (what plan read and wrote on each ticket) and `active-run.json`.
+- `<git common dir>/inflow/`: `tickets.json` (what plan read and wrote on each ticket), `active-run.json`, and `beads-seen.json` (the beads the run last saw, removed with the marker).
 - `.claude/inflow-runs/<run-id>/<bead>/`: `bead.json`, `bead.md`, `gates.json` (gate records by tree hash),
   `gates/<gate>-<n>.log` (plus `gates/failed-<n>.log`, the combined log when several gates fail in one run), `setup.log`, `teardown.log`, and the mod's `state.json`. Worktrees go under `worktree.root`.
   Both folders should be gitignored; `inflow check` warns if not.

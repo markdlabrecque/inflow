@@ -76,6 +76,25 @@ a warning that lists them. It writes `worktree.setup` from lockfiles: `npm ci`, 
 warning. DDEV projects keep the commented suggestion; Python, Cargo and Go get no install step. `/inflow init` shows the
 gates and the install step it chose.
 
+### Board
+
+The board pane groups the run's beads under three headings with counts, in this order:
+
+- **In progress**: active and merging beads, plus escalated and blocked ones. Escalated and blocked beads come
+  first, are marked "needs a decision", and show their actions (Retry, Retry with guidance, Go to stage, Block, Drop)
+  without being opened. Each row shows the bead id and title, then its current stage, attempt and model.
+- **Queued**: waiting beads, each saying which beads it waits on, or that it waits for a free slot.
+- **Completed**: merged beads, and dropped ones, marked "dropped" with the branch kept. The heading counts merged
+  beads and gives dropped ones apart: "Completed (3, 1 dropped)".
+
+An empty group still shows its heading, with 0. Other beads show their actions only when you open them; opening one
+also shows its full title, worktree link, last failure, handoff notes, history and model step-ups. Titles are
+shortened to the pane width rather than wrapped.
+
+Before a run the board is the preview: every bead is in Queued ("starts now", "waiting on ...", or "waiting for a free
+slot", with its model), with the checkout folder and branch, any warnings, and Start and Cancel. After a run ends the
+final state stays on the board until the next preview replaces it.
+
 ## bd: shipped with the plugin
 
 The person never installs `bd`. inflow pins one version, **1.3.4**, with the SHA-256 of each release archive committed
@@ -119,7 +138,12 @@ beads is MIT-licensed. inflow does not redistribute it; `inflow/THIRD_PARTY.md` 
   the person, before reading or writing it.
 - **One writer.** Embedded Dolt takes one writer at a time. In make, only the orchestrator writes beads, one call at a
   time. Stage agents never do: the guardrail refuses `bd` and writes under `.beads/` for them. While a run is active,
-  `inflow plan write` refuses, and the CLI's `bd` passthrough only allows reads.
+  `inflow plan write` refuses, and the CLI's `bd` passthrough only allows reads. Agents are told the project's own
+  beads are off limits, reading included, whether through `bd`, the inflow CLI or `.beads/`; tests and scripts may use
+  `bd` on temporary repositories. Anything else that changes the project's beads during a run is noticed, not blocked:
+  every bead write, resume and finish compares the beads with a snapshot kept beside the run marker
+  (`beads-seen.json`) and reports, once, each bead changed (with the fields), added or deleted by something other than
+  the run. The report goes to the main conversation and the person, and the run keeps going.
 
 ## The plan model
 
@@ -200,7 +224,8 @@ graph in one step, approval.
   an existing one, so nothing is duplicated.
 - Adding a ticket to an existing plan is the same write with more beads.
 - Beads a run has started or finished (`in_progress` or `closed`) are never rewritten: the write keeps them as they
-  are and says so. Open beads left out of the new plan are deleted.
+  are and says so. Open beads left out of the new plan are deleted. A started or finished bead can't be made to
+  depend on a new bead: the write is refused, so remove the dependency or put the work in a new bead.
 
 ## /inflow:make
 
@@ -253,7 +278,11 @@ reporting done. With no gates the section is left out.
 After a gate stage passes, the prompt of every later agent stage (custom missions included) names the gates that passed
 and the commit they ran on, and tells the agent not to rerun them without a specific reason; a targeted command to check
 a concern is still allowed. The note is cleared when a gate run fails and when the bead goes back to `implement` or into
-conflict resolution, so it never describes an older commit. It is kept in the run state, so it survives a resume.
+conflict resolution. Just before each agent is spawned, inflow reads the worktree's HEAD (`git rev-parse HEAD`); the
+note is shown only when that is the commit the gates passed on, so a stage that commits and hands on to another agent
+stage leaves no note for it. If HEAD can't be read the note is left out and the agent still starts. A gate command of
+several lines is shown as an indented block under its gate's name, in both this note and the `implement` list; a
+one-line command stays on the gate's line. The passed gates are kept in the run state, so they survive a resume.
 
 ### Mission variables
 
@@ -298,7 +327,11 @@ way, and the state file is written after every transition, so it is never behind
 
 ## Git guardrails
 
-Unchanged, plus: workflow agents may not run `bd` or write under `.beads/`.
+Unchanged, plus: workflow agents may not run `bd` directly or write under `.beads/`.
+
+The text of `bash -c "..."` is read as commands. When a shell runs text the guard can't fully read (a script file, a
+variable, piped input, `eval`), all quoted text in the line is checked as if it were commands. During a run the main
+conversation may still `git push`; agents may not.
 
 ## CLI
 

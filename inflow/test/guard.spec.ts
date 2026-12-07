@@ -197,8 +197,83 @@ test('text a shell runs is still checked', () => {
   allowed(['echo "x; git merge main" | grep -v bash', 'python3 -c "print(1) if n>3 else 0" # the system']);
 });
 
+test('the text of bash -c is read as commands', () => {
+  const shells = ['bash -c', 'sh -c', 'zsh -c', '/bin/bash -c', 'bash -lc', 'bash -e -xc', 'timeout 5 bash -c', 'docker exec web bash -c', 'sudo -u me sh -c', 'if bash -c'];
+  for (const sh of shells) {
+    refused([`${sh} "git merge main"`, `${sh} 'touch a.js'`, `${sh} "echo x > a.js"`, `ls && (${sh} "git merge main")`, `echo "$(${sh} 'git merge main')"`]);
+    assert.equal(runsBd(`${sh} "bd list"`), true, sh);
+    assert.equal(runsBd(`${sh} "echo bd list"`), false, sh);
+  }
+  refused(['eval "git merge main"', 'eval git merge main', `bash -c "sh -c 'git merge main'"`, 'bash -c "echo \\$(git merge main)"', `bash -c "echo 'x"; git merge main`]);
+  allowed(['echo bash -c "git merge main"', 'bash -c "npm test"']);
+});
+
+test('a cd ends with its subshell', () => {
+  const inside = [
+    (c: string) => `(${c})`,
+    (c: string) => `echo $(${c})`,
+    (c: string) => `echo "\`${c}\`"`,
+    (c: string) => `cat <(${c})`,
+    (c: string) => `bash -c "${c}"`,
+    (c: string) => `(ls; (${c}))`,
+    (c: string) => `(case x in a) ${c};; esac)`,
+  ];
+  for (const wrap of inside) {
+    refused([`${wrap('cd /tmp; ls')}; touch f`, `${wrap('cd /tmp; ls')} > f`]);
+    allowed([wrap('cd /tmp && touch f'), `cd /tmp; ${wrap('touch f')}`, `cd /tmp; ${wrap('cd /repo; ls')}; touch f`]);
+  }
+  refused([
+    'bash <<EOF\ncd /tmp\nEOF\ntouch f',
+    // A scope must not end too early, nor a heredoc lose the folder of its reader.
+    'cd /tmp; (cd /repo; case x in a) touch f;; esac)',
+    'cd /tmp; (cd /repo; time case x in a) touch f;; esac)',
+    'cd /tmp; (cd /repo; case x in (a) ls;; esac; touch f)',
+    'cd /tmp; (cd /repo && cat <<EOF)\n$(touch f)\nEOF',
+  ]);
+});
+
+test('quoted text beside a shell is allowed only when all the text the shell runs was read', () => {
+  allowed([
+    'bash -c "npm test"; echo "a; git merge main"',
+    'bash -c "npm test" && python3 -c "print(1) if n>3 else 0"',
+    `bash -c "sh -c 'npm test'"; echo "a; git merge main"`,
+    `bash -c "echo 'a; git merge main'"`,
+  ]);
+  const text = 'echo "true; git merge main"';
+  refused([
+    `${text} > /tmp/s.sh; bash /tmp/s.sh`,
+    `${text} > /tmp/s.sh; bash -c "/tmp/s.sh"`,
+    `${text} > /tmp/s.sh; bash -c "nohup /tmp/s.sh"`,
+    `${text} > /tmp/s.sh; bash -c "sudo -u me /tmp/s.sh"`,
+    `${text} > /tmp/s.sh; bash -c ". /tmp/s.sh"`,
+    `${text} > /tmp/s.sh; /tmp/s.sh bash -c "npm test"`,
+    `${text} > /tmp/s.sh; BASH_ENV=/tmp/s.sh bash -c "npm test"`,
+    `${text} > /tmp/s.sh; export ENV=/tmp/s.sh; sh -c "npm test"`,
+    `${text} > /tmp/npm; PATH=/tmp bash -c "npm test"`,
+    `${text} >> ~/.bashrc; bash -ic "npm test"`,
+    `${text} | xargs -I{} bash -c "{}"`,
+    `${text} | xargs -I% bash -c "%"`,
+    `bash -c "npm test"; ${text} | bash`,
+    `${text} | bash -c "sh"`,
+    'bash -c "npm test"; bash <<< "true; git merge main"',
+    'x="true; git merge main"; bash -c "$x"',
+    `x="true; git merge main" bash -c 'eval "$x"'`,
+    `bash -c "builtin eval 'true; git merge main'"`,
+    'bash -c +x "true; git merge main"',
+    'bash -c -- "true; git merge main"',
+    `bash -c $'echo "\\x22; git merge main; echo \\x22"'`,
+    `bash -c "python3 -c 'import os; os.system(\\"true; git merge main\\")'"`,
+    `bash -c "echo 'x"; echo "a; git merge main"`,
+    // A script written and run beside a shell whose text was all read.
+    `printf '%s\\n' 'echo x | tee out' > /tmp/s.sh && chmod +x /tmp/s.sh && /tmp/s.sh; bash -c "npm test"`,
+    `bash -c "npm test"; echo 'echo x | tee out' > /tmp/s.sh; nohup /tmp/s.sh`,
+  ]);
+});
+
 test('malformed or deeply nested commands are still checked, and neither crash nor hang', { timeout: 20_000 }, () => {
   const levels = Array.from({ length: 40 }, (_, n) => n);
+  let quoted = 'git merge main';
+  for (let n = 0; n < 12; n++) quoted = `bash -c "${quoted.replace(/[\\"]/g, '\\$&')}"`;
   refused([
     'echo "x; git merge main',
     "echo 'x\nrm a.js",
@@ -211,6 +286,10 @@ test('malformed or deeply nested commands are still checked, and neither crash n
     `${'$('.repeat(50_000)}git merge main`,
     `${'$(('.repeat(50_000)}git merge main`,
     `${levels.map((n) => `$(bash <<E${n}\n`).join('')}git merge main\n${levels.reverse().map((n) => `E${n}\n)\n`).join('')}`,
+    quoted,
+    `${'bash -c "${x:-$('.repeat(60)}${'ls '.repeat(5000)}; git merge main${')}"'.repeat(60)}`,
+    `${'eval '.repeat(50_000)}"true; git merge main"`,
+    `${'('.repeat(20_000)}git merge main${')'.repeat(20_000)}`,
   ]);
   for (const odd of ['', ' ', '\\', '>', '<<', '"', "'", '`', '$(', '${', '$((', "$'", "$'\\", '"\\', ')', '}', '&>', 'esac', '<(', '#']) {
     for (const ctx of [agent, main]) assert.doesNotThrow(() => checkBash(odd, ctx), odd);

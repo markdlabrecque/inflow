@@ -110,6 +110,15 @@ function ticket(s: RunState, iid: string): Ticket {
   return t;
 }
 
+/**
+ * What a waiting bead waits for: the unmerged beads it depends on, or, when none are left, a slot
+ * (the run's maxParallel limit). Shown the same way by the text status, run_status and the board pane.
+ */
+export function waitingFor(s: RunState, t: Ticket): string {
+  const on = t.dependsOn.filter((d) => s.tickets[d]?.status !== 'merged');
+  return on.length ? `waiting on ${on.join(', ')}` : 'waiting for a free slot';
+}
+
 export function findByAgent(s: RunState, agentId: string): Ticket | null {
   for (const t of Object.values(s.tickets)) {
     if ((t.step?.kind === 'agent' || t.step?.kind === 'resolve') && t.step.agentId === agentId) return t;
