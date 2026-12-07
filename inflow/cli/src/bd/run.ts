@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { InflowError } from '../errors.ts';
 import { exec, type ExecResult } from '../exec.ts';
 import { git } from '../git.ts';
-import { bdPath, dataDirFromEnv } from './install.ts';
+import { bdPath, dataDirFromEnv, quietEnv } from './install.ts';
 import { BD_VERSION } from './pins.ts';
 
 /** The main worktree of the repository holding `dir`: where the beads database lives. */
@@ -20,16 +20,12 @@ export const beadsDir = (repo: string) => join(mainWorktree(repo), '.beads');
 
 /** Environment for every bd call: the caller's own, with the additions above. */
 export function bdEnv(dataDir: string, beads: string, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...base };
+  const env: NodeJS.ProcessEnv = quietEnv(dataDir, base);
   const n = Number(env.GIT_CONFIG_COUNT ?? '0') || 0;
   env.GIT_CONFIG_COUNT = String(n + 1);
   env[`GIT_CONFIG_KEY_${n}`] = 'beads.role';
   env[`GIT_CONFIG_VALUE_${n}`] = 'maintainer';
   env.BEADS_DIR = beads;
-  env.DOLT_ROOT_PATH = join(dataDir, 'dolt-root');
-  env.BD_NON_INTERACTIVE = '1';
-  env.BD_DISABLE_METRICS = '1';
-  env.DO_NOT_TRACK = '1';
   env.BD_NO_DEP_TYPE_WARNING = '1';
   delete env.BD_LAST_TOUCHED_FALLBACK;
   return env;

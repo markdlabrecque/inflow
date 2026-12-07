@@ -56,11 +56,28 @@ export const bdPath = (dataDir: string, version = BD_VERSION) => join(bdDir(data
 const lockDir = (dataDir: string, version: string) => join(dataDir, 'bd', `${version}.lock`);
 const errorFile = (dataDir: string, version: string) => join(dataDir, 'bd', `${version}.last-error.json`);
 
+/**
+ * The variables every bd call needs so bd writes nothing to the home folder: with metrics on, bd writes
+ * ~/.config/bd/config.yaml and ~/.beads/eventsData, and Dolt writes ~/.dolt unless DOLT_ROOT_PATH moves it.
+ */
+export function quietEnv(dataDir: string, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return {
+    ...base,
+    DOLT_ROOT_PATH: join(dataDir, 'dolt-root'),
+    BD_NON_INTERACTIVE: '1',
+    BD_DISABLE_METRICS: '1',
+    DO_NOT_TRACK: '1',
+  };
+}
+
+/** The data folder a bd path from bdPath belongs to. */
+const dataDirOf = (path: string) => join(path, '..', '..', '..');
+
 /** Whether the installed copy is there and answers with the pinned version. */
 export function bdWorks(path: string, version = BD_VERSION): boolean {
   if (!existsSync(path)) return false;
   try {
-    const r = exec(path, ['version']);
+    const r = exec(path, ['version'], { env: quietEnv(dataDirOf(path)) });
     return r.code === 0 && r.stdout.includes(`bd version ${version}`);
   } catch {
     return false;
