@@ -7,7 +7,7 @@
     {
       "name": "inflow",
       "source": "./inflow",
-      "description": "/inflow:/plan writes an approved beads task graph from an idea or tickets; /inflow:make runs it, each bead in its own worktree, merging into the session branch once its gates pass"
+      "description": "/inflow:plan writes an approved beads task graph from an idea or tickets; /inflow:make runs it, each bead in its own worktree, merging into the session branch once its gates pass"
     }
   ]
 }
