@@ -66,6 +66,19 @@ export class GitLabTracker implements Tracker {
     );
   }
 
+  updateDescription(ref: IssueRef, description: string): void {
+    cliApi('glab', this.host, `${this.base(ref.project)}/issues/${ref.iid}`, { method: 'PUT', fields: [['description', description]] });
+  }
+
+  createIssue(title: string, description: string): Issue {
+    const i = cliApi('glab', this.host, `${this.base(this.project)}/issues`, {
+      method: 'POST',
+      fields: [['title', title], ['description', description]],
+    });
+    if (!i?.iid) throw new InflowError('tracker_failed', `creating an issue in ${this.project} returned no issue number`);
+    return this.getIssue({ project: this.project, iid: Number(i.iid) });
+  }
+
   setLabels(ref: IssueRef, add: string[], remove: string[]): void {
     const fields: [string, string][] = [];
     if (add.length) fields.push(['add_labels', add.join(',')]);

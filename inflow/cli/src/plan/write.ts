@@ -1,0 +1,358 @@
+// `inflow plan write`: check a whole plan, then write it to beads. Nothing is written unless every
+// check passes, ticket permission included: a ticket the person would not let inflow update, or one
+// with gaps that has no recorded update, refuses the whole write, so no beads exist for any of them.
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { initBeads } from '../bd/init.ts';
+import { bdRunner, type BdRunner } from '../bd/run.ts';
+import { InflowError } from '../errors.ts';
+import { activeRun } from '../run-marker.ts';
+import { trackerFor } from '../tracker/for-repo.ts';
+import { parseRef } from '../tracker/refs.ts';
+import { refKey, type Tracker } from '../tracker/types.ts';
+import { BEAD_LABEL, DROPPED_LABEL, findCycle, listPlans, loadPlan, MODELS, PLAN_LABEL, type Bead, type BeadMeta, type BeadModel, type DepMeta, type Plan } from './model.ts';
+import { readRecords, textHash } from './tickets.ts';
+
+export type TicketUpdate = 'none' | 'updated' | 'created' | 'refused' | 'failed';
+
+export type PlanBeadInput = {
+  key: string;
+  title: string;
+  scope: string;
+  acceptance: string;
+  plan: string;
+  files?: string[];
+  model: string;
+  model_reason: string;
+  ticket?: string | null;
+  deps?: { key: string; type?: string; reason: string }[];
+};
+
+export type PlanFile = {
+  /** The plan to update. Absent for a new plan. */
+  epic?: string | null;
+  title: string;
+  summary?: string;
+  /** Every ticket the plan came from, and what happened to it during shaping. */
+  tickets?: { ref: string; update: TicketUpdate }[];
+  beads: PlanBeadInput[];
+};
+
+export type WriteResult = {
+  ok: true;
+  epic: string;
+  created: { key: string; id: string }[];
+  updated: string[];
+  kept: { id: string; status: string; reason: string }[];
+  deleted: string[];
+  ids: Record<string, string>;
+};
+
+/** Statuses a run has touched: their beads are never rewritten. */
+const LOCKED = ['in_progress', 'closed', 'blocked', 'hooked'];
+
+const nonEmpty = (v: unknown) => typeof v === 'string' && v.trim() !== '';
+
+/** Check the plan's own shape. Returns problems; empty means it can be written as far as shape goes. */
+export function checkShape(p: PlanFile, existingKeys: Set<string> = new Set()): string[] {
+  const problems: string[] = [];
+  if (!nonEmpty(p.title)) problems.push('title is required');
+  if (!Array.isArray(p.beads) || p.beads.length === 0) problems.push('a plan needs at least one bead');
+  const beads = Array.isArray(p.beads) ? p.beads : [];
+  const keys = new Set<string>();
+  for (const [i, b] of beads.entries()) {
+    const at = `beads[${i}]${b?.key ? ` (${b.key})` : ''}`;
+    if (!b || typeof b !== 'object') {
+      problems.push(`${at} must be an object`);
+      continue;
+    }
+    if (!/^[a-z0-9][a-z0-9_-]*$/i.test(b.key ?? '')) problems.push(`${at}: key must be letters, digits, "-" or "_"`);
+    else if (keys.has(b.key)) problems.push(`${at}: key ${b.key} is used twice`);
+    keys.add(b.key);
+    for (const f of ['title', 'scope', 'acceptance', 'plan', 'model_reason'] as const) {
+      if (!nonEmpty(b[f])) problems.push(`${at}: ${f} is required`);
+    }
+    if (!MODELS.includes(b.model as BeadModel)) problems.push(`${at}: model must be ${MODELS.join(', ')}, not "${b.model}"`);
+    if (b.files !== undefined && (!Array.isArray(b.files) || b.files.some((f) => !nonEmpty(f)))) problems.push(`${at}: files must be a list of paths`);
+  }
+  const all = new Set([...keys, ...existingKeys]);
+  for (const b of beads) {
+    for (const d of b?.deps ?? []) {
+      const at = `${b.key} -> ${d?.key}`;
+      if (!d || !all.has(d.key)) problems.push(`${at}: no bead with key ${d?.key}`);
+      if (d?.key === b.key) problems.push(`${at}: a bead can't depend on itself`);
+      if ((d?.type ?? 'blocks') !== 'blocks' && d?.type !== 'related') problems.push(`${at}: type must be blocks or related`);
+      if (!nonEmpty(d?.reason)) problems.push(`${at}: say why this edge exists (reason)`);
+    }
+  }
+  const cycle = findCycle(
+    beads.map((b) => b.key),
+    new Map(beads.map((b) => [b.key, (b.deps ?? []).filter((d) => (d.type ?? 'blocks') === 'blocks').map((d) => d.key)])),
+  );
+  if (cycle) problems.push(`dependency cycle: ${cycle.join(' -> ')}`);
+  return problems;
+}
+
+type TicketInfo = { key: string; url: string; state: 'open' | 'closed' };
+
+/**
+ * Check every ticket against the tracker and the records `inflow tracker read|update|create` left.
+ * The order the owner asked for: no beads before the ticket step passes.
+ */
+export function checkTickets(repo: string, tracker: Tracker | null, p: PlanFile): { problems: string[]; tickets: Map<string, TicketInfo> } {
+  const problems: string[] = [];
+  const tickets = new Map<string, TicketInfo>();
+  const listed = p.tickets ?? [];
+  const used = p.beads.filter((b) => b.ticket).map((b) => b.ticket!);
+  if (!listed.length && !used.length) return { problems, tickets };
+  if (!tracker) return { problems: ['the plan names tickets but this repository has no tracker (no origin remote)'], tickets };
+  const records = readRecords(repo);
+  const keyOf = (token: string) => {
+    const r = parseRef(token, tracker.project);
+    return r ? refKey(r) : null;
+  };
+  const refused = listed.filter((t) => t.update === 'refused' || t.update === 'failed');
+  if (refused.length) {
+    problems.push(
+      `ticket shaping did not finish (${refused.map((t) => `${t.ref}: ${t.update === 'refused' ? 'permission refused' : 'update failed'}`).join(', ')}). ` +
+        'The plan stops and no beads are written. Update the ticket(s) with the gaps, then run /inflow:plan again.',
+    );
+  }
+  for (const t of listed) {
+    const key = keyOf(t.ref);
+    if (!key) {
+      problems.push(`"${t.ref}" is not a ticket reference`);
+      continue;
+    }
+    if (!['none', 'updated', 'created', 'refused', 'failed'].includes(t.update)) {
+      problems.push(`${t.ref}: update must be none, updated, created, refused or failed`);
+      continue;
+    }
+    if (t.update === 'refused' || t.update === 'failed') continue;
+    const rec = records[key];
+    if (!rec) {
+      problems.push(`${key} was never read with inflow tracker read; read it before planning`);
+      continue;
+    }
+    let issue;
+    try {
+      issue = tracker.getIssue(parseRef(t.ref, tracker.project)!);
+    } catch (e) {
+      problems.push(`${key} could not be read: ${(e as Error).message}`);
+      continue;
+    }
+    const now = textHash(issue.description);
+    if (t.update === 'updated' && (!rec.updatedHash || rec.created)) {
+      problems.push(`${key} is marked updated but inflow tracker update has no record of updating it. Ask the person, then update it through inflow.`);
+    } else if (t.update === 'created' && !rec.created) {
+      problems.push(`${key} is marked created but inflow tracker create did not create it`);
+    } else if ((t.update === 'updated' || t.update === 'created') && now !== rec.updatedHash) {
+      problems.push(`${key} changed after inflow wrote it. Read it again and check the plan still fits.`);
+    } else if (t.update === 'none' && now !== rec.readHash && now !== rec.updatedHash) {
+      problems.push(`${key} changed since it was read. Read it again and check the plan still fits.`);
+    }
+    if (issue.state === 'closed') problems.push(`${key} is closed; leave it out of the plan`);
+    tickets.set(key, { key, url: issue.url, state: issue.state });
+  }
+  for (const token of used) {
+    const key = keyOf(token);
+    if (!key) problems.push(`a bead names "${token}", which is not a ticket reference`);
+    else if (!tickets.has(key) && !listed.some((t) => keyOf(t.ref) === key)) problems.push(`a bead names ${key}, which is not in the plan's tickets list`);
+  }
+  return { problems, tickets };
+}
+
+function notesFor(b: PlanBeadInput): string {
+  const lines: string[] = [];
+  if (b.files?.length) lines.push('Relevant files:', ...b.files.map((f) => `- ${f}`));
+  if (b.deps?.length) {
+    if (lines.length) lines.push('');
+    lines.push('Dependencies:', ...b.deps.map((d) => `- ${(d.type ?? 'blocks') === 'blocks' ? 'after' : 'related to'} ${d.key}: ${d.reason}`));
+  }
+  return lines.join('\n');
+}
+
+function metaFor(b: PlanBeadInput, ticketKey: string | null): { inflow: BeadMeta } {
+  return {
+    inflow: {
+      key: b.key,
+      model: b.model as BeadModel,
+      model_reason: b.model_reason,
+      files: b.files ?? [],
+      deps: (b.deps ?? []).map((d): DepMeta => ({ key: d.key, type: d.type === 'related' ? 'related' : 'blocks', reason: d.reason })),
+      ticket: ticketKey,
+    },
+  };
+}
+
+/** Check, then write. Throws plan_refused with every problem when any check fails; nothing is written then. */
+export function writePlan(repo: string, p: PlanFile, opts: { tracker?: Tracker | null; dataDir?: string } = {}): WriteResult {
+  const run = activeRun(repo);
+  if (run) throw new InflowError('run_active', `run ${run.runId} is using this plan's beads; plans can't change until it finishes or is cancelled`);
+
+  // Shape first, against the existing plan's kept beads.
+  let tracker: Tracker | null = opts.tracker ?? null;
+  const namesTickets = (p.tickets?.length ?? 0) > 0 || (p.beads ?? []).some((b) => b?.ticket);
+  if (opts.tracker === undefined && namesTickets) {
+    try {
+      tracker = trackerFor(repo);
+    } catch (e) {
+      throw new InflowError('plan_refused', `the plan names tickets, but the tracker can't be reached: ${(e as Error).message}`);
+    }
+  }
+
+  const refuse = (problems: string[]) => {
+    throw new InflowError('plan_refused', `nothing was written:\n- ${problems.join('\n- ')}`, problems);
+  };
+
+  // Tickets first, before beads are touched at all: a refused or failed ticket update means no
+  // database is created and no bead is written, for any ticket.
+  const t = checkTickets(repo, tracker, p);
+  if (t.problems.length) refuse(t.problems);
+  // Shape next. Keys of beads a run already touched may be named as dependencies, so a new plan
+  // (no epic) is checked on its own first, and an update again once the existing plan is loaded.
+  if (!p.epic) {
+    const shape = checkShape(p);
+    if (shape.length) refuse(shape);
+  }
+
+  initBeads(repo, { dataDir: opts.dataDir });
+  const bd = bdRunner(repo, { dataDir: opts.dataDir });
+  const existing: Plan | null = p.epic ? loadPlan(bd, p.epic) : null;
+  if (existing && existing.epic.status === 'closed') refuse([`plan ${p.epic} is closed; start a new plan`]);
+  if (existing) {
+    const existingKeys = new Set(existing.beads.filter((b) => LOCKED.includes(b.status)).map((b) => b.meta.key));
+    const shape = checkShape(p, existingKeys);
+    if (shape.length) refuse(shape);
+  }
+  return applyPlan(bd, p, existing, t.tickets, tracker);
+}
+
+function applyPlan(bd: BdRunner, p: PlanFile, existing: Plan | null, tickets: Map<string, TicketInfo>, tracker: Tracker | null): WriteResult {
+  const ticketKey = (b: PlanBeadInput) => {
+    if (!b.ticket || !tracker) return null;
+    const r = parseRef(b.ticket, tracker.project);
+    return r ? refKey(r) : null;
+  };
+
+  // Plans this write must not duplicate.
+  const others = listPlans(bd).filter((e) => e.status !== 'closed' && e.id !== existing?.epic.id);
+  const otherBeads: Bead[] = others.flatMap((e) => loadPlan(bd, e.id).beads);
+  const ourTickets = new Set(p.beads.map(ticketKey).filter((k): k is string => !!k));
+  const clash = otherBeads.find((b) => b.meta.ticket && ourTickets.has(b.meta.ticket));
+  if (clash) {
+    const epic = others.find((e) => loadPlan(bd, e.id).beads.some((b) => b.id === clash.id))!;
+    throw new InflowError(
+      'plan_refused',
+      `nothing was written: ${clash.meta.ticket} is already in plan ${epic.id} (${epic.title}). Update that plan instead: set "epic": "${epic.id}".`,
+    );
+  }
+
+  const byKey = new Map((existing?.beads ?? []).map((b) => [b.meta.key, b]));
+  const result: WriteResult = { ok: true, epic: existing?.epic.id ?? '', created: [], updated: [], kept: [], deleted: [], ids: {} };
+  for (const b of existing?.beads ?? []) result.ids[b.meta.key] = b.id;
+
+  const fresh = p.beads.filter((b) => !byKey.has(b.key));
+  const toUpdate = p.beads.filter((b) => byKey.has(b.key) && !LOCKED.includes(byKey.get(b.key)!.status));
+  for (const b of p.beads.filter((x) => byKey.has(x.key) && LOCKED.includes(byKey.get(x.key)!.status))) {
+    const e = byKey.get(b.key)!;
+    result.kept.push({ id: e.id, status: e.status, reason: `${e.status === 'closed' ? 'finished' : 'started'} in a run, so it is kept as it is` });
+  }
+  const keep = new Set(p.beads.map((b) => b.key));
+  const toDelete = (existing?.beads ?? []).filter((b) => !keep.has(b.meta.key) && !LOCKED.includes(b.status));
+  for (const b of (existing?.beads ?? []).filter((x) => !keep.has(x.meta.key) && LOCKED.includes(x.status))) {
+    result.kept.push({ id: b.id, status: b.status, reason: 'left out of the new plan, but a run already touched it, so it stays' });
+  }
+
+  // 1. New beads, the epic if new, and every edge that touches a new bead: one bd call.
+  const nodes: any[] = [];
+  const edges: any[] = [];
+  if (!existing) {
+    nodes.push({ key: '__epic', title: p.title, type: 'epic', description: p.summary ?? '', labels: [PLAN_LABEL], metadata: { inflow: { approved: false } } });
+  }
+  const isFresh = new Set(fresh.map((b) => b.key));
+  for (const b of fresh) {
+    const tk = ticketKey(b);
+    nodes.push({
+      key: b.key,
+      title: b.title,
+      type: 'task',
+      description: b.scope,
+      acceptance_criteria: b.acceptance,
+      design: b.plan,
+      notes: notesFor(b),
+      ...(tk ? { external_ref: tickets.get(tk)?.url ?? '' } : {}),
+      labels: [BEAD_LABEL],
+      metadata: metaFor(b, tk),
+      ...(existing ? { parent_id: existing.epic.id } : { parent_key: '__epic' }),
+    });
+  }
+  for (const b of p.beads) {
+    for (const d of b.deps ?? []) {
+      if (!isFresh.has(b.key) && !isFresh.has(d.key)) continue;
+      edges.push({
+        ...(isFresh.has(b.key) ? { from_key: b.key } : { from_id: byKey.get(b.key)!.id }),
+        ...(isFresh.has(d.key) ? { to_key: d.key } : { to_id: byKey.get(d.key)!.id }),
+        type: d.type === 'related' ? 'related' : 'blocks',
+      });
+    }
+  }
+  if (nodes.length) {
+    const dir = mkdtempSync(join(tmpdir(), 'inflow-plan-'));
+    try {
+      const file = join(dir, 'graph.json');
+      writeFileSync(file, JSON.stringify({ commit_message: `inflow plan: ${p.title}`, nodes, edges }));
+      const out = bd.json<{ ids: Record<string, string> }>(['create', '--graph', file]);
+      for (const [k, id] of Object.entries(out.ids)) {
+        if (k === '__epic') result.epic = id;
+        else {
+          result.ids[k] = id;
+          result.created.push({ key: k, id });
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. Open beads that stay: new text, metadata and edges among existing beads.
+  for (const b of toUpdate) {
+    const e = byKey.get(b.key)!;
+    const tk = ticketKey(b);
+    bd.json([
+      'update',
+      e.id,
+      `--title=${b.title}`,
+      `--description=${b.scope}`,
+      `--acceptance=${b.acceptance}`,
+      `--design=${b.plan}`,
+      `--notes=${notesFor(b)}`,
+      `--external-ref=${tk ? (tickets.get(tk)?.url ?? '') : ''}`,
+      `--metadata=${JSON.stringify(metaFor(b, tk))}`,
+      ...(e.labels.includes(DROPPED_LABEL) ? [`--remove-label=${DROPPED_LABEL}`] : []),
+    ]);
+    const want = new Map((b.deps ?? []).filter((d) => !isFresh.has(d.key)).map((d) => [byKey.get(d.key)!.id, d.type === 'related' ? 'related' : 'blocks']));
+    const have = new Map<string, string>([...e.blockedBy.map((id) => [id, 'blocks'] as const), ...e.related.map((id) => [id, 'related'] as const)]);
+    const siblings = new Set((existing?.beads ?? []).map((x) => x.id));
+    for (const [id, type] of have) {
+      if (siblings.has(id) && want.get(id) !== type) bd.raw(['dep', 'remove', e.id, id]);
+    }
+    for (const [id, type] of want) {
+      if (have.get(id) !== type) bd.json(['dep', 'add', e.id, id, '-t', type]);
+    }
+    result.updated.push(e.id);
+  }
+
+  // 3. Open beads the new plan leaves out.
+  if (toDelete.length) {
+    bd.json(['delete', ...toDelete.map((b) => b.id), '--force']);
+    result.deleted.push(...toDelete.map((b) => b.id));
+  }
+
+  // 4. Any write needs a fresh approval.
+  if (existing) {
+    bd.json(['update', existing.epic.id, `--title=${p.title}`, `--description=${p.summary ?? existing.epic.summary}`, `--metadata=${JSON.stringify({ ...existing.epic.meta, inflow: { approved: false } })}`]);
+  }
+  return result;
+}

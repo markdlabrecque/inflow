@@ -27,6 +27,10 @@ export interface Tracker {
   /** The names that don't exist as labels in the origin project. */
   missingLabels(names: string[]): string[];
   setLabels(ref: IssueRef, add: string[], remove: string[]): void;
+  /** Replace an issue's description. Plan calls it only with the person's permission. */
+  updateDescription(ref: IssueRef, description: string): void;
+  /** Create an issue in the origin project. Plan calls it only after the person picked and saw the drafts. */
+  createIssue(title: string, description: string): Issue;
 }
 
 export const refKey = (r: IssueRef) => `${r.project}#${r.iid}`;

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { loadConfig, requireConfig } from '../src/config.ts';
@@ -17,6 +17,10 @@ import { reconcile } from '../src/reconcile.ts';
 import { describeTracker, makeTracker } from '../src/tracker/index.ts';
 import { cleanupTicket, startTicket } from '../src/worktree.ts';
 import { bdEnsure, bdPassthrough, bdStatus } from '../src/bd/commands.ts';
+import { planApprove, planContext, planShow } from '../src/plan/commands.ts';
+import { createTicket, readTickets, updateTicket } from '../src/plan/tickets.ts';
+import { writePlan, type PlanFile } from '../src/plan/write.ts';
+import { trackerFor } from '../src/tracker/for-repo.ts';
 
 const USAGE = `inflow: deterministic steps for the Claude Code ticket workflow. Every command prints JSON.
 
@@ -50,6 +54,10 @@ const OPTIONS = {
   reuse: { type: 'boolean' },
   'keep-branch': { type: 'boolean' },
   force: { type: 'boolean' },
+  epic: { type: 'string' },
+  file: { type: 'string' },
+  title: { type: 'string' },
+  'body-file': { type: 'string' },
   help: { type: 'boolean', short: 'h' },
 } as const;
 
@@ -128,6 +136,43 @@ async function main(argv: string[]): Promise<{ code: number; out: unknown; raw?:
     case 'preflight': {
       const r = preflight({ repo, tickets: list(values.tickets), after: values.after, ignoreEdges: values['ignore-edge'] });
       return { code: r.ok ? 0 : 1, out: r };
+    }
+
+    case 'plan context':
+      return { code: 0, out: await planContext(repo) };
+
+    case 'plan show': {
+      const r = planShow(repo, values.epic);
+      return { code: 0, out: r };
+    }
+
+    case 'plan write': {
+      const file = need(values, 'file');
+      let plan: PlanFile;
+      try {
+        plan = JSON.parse(readFileSync(file, 'utf8'));
+      } catch (e) {
+        throw new InflowError('bad_argument', `${file} is not readable JSON: ${(e as Error).message}`);
+      }
+      return { code: 0, out: writePlan(repo, plan) };
+    }
+
+    case 'plan approve':
+      return { code: 0, out: planApprove(repo, values.epic) };
+
+    case 'tracker read': {
+      const r = readTickets(repo, trackerFor(repo), list(need(values, 'tickets')));
+      return { code: r.problems.length ? 1 : 0, out: { ok: r.problems.length === 0, ...r } };
+    }
+
+    case 'tracker update': {
+      const body = readFileSync(need(values, 'body-file'), 'utf8');
+      return { code: 0, out: { ok: true, ...updateTicket(repo, trackerFor(repo), need(values, 'ticket'), body) } };
+    }
+
+    case 'tracker create': {
+      const body = readFileSync(need(values, 'body-file'), 'utf8');
+      return { code: 0, out: { ok: true, ...createTicket(repo, trackerFor(repo), need(values, 'title'), body) } };
     }
 
     case 'tracker detect': {
