@@ -79,8 +79,9 @@ links, group headings, counts or second lines. You act through the `/inflow` com
 bead's stage, step-ups, why it waits or is blocked, and its block reason) or by telling the main conversation.
 
 Before a run the board is the preview: the integration branch and every bead as queued. The same first line
-shows during a run (running or paused) and after it ends, and the final state stays on the board until the next
-preview or shown plan replaces it.
+shows during a run (running or paused). When the run completes the board is closed and draws no beads; `/inflow status`
+then returns the result as text and does not open it. A halted run (nothing running, nothing that can start) keeps
+the board open.
 
 After `inflow plan approve`, the plan skill calls the `show_plan` tool, and the board shows the approved plan:
 `Integration branch: <checked-out branch>` (`none (detached HEAD)` on a detached HEAD), then one line per bead in the

@@ -16,8 +16,8 @@ export async function renderBoard($: Engine, e: any) {
 
   const pl = rt.planned;
   const unfinished = !!s && s.status !== 'complete';
-  // An unfinished run, a preview, a shown plan, a finished run, then the empty text.
-  const mode = unfinished ? 'run' : p ? 'preview' : pl ? 'plan' : s ? 'run' : 'none';
+  // An unfinished run, a preview, a shown plan, then the empty text. A finished run is not drawn.
+  const mode = unfinished ? 'run' : p ? 'preview' : pl ? 'plan' : 'none';
   if (mode === 'none') return <Text dimColor>No workflow run. Run /inflow:make to preview one.</Text>;
 
   const width = e.props?.bodyColumns ?? 80;

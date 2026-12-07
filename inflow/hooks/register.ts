@@ -136,8 +136,8 @@ async function handle($: Engine, sub: string, rest: string[]): Promise<string> {
         return [preview(r.out, rt.pending.root), 'Tell me to start and I will call start_run, or /inflow cancel to discard the preview.', shown].filter(Boolean).join('\n\n');
       }
       case 'status': {
-        const shown = await openBoard($);
         const unfinished = rt.state && rt.state.status !== 'complete';
+        const shown = unfinished || rt.pending || rt.planned ? await openBoard($) : '';
         const text = unfinished
           ? board(rt.state!)
           : rt.pending

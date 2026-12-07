@@ -36,3 +36,12 @@ export async function openBoard($: Engine, opts: { silent?: boolean } = {}): Pro
     return '';
   }
 }
+
+/** Close the board pane. Errors are ignored: there may be no surface, or the pane may not be open. */
+export async function closeBoard($: Engine): Promise<void> {
+  try {
+    await $.ui.close({ id: PANE });
+  } catch {
+    // No surface, or not open.
+  }
+}

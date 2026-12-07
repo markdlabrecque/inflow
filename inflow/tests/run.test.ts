@@ -75,13 +75,19 @@ type Harness = {
   spawned: { prompt: string; cwd: string; subagentType: string; model?: string }[]
   registeredAgents: any[]
   notices: string[]
+  /** Texts sent to the main conversation with prompt.submit. */
+  prompts: string[]
+  /** How many times the board was closed. */
+  closed: number
+  /** How many times the board was opened. */
+  opened: number
   /** What `git rev-parse HEAD` answers in a worktree; undefined keeps the default answer. */
   head?: string
 }
 
 /** Stand-ins for everything beneath the mod. inflow answers come from `answers`, keyed by command. */
 function engine(on: any, answers: Record<string, unknown> = {}): Harness {
-  const h: Harness = { inflowCalls: [], inflowArgv: [], files: new Map(), spawned: [], registeredAgents: [], notices: [] }
+  const h: Harness = { inflowCalls: [], inflowArgv: [], files: new Map(), spawned: [], registeredAgents: [], notices: [], prompts: [], closed: 0, opened: 0 }
   let merges = 0
   let now = Date.UTC(2026, 11, 3, 12, 0, 0)
   on('command.register', (_: unknown, e: any) => ({ value: { command: e.name } }))
@@ -103,7 +109,21 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
   on('turn.complete', (_: unknown, e: any) => ({ text: e.answer }))
   on('ui.status', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
-  on('ui.open', () => ({ value: answers['ui.open'] ?? { isPlaced: true } }))
+  // answers['prompt.submit']: 'hang' never settles, 'fail' rejects.
+  on('prompt.submit', async (_: unknown, e: any) => {
+    h.prompts.push(e.text)
+    if (answers['prompt.submit'] === 'hang') await new Promise(() => {})
+    if (answers['prompt.submit'] === 'fail') throw new Error('no session')
+    return { text: e.text }
+  })
+  on('ui.close', () => {
+    h.closed++
+    return { value: undefined }
+  })
+  on('ui.open', () => {
+    h.opened++
+    return { value: answers['ui.open'] ?? { isPlaced: true } }
+  })
   on('fs.exists', (_: unknown, e: any) => ({ value: h.files.has(e.path ?? e) }))
   on('fs.write', (_: unknown, e: any) => {
     h.files.set(e.path, e.text)
@@ -192,8 +212,11 @@ test('make previews the approved plan; start begins the first ready bead with it
   expect(h.spawned[0]!.prompt).toContain('Allowed outcomes for the report tool: done, escalate.')
   expect(h.files.get('/repo/.claude/inflow-runs/active')).toBe('20261203-120000\n')
 
-  // Here core started no agent, so the bead escalates and the main conversation hears about it.
-  expect(h.notices.some((n) => n.includes('bead app-1 (One) escalated at implement'))).toBe(true)
+  // Here core started no agent, so the bead escalates; app-2 waits on it, so the run halts and the main
+  // conversation gets the one halted prompt, which names the stuck bead.
+  expect(h.prompts.length).toBe(1)
+  expect(h.prompts[0]).toContain('has halted: nothing is running and nothing else can start.')
+  expect(h.prompts[0]).toContain('stuck app-1 One: escalated at implement')
   const status = await $.command.run({ command: 'inflow', args: 'status' })
   expect(status.text).toContain('app-2 Two: waiting on app-1')
   expect(status.text).toContain('implement model: haiku')
@@ -339,7 +362,9 @@ test('the last bead merging completes the run, closes the plan and tells the mai
   expect(state.status).toBe('complete')
   expect(h.files.has('/repo/.claude/inflow-runs/active')).toBe(false)
   expect(h.inflowCalls).toContain('make finish')
-  const final = h.notices.find((n) => n.includes('Workflow run r1 is complete'))
+  const final = h.prompts.find((n) => n.includes('Workflow run r1 is complete'))
+  expect(h.prompts.length).toBe(1)
+  expect(final).toContain('Post a short summary')
   expect(final).toContain('nothing was pushed')
   expect(final).toContain('- merged app-1 One as c1')
   expect(final).toContain('Plan app-e1 is closed: every bead merged.')
@@ -363,8 +388,9 @@ test('chat tools preview and start a run; guardrails hold during it; dropping ma
   const append = await $.tool.call({ tool: 'Bash', command: "echo 'Appended line.' >> README.md && git diff README.md" })
   expect(append.deny).toContain('writes /repo/README.md')
 
-  // The stand-in spawn has no agent id, so app-1 escalates; the main conversation is told.
-  expect(h.notices.some((n) => n.includes('app-1 (One) escalated at implement'))).toBe(true)
+  // The stand-in spawn has no agent id, so app-1 escalates and the run halts; the main conversation is told.
+  expect(h.prompts.length).toBe(1)
+  expect(h.prompts[0]).toContain('stuck app-1 One: escalated at implement')
   const ask = await $.tool.call({ tool: 'mcp__inflow__resolve', ticket: 'app-1', decision: 'ask_user' })
   expect(ask.result).toContain('stays escalated')
   const bad = await $.tool.call({ tool: 'mcp__inflow__resolve', ticket: 'app-1', decision: 'goto', stage: 'nope' })
@@ -378,8 +404,8 @@ test('chat tools preview and start a run; guardrails hold during it; dropping ma
   expect(h.inflowCalls.filter((c) => c.startsWith('tracker label') || c.startsWith('beads drop') || c.startsWith('git cleanup')).sort()).toEqual([
     'beads drop app-1', 'beads drop app-2', 'tracker label group/app#1', 'tracker label group/app#1',
   ])
-  expect(h.notices.at(-1)).toContain('dropped app-1')
-  expect(h.notices.at(-1)).toContain('Dropped beads stay open in the plan')
+  expect(h.prompts.at(-1)).toContain('dropped app-1')
+  expect(h.prompts.at(-1)).toContain('Dropped beads stay open in the plan')
 })
 
 test('dropping with --dependents=detach removes the edge in beads and the dependent starts', async ($: any, on: any) => {
@@ -620,12 +646,15 @@ test('a bead moves from queued through in progress to completed in one mounted p
   expect(texts).toContain('in progress  app-2 Two')
   expect(texts).not.toContain('queued       app-2 Two')
 
+  await expectNoControls(ui)
+
+  // Dropping app-2 ends the run: the board is closed and draws no beads.
   await $.command.run({ command: 'inflow', args: 'drop app-2' })
   await settle()
   texts = await rowTexts(ui)
-  expect(texts).toContain('completed    app-2 Two')
-  expect(texts.filter((t: string) => t.startsWith('completed')).length).toBe(2)
-  await expectNoControls(ui)
+  expect(texts.some((t: string) => /^No workflow run/.test(t))).toBe(true)
+  expect(texts.some((t: string) => t.startsWith('completed') || t.startsWith('in progress'))).toBe(false)
+  expect(h.closed).toBe(1)
   await ui.unmount()
 })
 
@@ -682,7 +711,7 @@ test('with 24 beads in a 40-column pane each bead has one line no longer than th
   await ui.unmount()
 })
 
-test('after the run ends the board keeps its final state until the next preview', async ($: any, on: any) => {
+test('after the run ends the board is closed and draws no beads until the next preview', async ($: any, on: any) => {
   const h = engine(on)
   const saved = savedRun()
   saved.tickets['app-2'] = { ...saved.tickets['app-2'], status: 'merged', mergeCommit: 'c0' } as any
@@ -698,14 +727,12 @@ test('after the run ends the board keeps its final state until the next preview'
   await settle()
   expect(JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!).status).toBe('complete')
 
-  // The finished run stays on the board, every bead completed.
+  // The finished run is closed and no longer drawn.
+  expect(h.closed).toBe(1)
   let texts = await rowTexts(ui)
-  expect(texts[0]).toBe('Integration branch: main')
-  expect(texts.slice(2)).toEqual(['completed    app-1 One', 'completed    app-2 Two'])
-  expect(texts.some((t: string) => /^No workflow run/.test(t))).toBe(false)
-  await expectNoControls(ui)
+  expect(texts).toEqual(['No workflow run. Run /inflow:make to preview one.'])
 
-  // The next preview replaces it.
+  // The next preview draws again.
   await preview($)
   await settle()
   texts = await rowTexts(ui)
@@ -787,7 +814,7 @@ test('show_plan refuses while a run is paused', async ($: any, on: any) => {
   expect(h.inflowCalls.length).toBe(before)
 })
 
-test('a run resumed from disk after a plan was shown shows only the run when it finishes', async ($: any, on: any) => {
+test('a run resumed from disk after a plan was shown draws nothing when it finishes', async ($: any, on: any) => {
   const h = engine(on)
   await $.session.start(start())
   await showPlan($)
@@ -802,7 +829,7 @@ test('a run resumed from disk after a plan was shown shows only the run when it 
   await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'Done.', agentId: 'ag-1' })
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
   await settle()
-  expect((await rowTexts(ui)).slice(2)).toEqual(['completed    app-1 One', 'completed    app-2 Two'])
+  expect(await rowTexts(ui)).toEqual(['No workflow run. Run /inflow:make to preview one.'])
   await ui.unmount()
 })
 
@@ -821,7 +848,7 @@ test('show_plan refuses while a run is running', async ($: any, on: any) => {
   await ui.unmount()
 })
 
-test('a shown plan replaces a finished run; a preview replaces the plan; a cancelled preview does not bring it back', async ($: any, on: any) => {
+test('a finished run is not drawn; a shown plan, then a preview replace each other; a cancelled preview does not bring the plan back', async ($: any, on: any) => {
   const h = engine(on)
   const saved = savedRun()
   saved.tickets['app-2'] = { ...saved.tickets['app-2'], status: 'merged', mergeCommit: 'c0' } as any
@@ -835,7 +862,7 @@ test('a shown plan replaces a finished run; a preview replaces the plan; a cance
   await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'Done.', agentId: 'ag-1' })
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
   await settle()
-  expect((await rowTexts(ui)).slice(2)).toEqual(['completed    app-1 One', 'completed    app-2 Two'])
+  expect(await rowTexts(ui)).toEqual(['No workflow run. Run /inflow:make to preview one.'])
 
   await showPlan($)
   expect((await rowTexts(ui)).slice(2)).toEqual(['queued       app-1 One', 'in progress  app-2 Two', 'completed    app-3 Three', 'completed    app-4 Four'])
@@ -844,8 +871,8 @@ test('a shown plan replaces a finished run; a preview replaces the plan; a cance
   expect((await rowTexts(ui)).slice(2)).toEqual(['queued       app-1 One', 'queued       app-2 Two'])
   await $.command.run({ command: 'inflow', args: 'cancel' })
   await settle()
-  // The cancelled preview leaves the finished run, not the old plan.
-  expect((await rowTexts(ui)).slice(2)).toEqual(['completed    app-1 One', 'completed    app-2 Two'])
+  // The cancelled preview leaves nothing drawn: not the finished run, not the old plan.
+  expect(await rowTexts(ui)).toEqual(['No workflow run. Run /inflow:make to preview one.'])
   await ui.unmount()
 })
 
@@ -874,4 +901,103 @@ test('show_plan is offered to the main conversation, not to agents', async ($: a
   await $.session.start(start())
   expect((await $.tool.offer({ tool: 'mcp__inflow__show_plan', for: 'list' })).isOffered).toBe(true)
   expect((await $.tool.offer({ tool: 'mcp__inflow__show_plan', for: 'list', agentId: 'ag-1' })).isOffered).toBe(false)
+})
+
+/** A saved run with app-1 running and app-2 and app-3 independent: app-2 can escalate while app-1 goes on. */
+function parallelRun() {
+  const saved = savedRun()
+  saved.tickets['app-1']!.dependsOn = []
+  saved.tickets['app-2'] = { ...saved.tickets['app-2'], dependsOn: [], status: 'active', stage: 'implement', step: { kind: 'agent', stage: 'implement', visit: 1, launched: true, agentId: 'ag-2', nudged: false, startedAt: 1 } } as any
+  return saved
+}
+
+const resumeSaved = async ($: any, h: Harness, saved: any) => {
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
+  await $.session.start(start())
+  await $.command.run({ command: 'inflow', args: 'resume' })
+  await settle()
+}
+const escalate = async ($: any, agentId: string, reason: string) => {
+  await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'escalate', summary: reason, agentId })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: `t-${agentId}`, agentId, reason: 'answer' })
+  await settle()
+}
+
+test('an escalation while other work continues wakes the conversation with one prompt', async ($: any, on: any) => {
+  const h = engine(on)
+  const saved = parallelRun()
+  await resumeSaved($, h, saved)
+  const before = h.prompts.length
+  await escalate($, 'ag-2', 'cannot decide')
+  const sent = h.prompts.slice(before)
+  expect(sent.length).toBe(1)
+  expect(sent[0]).toContain('bead app-2 (Two) escalated at implement')
+  expect(sent[0]).toContain('Reason: cannot decide')
+  expect(sent[0]).toContain('Handoff notes: /repo/.claude/inflow-runs/r1/app-2/handoff')
+  expect(sent[0]).toContain('run_status')
+  expect(sent[0]).not.toContain('has halted')
+})
+
+test('a halt sends one prompt; blocking on a halted run sends nothing; halting again after a retry sends a new one', async ($: any, on: any) => {
+  const h = engine(on)
+  const saved = savedRun()
+  saved.tickets['app-1']!.dependsOn = []
+  saved.tickets['app-1'] = { ...saved.tickets['app-1'], status: 'active', stage: 'implement', step: { kind: 'agent', stage: 'implement', visit: 1, launched: true, agentId: 'ag-1', nudged: false, startedAt: 1 } } as any
+  await resumeSaved($, h, saved)
+  expect(h.prompts.length).toBe(0)
+  await escalate($, 'ag-1', 'stuck on it')
+  // The escalation halts the run: only the halted prompt, which names the reason and what waits.
+  expect(h.prompts.length).toBe(1)
+  expect(h.prompts[0]).toContain('Workflow run r1 has halted: nothing is running and nothing else can start.')
+  expect(h.prompts[0]).toContain('stuck app-1 One: escalated at implement. Reason: stuck on it.')
+  expect(h.prompts[0]).toContain('- waiting app-2 Two: waiting on app-1')
+  expect(h.prompts[0]).toContain('Post a short summary')
+  expect(h.prompts[0]).not.toContain('escalated at implement.\nReason')
+
+  // Blocking keeps it halted: nothing more is sent.
+  await $.tool.call({ tool: 'mcp__inflow__resolve', ticket: 'app-1', decision: 'block' })
+  await settle()
+  expect(h.prompts.length).toBe(1)
+
+  // A retry moves it; the stand-in spawn has no agent id, so it halts again with one new prompt.
+  await $.tool.call({ tool: 'mcp__inflow__resolve', ticket: 'app-1', decision: 'retry' })
+  await settle()
+  expect(h.prompts.length).toBe(2)
+  expect(h.prompts[1]).toContain('has halted')
+})
+
+test('a prompt that never settles does not hold up later changes', async ($: any, on: any) => {
+  const h = engine(on, { 'prompt.submit': 'hang' })
+  await resumeSaved($, h, parallelRun())
+  await escalate($, 'ag-2', 'cannot decide')
+  expect(h.prompts.length).toBe(1)
+  await $.tool.call({ tool: 'mcp__inflow__resolve', ticket: 'app-2', decision: 'block' })
+  await settle()
+  const state = JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!)
+  expect(state.tickets['app-2'].status).toBe('blocked')
+})
+
+test('a failed prompt falls back to the model-only note', async ($: any, on: any) => {
+  const h = engine(on, { 'prompt.submit': 'fail' })
+  await resumeSaved($, h, parallelRun())
+  await escalate($, 'ag-2', 'cannot decide')
+  expect(h.prompts.length).toBe(1)
+  expect(h.notices.some((n) => n.includes('bead app-2 (Two) escalated at implement'))).toBe(true)
+})
+
+test('after completion /inflow status returns text and does not open the board', async ($: any, on: any) => {
+  const h = engine(on)
+  const saved = savedRun()
+  saved.tickets['app-2'] = { ...saved.tickets['app-2'], status: 'merged', mergeCommit: 'c0' } as any
+  saved.tickets['app-1']!.dependsOn = []
+  await resumeSaved($, h, saved)
+  await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'Done.', agentId: 'ag-1' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
+  await settle()
+  expect(h.closed).toBe(1)
+  const openedBefore = h.opened
+  const r = await $.command.run({ command: 'inflow', args: 'status' })
+  expect(r.text).toContain('Run r1 into main, complete')
+  expect(h.opened).toBe(openedBefore)
 })

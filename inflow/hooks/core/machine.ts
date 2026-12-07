@@ -119,6 +119,20 @@ export function waitingFor(s: RunState, t: Ticket): string {
   return on.length ? `waiting on ${on.join(', ')}` : 'waiting for a free slot';
 }
 
+/**
+ * Whether a running run has stopped with work left: no bead is active or merging, none has a step in
+ * progress, none can still start, and at least one is neither merged nor dropped. Read it after `schedule`.
+ */
+export function isHalted(s: RunState): boolean {
+  if (s.status !== 'running') return false;
+  const all = Object.values(s.tickets);
+  for (const t of all) {
+    if (t.step || t.status === 'active' || t.status === 'merging') return false;
+    if (t.status === 'waiting' && t.dependsOn.every((d) => s.tickets[d]?.status === 'merged')) return false;
+  }
+  return all.some((t) => t.status !== 'merged' && t.status !== 'dropped');
+}
+
 export function findByAgent(s: RunState, agentId: string): Ticket | null {
   for (const t of Object.values(s.tickets)) {
     if ((t.step?.kind === 'agent' || t.step?.kind === 'resolve') && t.step.agentId === agentId) return t;

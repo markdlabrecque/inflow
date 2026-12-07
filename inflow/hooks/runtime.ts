@@ -3,8 +3,9 @@
 import type { EngineInterface as Engine, Timer } from 'claude-code';
 import type { Config } from '../cli/src/config-types.ts';
 import * as m from './core/machine.ts';
-import { bump } from './board-state.ts';
-import { agentPrompt, agentTypeName, AGENT_SYSTEM_PROMPT, branch, handoffDir, runDir, worktree } from './core/prompt.ts';
+import { bump, closeBoard } from './board-state.ts';
+import { blockReason, completeText, escalationText, haltedText } from './core/summary.ts';
+import { agentPrompt, agentTypeName, AGENT_SYSTEM_PROMPT, handoffDir, runDir, worktree } from './core/prompt.ts';
 import type { Group } from './core/groups.ts';
 import type { RunState, Ticket, TicketStatus } from './core/state.ts';
 
@@ -136,12 +137,6 @@ export function statusLine(s: RunState): string {
   return `inflow ${s.runId}${s.status === 'running' ? '' : ` (${s.status})`}: ${parts.join(' · ')}`;
 }
 
-/** Why a bead is blocked: the detail of its last 'blocked' history entry, if any. */
-function blockReason(t: Ticket): string | undefined {
-  for (let i = t.history.length - 1; i >= 0; i--) if (t.history[i]!.event === 'blocked') return t.history[i]!.detail;
-  return undefined;
-}
-
 export function board(s: RunState): string {
   const lines = [`Run ${s.runId} into ${s.integration.branch}, ${s.status}. ${statusLine(s).split(': ')[1] ?? ''}`, ''];
   for (const iid of s.order) {
@@ -176,6 +171,23 @@ async function notify($: Engine, text: string, forModel: boolean) {
 }
 
 /**
+ * Wake the main conversation with a prompt of its own: it starts a turn once the session is idle. A
+ * refusal or a failure falls back to the old model-only note, and that to a toast.
+ * Callers use `void wake(...)` and never await it: the promise can last for the whole turn, that turn
+ * calls the resolve tool, and resolve waits for the same rt.chain, so awaiting it inside `mutate` or
+ * `finishRun` would deadlock the run.
+ */
+export async function wake($: Engine, text: string): Promise<void> {
+  try {
+    // PromptSubmitResult is { text } when the prompt entered and { drop: reason } when it did not.
+    const r = await $.prompt.submit({ text });
+    if (!r || r.drop !== undefined) await notify($, text, true);
+  } catch {
+    await notify($, text, true);
+  }
+}
+
+/**
  * Change the state through the machine, save it, then start whatever the schedule says.
  * Every change goes through this queue, so changes never interleave.
  */
@@ -186,14 +198,18 @@ export function mutate<T>($: Engine, fn: (s: RunState, now: number) => T): Promi
     const now = await $.clock.now();
     const before = Object.fromEntries(Object.values(s.tickets).map((t) => [t.iid, t.status]));
     const wasComplete = s.status === 'complete';
+    const wasHalted = m.isHalted(s);
     const value = fn(s, now);
     const actions = m.schedule(s, now);
     await save($, s);
     await bump($);
     $.ui.status(s.status === 'complete' ? undefined : statusLine(s));
+    // A run that halts gets one prompt with the summary, which covers any escalation of this change.
+    const halted = !wasHalted && m.isHalted(s);
+    if (halted) void wake($, haltedText(s));
     for (const t of Object.values(s.tickets)) {
       if (before[t.iid] === t.status) continue;
-      if (t.status === 'escalated') await notify($, escalationNotice(s, t), true);
+      if (t.status === 'escalated' && !halted) void wake($, escalationText(s, t));
       if (t.status === 'merged') $.ui.toast(`inflow: ${t.ref} merged into ${s.integration.branch}`);
     }
     if (s.status === 'complete' && !wasComplete) await finishRun($, s);
@@ -204,17 +220,9 @@ export function mutate<T>($: Engine, fn: (s: RunState, now: number) => T): Promi
   return work;
 }
 
-function escalationNotice(s: RunState, t: Ticket): string {
-  return [
-    `Workflow run ${s.runId}: bead ${t.ref} (${t.title}) escalated at ${t.escalation?.stage ?? 'start'}.`,
-    `Reason: ${t.escalation?.reason}`,
-    `Handoff notes: ${handoffDir(s, t.iid)}`,
-    'Other beads keep running.',
-    'Decide with the resolve tool: retry (optionally with guidance), goto <stage>, block, drop, or ask_user if the person should decide.',
-  ].join('\n');
-}
-
 async function finishRun($: Engine, s: RunState) {
+  // First, before any await: a board a later preview opens must not be closed by this.
+  void closeBoard($);
   try {
     await $.fs.remove(activeFile(s.integration.root));
   } catch {
@@ -222,21 +230,7 @@ async function finishRun($: Engine, s: RunState) {
   }
   const finished = await beadWrite($, s.integration.root, ['make', 'finish', '--run-id', s.runId, ...(s.epic ? ['--epic', s.epic.id] : [])]);
   const epicNote = finished.code !== 0 ? `Could not finish the run in beads: ${inflowError(finished)}` : finished.out?.epicClosed ? `Plan ${s.epic?.id} is closed: every bead merged.` : '';
-  const merged = s.order.map((i) => s.tickets[i]!).filter((t) => t.status === 'merged');
-  const dropped = s.order.map((i) => s.tickets[i]!).filter((t) => t.status === 'dropped');
-  const warnings = merged.flatMap((t) => t.warnings.map((w) => `${t.ref}: ${w}`));
-  await notify(
-    $,
-    [
-      `Workflow run ${s.runId} is complete. ${s.integration.branch} has been updated locally and nothing was pushed.`,
-      ...merged.map((t) => `- merged ${t.ref} ${t.title} as ${t.mergeCommit?.slice(0, 10)}`),
-      ...dropped.map((t) => `- dropped ${t.ref} ${t.title}; its branch ${branch(s, t.iid)} was kept`),
-      ...(warnings.length ? ['Warnings:', ...warnings.map((w) => `- ${w}`)] : []),
-      ...(epicNote ? [epicNote] : []),
-      ...(dropped.length ? ['Dropped beads stay open in the plan, so whatever depends on them stays blocked. Run /inflow:plan to re-plan them.'] : []),
-    ].join('\n'),
-    true,
-  );
+  void wake($, completeText(s, epicNote));
 }
 
 /** Carry out one action from the schedule and feed its result back through mutate. */
