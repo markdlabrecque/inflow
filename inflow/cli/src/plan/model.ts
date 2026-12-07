@@ -205,9 +205,14 @@ export function renderPlan(p: Plan): string {
   const byKey = new Map(p.beads.map((b) => [b.meta.key, b]));
   // Beads without a saved position come first, as given; the rest by position, then key.
   const sorted = [...p.beads.filter((b) => b.meta.order === undefined), ...p.beads.filter((b) => b.meta.order !== undefined).sort((x, y) => x.meta.order! - y.meta.order! || x.meta.key.localeCompare(y.meta.key))];
+  // Blockers are visited in the same order, not the order beads returns them. A plan with no saved
+  // positions at all (written by an older inflow) keeps the order it always had.
+  const place = new Map(sorted.map((b, i) => [b.id, i]));
+  const positioned = p.beads.some((b) => b.meta.order !== undefined);
+  const blockers = (b: Bead) => (positioned ? b.blockedBy.filter((id) => place.has(id)).sort((x, y) => place.get(x)! - place.get(y)!) : b.blockedBy);
   const order = topoOrder(
     sorted.map((b) => b.id),
-    new Map(p.beads.map((b) => [b.id, b.blockedBy])),
+    new Map(p.beads.map((b) => [b.id, blockers(b)])),
   );
   const lines = [`Plan ${p.epic.id}: ${p.epic.title} (${p.epic.approved ? 'approved' : 'not approved'})`, ''];
   order.forEach((id, n) => {

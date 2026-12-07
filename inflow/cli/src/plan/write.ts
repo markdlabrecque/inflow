@@ -77,12 +77,17 @@ const LOCKED = ['in_progress', 'closed', 'blocked', 'hooked'];
 
 const nonEmpty = (v: unknown) => typeof v === 'string' && v.trim() !== '';
 
+/** A list from the plan file, which is unchecked JSON: anything else counts as empty. */
+const list = <T>(v: T[] | null | undefined): T[] => (Array.isArray(v) ? v : []);
+
+const namesTickets = (p: PlanFile) => list(p.tickets).length > 0 || list(p.beads).some((b) => b?.ticket);
+
 /** Check the plan's own shape. Returns problems; empty means it can be written as far as shape goes. */
 export function checkShape(p: PlanFile, existingKeys: Set<string> = new Set()): string[] {
   const problems: string[] = [];
   if (!nonEmpty(p.title)) problems.push('title is required');
   if (!Array.isArray(p.beads) || p.beads.length === 0) problems.push('a plan needs at least one bead');
-  const beads = Array.isArray(p.beads) ? p.beads : [];
+  const beads = list(p.beads);
   const keys = new Set<string>();
   for (const [i, b] of beads.entries()) {
     const at = `beads[${i}]${b?.key ? ` (${b.key})` : ''}`;
@@ -98,10 +103,11 @@ export function checkShape(p: PlanFile, existingKeys: Set<string> = new Set()): 
     }
     if (!MODELS.includes(b.model as BeadModel)) problems.push(`${at}: model must be ${MODELS.join(', ')}, not "${b.model}"`);
     if (b.files !== undefined && (!Array.isArray(b.files) || b.files.some((f) => !nonEmpty(f)))) problems.push(`${at}: files must be a list of paths`);
+    if (b.deps && !Array.isArray(b.deps)) problems.push(`${at}: deps must be a list`);
   }
   const all = new Set([...keys, ...existingKeys]);
   for (const b of beads) {
-    for (const d of b?.deps ?? []) {
+    for (const d of list(b?.deps)) {
       const at = `${b.key} -> ${d?.key}`;
       if (!d || !all.has(d.key)) problems.push(`${at}: no bead with key ${d?.key}`);
       if (d?.key === b.key) problems.push(`${at}: a bead can't depend on itself`);
@@ -112,7 +118,7 @@ export function checkShape(p: PlanFile, existingKeys: Set<string> = new Set()): 
   const objs = beads.filter((b) => b && typeof b === 'object');
   const cycle = findCycle(
     objs.map((b) => b.key),
-    new Map(objs.map((b) => [b.key, (b.deps ?? []).filter((d) => (d.type ?? 'blocks') === 'blocks').map((d) => d.key)])),
+    new Map(objs.map((b) => [b.key, list(b.deps).filter((d) => d && (d.type ?? 'blocks') === 'blocks').map((d) => d.key)])),
   );
   if (cycle) problems.push(`dependency cycle: ${cycle.join(' -> ')}`);
   return problems;
@@ -133,14 +139,16 @@ export function checkTickets(
   const problems: string[] = [];
   const pending: PendingUpdate[] = [];
   const tickets = new Map<string, TicketInfo>();
-  const listed = Array.isArray(p.tickets) ? p.tickets : [];
-  const beadList = Array.isArray(p.beads) ? p.beads : [];
-  const used = beadList.filter((b) => b?.ticket).map((b) => b.ticket!);
+  for (const [i, t] of list(p.tickets).entries()) {
+    if (typeof t?.ref !== 'string') problems.push(`tickets[${i}] must be an object with a ref`);
+  }
+  const listed = list(p.tickets).filter((t) => typeof t?.ref === 'string');
+  const used = list(p.beads).filter((b) => b?.ticket).map((b) => b.ticket!);
   if (!listed.length && !used.length) return { problems, tickets, pending };
   if (!tracker) return { problems: ['the plan names tickets but this repository has no tracker (no origin remote)'], tickets, pending };
   const records = readRecords(repo);
   const keyOf = (token: string) => {
-    const r = parseRef(token, tracker.project);
+    const r = parseRef(String(token), tracker.project);
     return r ? refKey(r) : null;
   };
   const refused = listed.filter((t) => t.update === 'refused' || t.update === 'failed');
@@ -236,14 +244,14 @@ function metaFor(b: PlanBeadInput, ticketKey: string | null, order: number): { i
 
 function ticketKeyOf(tracker: Tracker | null, b: PlanBeadInput): string | null {
   if (!b.ticket || !tracker) return null;
-  const r = parseRef(b.ticket, tracker.project);
+  const r = parseRef(String(b.ticket), tracker.project);
   return r ? refKey(r) : null;
 }
 
 /** The message for a ticket this plan shares with another open plan, or null. */
 export function planClash(bd: BdRunner, p: PlanFile, existing: Plan | null, tracker: Tracker | null): string | null {
   const others = listPlans(bd).filter((e) => e.status !== 'closed' && e.id !== existing?.epic.id);
-  const ourTickets = new Set((Array.isArray(p.beads) ? p.beads : []).filter(Boolean).map((b) => ticketKeyOf(tracker, b)).filter((k): k is string => !!k));
+  const ourTickets = new Set(list(p.beads).filter(Boolean).map((b) => ticketKeyOf(tracker, b)).filter((k): k is string => !!k));
   for (const e of others) {
     const clash = loadPlan(bd, e.id).beads.find((b) => b.meta.ticket && ourTickets.has(b.meta.ticket));
     if (clash) return `${clash.meta.ticket} is already in plan ${e.id} (${e.title}). Update that plan instead: set "epic": "${e.id}".`;
@@ -258,8 +266,7 @@ export function writePlan(repo: string, p: PlanFile, opts: { tracker?: Tracker |
 
   // Shape first, against the existing plan's kept beads.
   let tracker: Tracker | null = opts.tracker ?? null;
-  const namesTickets = (p.tickets?.length ?? 0) > 0 || (p.beads ?? []).some((b) => b?.ticket);
-  if (opts.tracker === undefined && namesTickets) {
+  if (opts.tracker === undefined && namesTickets(p)) {
     try {
       tracker = trackerFor(repo);
     } catch (e) {
@@ -431,8 +438,7 @@ export function dryRunPlan(repo: string, p: PlanFile, opts: { tracker?: Tracker 
 
   let tracker: Tracker | null = opts.tracker ?? null;
   let trackerLost = false;
-  const namesTickets = (p.tickets?.length ?? 0) > 0 || (p.beads ?? []).some((b) => b?.ticket);
-  if (opts.tracker === undefined && namesTickets) {
+  if (opts.tracker === undefined && namesTickets(p)) {
     try {
       tracker = trackerFor(repo);
     } catch (e) {
@@ -515,6 +521,10 @@ export function dryRunPlan(repo: string, p: PlanFile, opts: { tracker?: Tracker 
       result.changes.kept.push({ key: e.meta.key, id: e.id, status: e.status, reason: 'left out of the new plan, but a run already touched it, so it stays' });
     } else result.changes.deleted.push({ key: e.meta.key, id: e.id });
   }
+  // Kept beads from an older plan have no saved position, so they show in the order beads lists them.
+  const listedAt = new Map((existing?.beads ?? []).map((e, i) => [e.id, i]));
+  const at = (b: Bead) => listedAt.get(b.id) ?? listedAt.size;
+  beads.sort((x, y) => at(x) - at(y));
   const gone = new Set(result.changes.deleted.map((d) => d.id));
   const shown: Plan = {
     epic: { id: existing?.epic.id ?? 'new', title: p.title, summary: p.summary ?? existing?.epic.summary ?? '', status: 'open', approved: false, approvedHash: null, meta: {} },

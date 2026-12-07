@@ -190,6 +190,16 @@ test('re-planning updates the same beads, and a write after approval needs appro
   const grow = ok(main, 'plan', 'write', '--file', grown);
   assert.equal(withKeys(ok(main, 'plan', 'show').text, grow.ids), withKeys(growDry.text, grow.ids));
   assert.deepEqual(ok(main, 'plan', 'write', '--file', writePlan()).deleted, [grow.ids.extra]);
+  // A bead listed before its two blockers: swapping them in the file changes no edge, and no text either way.
+  const early = join(scratch, 'plan-early.json');
+  for (const blockers of [['search', 'ui'], ['ui', 'search']]) {
+    const docs = { ...PLAN.beads.find((b) => b.key === 'docs')!, deps: blockers.map((key) => ({ key, reason: 'documents it' })) };
+    writeFileSync(early, JSON.stringify({ ...PLAN, beads: [docs, ...PLAN.beads.filter((b) => b.key !== 'docs')] }));
+    const earlyDry = ok(main, 'plan', 'write', '--dry-run', '--file', early);
+    ok(main, 'plan', 'write', '--file', early);
+    assert.equal(ok(main, 'plan', 'show').text, earlyDry.text, blockers.join());
+  }
+  ok(main, 'plan', 'write', '--file', writePlan());
   const shown = ok(main, 'plan', 'show');
   assert.match(shown.text, /after .* Schema: reads the new tables/);
   assert.match(shown.text, /related to .* API: same routes file/);

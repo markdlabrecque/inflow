@@ -3,12 +3,15 @@
 // real git and files, the fake tracker; no bd, because a refused plan must never reach it.
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
+import { renderPlan, toBead, type Plan } from '../src/plan/model.ts';
+import { bdPath } from '../src/bd/install.ts';
+import { BD_VERSION } from '../src/bd/pins.ts';
 import { createTicket, droppedLines, readTickets, updateTicket } from '../src/plan/tickets.ts';
 import { checkShape, checkTickets, dryRunPlan, planClash, writePlan, type PlanFile } from '../src/plan/write.ts';
 import { FakeTracker } from '../src/tracker/fake.ts';
-import { fakeTracker, makeRepo } from './helpers.ts';
+import { fakeTracker, makeRepo, tmp } from './helpers.ts';
 
 const issues = {
   'group/app#1': { title: 'Register block types', description: 'Register the new blocks.' },
@@ -238,7 +241,7 @@ test('dry run reports a ticket rewritten since it was read, also when its update
 
 test('plan files with no beads, or a null bead, give shape problems and not a crash', () => {
   const { repo, tracker } = setup();
-  for (const p of [{ title: 't' }, { title: 't', beads: [null] }, { title: 't', tickets: [{ ref: '#1', update: 'none', gaps: [] }] }] as unknown as PlanFile[]) {
+  for (const p of [{ title: 't' }, { title: 't', beads: [null] }, { title: 't', beads: {} }, { title: 't', beads: [bead('a', { deps: [null] as any })] }, { title: 't', beads: [bead('a', { deps: {} as any })] }, { title: 't', tickets: [null], beads: [bead('a')] }, { title: 't', tickets: [{}], beads: [bead('a')] }, { title: 't', beads: [bead('a', { ticket: 12 as any })] }, { title: 't', tickets: [{ ref: '#1', update: 'none', gaps: [] }] }] as unknown as PlanFile[]) {
     const r = dryRunPlan(repo, p, { tracker });
     assert.equal(r.ok, false);
     assert.ok(r.problems.length > 0);
@@ -269,4 +272,43 @@ test('a ticket already in another open plan is refused by planClash, and a plan 
   const plan: PlanFile = { title: 't', beads: [bead('b', { ticket: '#1' })] };
   assert.match(planClash(bd, plan, null, tracker) ?? '', /group\/app#1 is already in plan o-1 \(Plan o-1\)/);
   assert.equal(planClash(bd, plan, { epic: { id: 'o-1' } } as any, tracker), null);
+});
+
+/** The bead titles of a rendered plan, in order. */
+const titles = (text: string) => [...text.matchAll(/^\d+\. \S+ (.+) \[/gm)].map((x) => x[1]);
+
+test('renderPlan lists blockers by plan position, whatever order beads returns them in', () => {
+  const plan = (blockers: string[], order: Record<string, number>): Plan => ({
+    epic: { id: 'e', title: 't', summary: '', status: 'open', approved: false, approvedHash: null, meta: {} },
+    beads: ['ui', 'a', 'b'].map((key) =>
+      toBead({ id: key, title: key, status: 'open', metadata: { inflow: { key, order: order[key] } }, dependencies: key === 'ui' ? blockers.map((id) => ({ depends_on_id: id, type: 'blocks' })) : [] }),
+    ),
+  });
+  const show = (blockers: string[], order: Record<string, number>) => titles(renderPlan(plan(blockers, order)));
+  for (const blockers of [['a', 'b'], ['b', 'a']]) {
+    assert.deepEqual(show(blockers, { ui: 0, a: 1, b: 2 }), ['a', 'b', 'ui']);
+    // Some beads kept from an older plan, so only part of the plan has positions.
+    assert.deepEqual(show(blockers, { a: 1 }), ['b', 'a', 'ui']);
+    assert.deepEqual(show(blockers, { ui: 0 }), ['a', 'b', 'ui']);
+    assert.deepEqual(show(blockers, {}), [...blockers, 'ui'], 'an older plan renders as it did');
+  }
+});
+
+test('dry run of a re-plan shows kept beads from an older plan in the order beads lists them', () => {
+  const { repo, tracker } = setup();
+  mkdirSync(join(repo, '.beads', 'embeddeddolt'), { recursive: true });
+  writeFileSync(join(repo, '.beads', 'metadata.json'), '{"dolt_mode":"embedded"}');
+  writeFileSync(join(repo, '.beads', '.local_version'), BD_VERSION);
+  // A stand-in for bd that answers the three reads a dry run makes, and fails on anything else.
+  const dataDir = tmp();
+  const bin = bdPath(dataDir);
+  mkdirSync(dirname(bin), { recursive: true });
+  const epic = { id: 'p-0', title: 'Old', status: 'open', issue_type: 'epic', labels: ['inflow:plan'], metadata: {} };
+  const kept = (key: string) => ({ id: `p-${key}`, title: key, status: 'closed', labels: ['inflow'], metadata: { inflow: { key } } });
+  writeFileSync(join(dataDir, 'epics.json'), JSON.stringify([epic]));
+  writeFileSync(join(dataDir, 'beads.json'), JSON.stringify([kept('two'), kept('left-out'), kept('one')]));
+  writeFileSync(bin, `#!/bin/sh\ncase "$1 $2" in\n"show p-0"|"list --type") cat '${dataDir}/epics.json';;\n"list --parent") cat '${dataDir}/beads.json';;\n*) exit 1;;\nesac\n`, { mode: 0o755 });
+  const r = dryRunPlan(repo, { epic: 'p-0', title: 't', beads: [bead('new'), bead('one'), bead('two')] }, { tracker, dataDir });
+  assert.deepEqual(r.problems, []);
+  assert.deepEqual(titles(r.text), ['two', 'left-out', 'one', 'Bead new']);
 });
