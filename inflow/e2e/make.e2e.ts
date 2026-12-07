@@ -282,6 +282,25 @@ test('a dry run of a re-plan after the run keeps the beads the run touched', () 
   assert.equal(bead(main, ids.schema!).status, 'closed');
 });
 
+test('a re-plan that makes a finished bead depend on a new bead is refused and writes nothing', () => {
+  const extra = { ...PLAN.beads[0]!, key: 'extra', title: 'Extra', deps: [] };
+  const beads = [...PLAN.beads.map((b) => (b.key === 'schema' ? { ...b, deps: [{ key: 'extra', type: 'blocks', reason: 'needs it' }] } : b)), extra];
+  const f = join(scratch, 'plan-locked-edge.json');
+  writeFileSync(f, JSON.stringify({ ...PLAN, beads }));
+  const dryRun = inflow(main, 'plan', 'write', '--dry-run', '--file', f);
+  assert.equal(dryRun.code, 1);
+  const dry = dryRun.out;
+  assert.equal(dry.problems.length, 1);
+  assert.match(dry.problems[0], /schema -> extra: .*already started or finished.*kept as it is.*remove the dependency or put the work in a new bead/i);
+  const w = inflow(main, 'plan', 'write', '--file', f);
+  assert.equal(w.code, 1);
+  assert.equal(w.out.error.kind, 'plan_refused');
+  const shown = ok(main, 'plan', 'show');
+  assert.ok(!shown.plan.beads.some((b: any) => b.key === 'extra'));
+  assert.deepEqual(shown.problems, [], 'beads and the plan still agree on every blocker');
+  assert.equal(shown.approved, true, 'the epic was not rewritten, so the approval still stands');
+});
+
 test('nothing leaked: main untouched, merges only on feature, beads never in git, HOME clean', () => {
   assert.equal(sh(main, 'log', '-1', '--format=%s', 'main'), 'initial');
   assert.equal(sh(main, 'status', '--porcelain'), '');

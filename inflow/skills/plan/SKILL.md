@@ -143,7 +143,8 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
    - `ticket` on a bead names its ticket; several beads may share one. Beads with no ticket leave it out.
    - Re-planning: set `"epic"` to the plan's id and keep each existing bead's `key` (from `inflow plan context`) so it
      is updated, not duplicated. Beads a run already started or finished are kept as they are; open beads you leave
-     out are deleted. Adding a ticket to a plan is the same: the plan's beads plus the new ones.
+     out are deleted. A started or finished bead can't be made to depend on a new bead (the write is refused): drop
+     the dependency or put the work in a new bead. Adding a ticket to a plan is the same: the plan's beads plus the new ones.
    - On `plan_refused`, read the problems, fix the file (or go back to the person), and write again. Nothing was
      written.
 

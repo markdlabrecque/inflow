@@ -200,7 +200,8 @@ graph in one step, approval.
   an existing one, so nothing is duplicated.
 - Adding a ticket to an existing plan is the same write with more beads.
 - Beads a run has started or finished (`in_progress` or `closed`) are never rewritten: the write keeps them as they
-  are and says so. Open beads left out of the new plan are deleted.
+  are and says so. Open beads left out of the new plan are deleted. A started or finished bead can't be made to
+  depend on a new bead: the write is refused, so remove the dependency or put the work in a new bead.
 
 ## /inflow:make
 
