@@ -159,5 +159,7 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
    If the written `text` differs from what they approved (apart from ids replacing keys), show it and ask again
    before `inflow plan approve`.
 
-10. **Hand over.** Tell them the plan id, and that `/inflow:make` runs it (after `/inflow init` if the repository has
+10. **Hand over.** After `inflow plan approve` succeeds, call the `show_plan` tool with the plan id, so the plan is on
+    the Inflow board. If the tool isn't available (a subagent, for example) or refuses, carry on: the plan is still
+    approved. Then tell them the plan id, and that `/inflow:make` runs it (after `/inflow init` if the repository has
     no `.claude/inflow.yaml` yet). An unapproved plan is not done: make will refuse it.

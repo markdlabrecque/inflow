@@ -23,7 +23,7 @@ test('session start registers the command and the report tool', async ($: any, o
   await $.session.start({ cwd: '/nowhere', surface: 'terminal', isInteractive: true })
   // No start command: /inflow:make (through preview_run) is the only way to begin a run.
   expect(registered.commands).toEqual(['inflow', 'inflow-init', 'inflow-check', 'inflow-status', 'inflow-resume', 'inflow-sync-labels'])
-  expect(registered.tools).toEqual(['report', 'preview_run', 'start_run', 'resolve', 'run_status'])
+  expect(registered.tools).toEqual(['report', 'preview_run', 'show_plan', 'start_run', 'resolve', 'run_status'])
 })
 
 test('status with no run says so', async ($: any, on: any) => {

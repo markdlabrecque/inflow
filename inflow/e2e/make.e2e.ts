@@ -168,6 +168,9 @@ test('re-planning updates the same beads, and a write after approval needs appro
   assert.equal(dry.changes.updated.length, 5);
   assert.deepEqual(ok(main, 'plan', 'show').plan, before.plan, 'a dry run changes no bead');
   assert.equal(ok(main, 'plan', 'show').approved, true, 'a dry run keeps the approval');
+  const listed = ok(main, 'plan', 'show');
+  assert.equal(typeof listed.branch === 'string' || listed.branch === null, true, 'plan show names the checked-out branch');
+  assert.equal(listed.order.length, listed.plan.beads.length, 'plan show lists every bead in order');
   // What a changed plan would add and delete, before anything is written.
   const changed = join(scratch, 'plan-changed.json');
   const extra = { ...PLAN.beads[0]!, key: 'extra', title: 'Extra', deps: [] };

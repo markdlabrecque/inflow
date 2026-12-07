@@ -5,7 +5,7 @@ import { handoffDir, REPORT_TOOL, worktree } from './core/prompt.ts';
 import { repoRoot } from './core/root.ts';
 import { newTicket, type Decision, type RunState } from './core/state.ts';
 import { activeFile, board, loadActive, mkdirs, mutate, pluginEnv, registerAgentTypes, rt, save, statusLine, inflow, inflowError } from './runtime.ts';
-import { cancelPreview, decide, preflightRun, refusal, resume, startRun, stopTicket, syncLabels } from './actions.ts';
+import { cancelPreview, decide, preflightRun, refusal, resume, showPlan, startRun, stopTicket, syncLabels } from './actions.ts';
 import { renderBoard } from './board.tsx';
 import { bump, openBoard, resetBoardNote } from './board-state.ts';
 
@@ -94,7 +94,7 @@ function initText(r: { out: any }): string {
 }
 
 const SUBCOMMANDS = ['init', 'check', 'status', 'resume'] as const;
-const MAIN_TOOLS = ['mcp__inflow__preview_run', 'mcp__inflow__start_run', 'mcp__inflow__run_status', 'mcp__inflow__resolve'];
+const MAIN_TOOLS = ['mcp__inflow__preview_run', 'mcp__inflow__show_plan', 'mcp__inflow__start_run', 'mcp__inflow__run_status', 'mcp__inflow__resolve'];
 
 /** Who is making a tool call, as the guardrails see it, or null when no run is active. */
 function guardContext(agentId: string | undefined, cwd: string): GuardContext | null {
@@ -123,6 +123,7 @@ async function handle($: Engine, sub: string, rest: string[]): Promise<string> {
         // Reached only through the preview_run tool, which /inflow:make calls.
         const epic = rest[0] ?? null;
         if (rt.state && rt.state.status !== 'complete') return `Run ${rt.state.runId} is ${rt.state.status}. Use /inflow status, or /inflow resume if it is paused.`;
+        rt.planned = null; // The preview replaces the shown plan, whether or not it passes.
         const r = await preflightRun($, root, epic);
         if (r.out?.error || !r.out?.ok) {
           rt.pending = null;
@@ -136,7 +137,17 @@ async function handle($: Engine, sub: string, rest: string[]): Promise<string> {
       }
       case 'status': {
         const shown = await openBoard($);
-        return [rt.state ? board(rt.state) : rt.pending ? 'A run is previewed. Say to start it, or /inflow cancel to discard it.' : 'No workflow run in this session. Run /inflow:make to preview one.', shown].filter(Boolean).join('\n\n');
+        const unfinished = rt.state && rt.state.status !== 'complete';
+        const text = unfinished
+          ? board(rt.state!)
+          : rt.pending
+            ? 'A run is previewed. Say to start it, or /inflow cancel to discard it.'
+            : rt.planned
+              ? `Plan ${rt.planned.epic} (${rt.planned.title}) is ready. Run /inflow:make to preview and start it.`
+              : rt.state
+                ? board(rt.state)
+                : 'No workflow run in this session. Run /inflow:make to preview one.';
+        return [text, shown].filter(Boolean).join('\n\n');
       }
       case 'cancel':
         return cancelPreview($);
@@ -198,6 +209,16 @@ export const register: Register = (on) => {
       inputSchema: {
         type: 'object',
         properties: { epic: { type: 'string', description: 'The plan epic id, when there is more than one approved plan.' } },
+      },
+    });
+    await $.tool.register({
+      name: 'show_plan',
+      description:
+        'Show an approved beads plan on the Inflow board. Starts nothing and writes nothing. Refuses when the plan is not approved or changed after approval, ' +
+        'or when a run is running or paused. Only /inflow:plan calls this, right after inflow plan approve.',
+      inputSchema: {
+        type: 'object',
+        properties: { epic: { type: 'string', description: 'The plan epic id.' } },
       },
     });
     await $.tool.register({
@@ -283,6 +304,10 @@ export const register: Register = (on) => {
     const epic = typeof input.epic === 'string' && input.epic.trim() ? [input.epic.trim()] : [];
     return { result: await handle($, 'make', epic) };
   }).catch(($, e, next) => ({ result: `Error: ${next.error.message ?? 'preview failed'}`, isError: true }));
+  on('tool.call', { tool: 'mcp__inflow__show_plan' }, async ($, e) => {
+    const input = e as unknown as { epic?: unknown };
+    return { result: await showPlan($, typeof input.epic === 'string' && input.epic.trim() ? input.epic.trim() : null) };
+  }).catch(($, e, next) => ({ result: `Error: ${next.error.message ?? 'show_plan failed'}`, isError: true }));
   on('tool.call', { tool: 'mcp__inflow__start_run' }, async ($) => ({ result: await startRun($) })).catch(($, e, next) => ({
     result: `Error: ${next.error.message ?? 'start failed'}`,
     isError: true,

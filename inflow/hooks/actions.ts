@@ -3,8 +3,9 @@ import type { EngineInterface as Engine } from 'claude-code';
 import * as m from './core/machine.ts';
 import { repoRoot } from './core/root.ts';
 import { buildRunState, runIdAt } from './core/start.ts';
+import type { Group } from './core/groups.ts';
 import { type Decision, type RunState } from './core/state.ts';
-import { bump } from './board-state.ts';
+import { bump, openBoard } from './board-state.ts';
 import { activeFile, beadWrite, board, loadActive, mutate, registerAgentTypes, rt, save, inflow, inflowError } from './runtime.ts';
 
 /** Apply a decision from a command or the resolve tool: the one resolver. */
@@ -55,8 +56,31 @@ export async function startRun($: Engine): Promise<string> {
   await $.fs.write(activeFile(p.root), `${runId}\n`);
   rt.state = s;
   rt.pending = null;
+  rt.planned = null;
   await mutate($, () => undefined);
   return `Started run ${runId} on plan ${pf.epic.id} (${pf.epic.title}).\n\n${board(s)}`;
+}
+
+/** Put an approved plan on the board. Starts nothing and writes nothing. */
+export async function showPlan($: Engine, epic: string | null): Promise<string> {
+  if (rt.state && rt.state.status !== 'complete') return `Run ${rt.state.runId} is ${rt.state.status} and is on the board, so the plan was not shown.`;
+  const root = await repoRoot($);
+  const r = await inflow($, root, ['plan', 'show', ...(epic ? ['--epic', epic] : [])]);
+  if (r.code !== 0 || r.out?.error) return `The plan could not be shown: ${inflowError(r)}`;
+  if (!r.out.approved) return `Plan ${r.out.epic} is not approved, or changed since it was approved, so it was not shown.`;
+  const plan = r.out.plan;
+  const byId = new Map<string, any>(plan.beads.map((b: any) => [b.id, b]));
+  const group = (b: any): Group => (b.status === 'closed' || (b.labels ?? []).includes('inflow:dropped') ? 'completed' : b.status === 'in_progress' ? 'progress' : 'queued');
+  rt.planned = {
+    epic: plan.epic.id,
+    title: plan.epic.title,
+    branch: r.out.branch ?? null,
+    beads: (r.out.order as string[]).filter((id) => byId.has(id)).map((id) => ({ id, title: byId.get(id).title, group: group(byId.get(id)) })),
+  };
+  rt.pending = null; // A preview from before the approval is stale.
+  await bump($);
+  const shown = await openBoard($);
+  return [`Plan ${plan.epic.id} (${plan.epic.title}) is on the Inflow board. Run /inflow:make to start it.`, shown].filter(Boolean).join('\n\n');
 }
 
 /** Escalated and blocked beads, which nothing moves until someone decides. Empty when there are none. */

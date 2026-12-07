@@ -43,6 +43,27 @@ const PREFLIGHT = {
   configErrors: [],
 }
 
+/** What `inflow plan show` prints for the same approved plan. */
+const PLAN_SHOW: any = {
+  ok: true,
+  epic: 'app-e1',
+  approved: true,
+  problems: [],
+  text: '',
+  branch: 'main',
+  order: ['app-1', 'app-2', 'app-3', 'app-4'],
+  plan: {
+    epic: { id: 'app-e1', title: 'Blocks' },
+    beads: [
+      { id: 'app-4', title: 'Four', status: 'closed', labels: ['inflow:dropped'] },
+      { id: 'app-3', title: 'Three', status: 'closed', labels: [] },
+      { id: 'app-2', title: 'Two', status: 'in_progress', labels: [] },
+      { id: 'app-1', title: 'One', status: 'open', labels: [] },
+    ],
+  },
+}
+const showPlan = ($: any) => $.tool.call({ tool: 'mcp__inflow__show_plan' })
+
 const settle = async () => {
   for (let i = 0; i < 40; i++) await new Promise<void>((r) => setTimeout(() => r(), 10))
 }
@@ -110,6 +131,7 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
     const defaults: Record<string, unknown> = {
       'make preflight': PREFLIGHT,
       'make start': { ok: true },
+      'plan show': PLAN_SHOW,
       'make finish': { ok: true, cleared: true, epicClosed: true },
       check: { ok: true, errors: [], warnings: [], config: CONFIG },
       'beads fetch': { ok: true },
@@ -709,4 +731,108 @@ test('/inflow status shows a blocked bead\'s reason when one was given', async (
   const ui = await $.ui.mount(PANE('terminal'))
   expect(await rowTexts(ui)).toContain('in progress  app-2 Two')
   await ui.unmount()
+})
+
+test('show_plan puts the approved plan on the board in plan order with its states, and starts nothing', async ($: any, on: any) => {
+  const h = engine(on)
+  await $.session.start(start())
+  const r = await showPlan($)
+  expect(r.result).toContain('Plan app-e1 (Blocks) is on the Inflow board. Run /inflow:make to start it.')
+  expect(h.inflowCalls).toEqual(['plan show'])
+  expect(h.files.size).toBe(0)
+  const ui = await $.ui.mount(PANE('terminal'))
+  expect(await rowTexts(ui)).toEqual(['Integration branch: main', ' ', 'queued       app-1 One', 'in progress  app-2 Two', 'completed    app-3 Three', 'completed    app-4 Four'])
+  await expectNoControls(ui)
+  const status = await $.command.run({ command: 'inflow', args: 'status' })
+  expect(status.text).toContain('Plan app-e1 (Blocks) is ready. Run /inflow:make to preview and start it.')
+  await ui.unmount()
+})
+
+test('show_plan on a detached HEAD says so', async ($: any, on: any) => {
+  engine(on, { 'plan show': { ...PLAN_SHOW, branch: null } })
+  await $.session.start(start())
+  await showPlan($)
+  const ui = await $.ui.mount(PANE('terminal'))
+  expect((await rowTexts(ui))[0]).toBe('Integration branch: none (detached HEAD)')
+  await ui.unmount()
+})
+
+test('show_plan refuses an unapproved plan and shows nothing', async ($: any, on: any) => {
+  engine(on, { 'plan show': { ...PLAN_SHOW, approved: false } })
+  await $.session.start(start())
+  const r = await showPlan($)
+  expect(r.result).toContain('is not approved, or changed since it was approved')
+  const ui = await $.ui.mount(PANE('terminal'))
+  expect((await rowTexts(ui))[0]).toMatch(/^No workflow run/)
+  await ui.unmount()
+})
+
+test('show_plan refuses while a run is running or paused', async ($: any, on: any) => {
+  const h = engine(on)
+  await $.session.start(start())
+  await preview($)
+  await startRun($)
+  await settle()
+  const before = h.inflowCalls.length
+  const r = await showPlan($)
+  expect(r.result).toContain('is on the board, so the plan was not shown')
+  expect(h.inflowCalls.length).toBe(before)
+  const ui = await $.ui.mount(PANE('terminal'))
+  expect((await rowTexts(ui)).join('\n')).not.toContain('app-3')
+  await ui.unmount()
+})
+
+test('a shown plan replaces a finished run; a preview replaces the plan; a cancelled preview does not bring it back', async ($: any, on: any) => {
+  const h = engine(on)
+  const saved = savedRun()
+  saved.tickets['app-2'] = { ...saved.tickets['app-2'], status: 'merged', mergeCommit: 'c0' } as any
+  saved.tickets['app-1']!.dependsOn = []
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
+  await $.session.start(start())
+  const ui = await $.ui.mount(PANE('terminal'))
+  await $.command.run({ command: 'inflow', args: 'resume' })
+  await settle()
+  await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'Done.', agentId: 'ag-1' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
+  await settle()
+  expect((await rowTexts(ui)).slice(2)).toEqual(['completed    app-1 One', 'completed    app-2 Two'])
+
+  await showPlan($)
+  expect((await rowTexts(ui)).slice(2)).toEqual(['queued       app-1 One', 'in progress  app-2 Two', 'completed    app-3 Three', 'completed    app-4 Four'])
+
+  await preview($)
+  expect((await rowTexts(ui)).slice(2)).toEqual(['queued       app-1 One', 'queued       app-2 Two'])
+  await $.command.run({ command: 'inflow', args: 'cancel' })
+  await settle()
+  // The cancelled preview leaves the finished run, not the old plan.
+  expect((await rowTexts(ui)).slice(2)).toEqual(['completed    app-1 One', 'completed    app-2 Two'])
+  await ui.unmount()
+})
+
+test('a failed preview does not bring the plan back, and a started run shows only the run', async ($: any, on: any) => {
+  const answers: Record<string, unknown> = {}
+  engine(on, answers)
+  await $.session.start(start())
+  await showPlan($)
+  answers['make preflight'] = { ok: false, next: 'fix', problems: ['the checkout has uncommitted changes'], warnings: [] }
+  await preview($)
+  const ui = await $.ui.mount(PANE('terminal'))
+  expect((await rowTexts(ui))[0]).toMatch(/^No workflow run/)
+  delete answers['make preflight']
+  await showPlan($)
+  await preview($)
+  await startRun($)
+  await settle()
+  const texts = await rowTexts(ui)
+  expect(texts.join('\n')).not.toContain('app-3')
+  expect(texts.join('\n')).not.toContain('app-4')
+  await ui.unmount()
+})
+
+test('show_plan is offered to the main conversation, not to agents', async ($: any, on: any) => {
+  engine(on)
+  await $.session.start(start())
+  expect((await $.tool.offer({ tool: 'mcp__inflow__show_plan', for: 'list' })).isOffered).toBe(true)
+  expect((await $.tool.offer({ tool: 'mcp__inflow__show_plan', for: 'list', agentId: 'ag-1' })).isOffered).toBe(false)
 })

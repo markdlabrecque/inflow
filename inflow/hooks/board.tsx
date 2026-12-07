@@ -14,19 +14,25 @@ export async function renderBoard($: Engine, e: any) {
   const s = rt.state;
   const p = rt.pending;
 
-  const previewed = !s || (s.status === 'complete' && p);
-  if (previewed && !p) return <Text dimColor>No workflow run. Run /inflow:make to preview one.</Text>;
+  const pl = rt.planned;
+  const unfinished = !!s && s.status !== 'complete';
+  // An unfinished run, a preview, a shown plan, a finished run, then the empty text.
+  const mode = unfinished ? 'run' : p ? 'preview' : pl ? 'plan' : s ? 'run' : 'none';
+  if (mode === 'none') return <Text dimColor>No workflow run. Run /inflow:make to preview one.</Text>;
 
   const width = e.props?.bodyColumns ?? 80;
   let branch: string;
   let rows: { id: string; group: Group; ref: string; title: string }[];
-  if (previewed) {
+  if (mode === 'plan') {
+    branch = pl!.branch ?? 'none (detached HEAD)';
+    rows = pl!.beads.map((b) => ({ id: b.id, group: b.group, ref: b.id, title: b.title }));
+  } else if (mode === 'preview') {
     branch = p!.preflight.integration.branch;
     rows = p!.preflight.beads.map((b: any) => ({ id: b.id, group: 'queued' as Group, ref: b.id, title: b.title }));
   } else {
-    branch = s.integration.branch;
-    rows = s.order.map((iid) => {
-      const t = s.tickets[iid]!;
+    branch = s!.integration.branch;
+    rows = s!.order.map((iid) => {
+      const t = s!.tickets[iid]!;
       return { id: iid, group: groupOf(t.status), ref: t.ref, title: t.title };
     });
   }

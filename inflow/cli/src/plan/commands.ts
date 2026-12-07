@@ -2,10 +2,11 @@
 import { dataDirFromEnv, ensureBd } from '../bd/install.ts';
 import { bdRunner, dbState, describeForeign } from '../bd/run.ts';
 import { InflowError } from '../errors.ts';
+import { currentBranch } from '../git.ts';
 import { activeRun } from '../run-marker.ts';
 import { describeTracker } from '../tracker/index.ts';
 import { trackerFor } from '../tracker/for-repo.ts';
-import { DROPPED_LABEL, listPlans, loadPlan, planHash, planProblems, renderPlan, type Plan } from './model.ts';
+import { DROPPED_LABEL, listPlans, loadPlan, planHash, planProblems, planOrder, renderPlan, type Plan } from './model.ts';
 
 /** Where planning starts: bd installed, existing plans and the tickets they cover, the tracker. */
 export async function planContext(repo: string): Promise<unknown> {
@@ -54,7 +55,7 @@ export function planShow(repo: string, epic: string | undefined): unknown {
   if (db.kind === 'missing') throw new InflowError('no_plan', 'there is no beads database yet; run /inflow:plan');
   const p = pickPlan(repo, epic);
   const hashOk = p.epic.approved && p.epic.approvedHash === planHash(p);
-  return { ok: true, epic: p.epic.id, approved: hashOk, problems: planProblems(p), text: renderPlan(p), plan: p };
+  return { ok: true, epic: p.epic.id, approved: hashOk, problems: planProblems(p), text: renderPlan(p), branch: currentBranch(repo), order: planOrder(p), plan: p };
 }
 
 /** Record the person's approval, with a hash of exactly what they approved. */
