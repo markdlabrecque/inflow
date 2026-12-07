@@ -18,6 +18,8 @@ export const rt: {
   chain: Promise<unknown>;
   /** Bead writes, one at a time. */
   beadChain: Promise<unknown>;
+  /** The plugin environment for CLI calls; undefined until first asked. */
+  env?: Record<string, string> | null;
   /** A previewed run: the make preflight it came from, waiting for Start. */
   pending: { root: string; epic: string | null; preflight: any } | null;
 } = { state: null, nodeBin: null, reportTool: null, agentTypes: {}, timers: {}, chain: Promise.resolve(), beadChain: Promise.resolve(), pending: null };
@@ -42,12 +44,28 @@ async function nodeBin($: Engine): Promise<string> {
 }
 
 /**
+ * The variables a plugin's own processes get, CLAUDE_PLUGIN_DATA among them: the CLI keeps its pinned bd
+ * there. Null where the host can't say; the CLI then refuses anything that needs bd, with a message.
+ */
+export async function pluginEnv($: Engine): Promise<Record<string, string> | null> {
+  if (rt.env !== undefined) return rt.env;
+  try {
+    const env = await $.process.hookEnv();
+    rt.env = env.CLAUDE_PLUGIN_DATA ? { CLAUDE_PLUGIN_DATA: env.CLAUDE_PLUGIN_DATA } : null;
+  } catch {
+    rt.env = null;
+  }
+  return rt.env;
+}
+
+/**
  * Run a inflow command against a repository and parse its JSON. Uses spawn, which has no time cap:
  * inflow enforces the gate and hook timeouts from the workflow file itself.
  */
 export async function inflow($: Engine, root: string, args: string[]): Promise<InflowOut> {
   const node = await nodeBin($);
-  const stream = $.process.spawn({ argv: [node, `${$.plugin.root}/cli/bin/inflow.ts`, ...args, '--repo', root] });
+  const env = await pluginEnv($);
+  const stream = $.process.spawn({ argv: [node, `${$.plugin.root}/cli/bin/inflow.ts`, ...args, '--repo', root], ...(env ? { env } : {}) });
   let stdout = '';
   let stderr = '';
   for await (const chunk of stream) {

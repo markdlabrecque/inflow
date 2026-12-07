@@ -4,7 +4,7 @@ import { checkBash, checkEdit, type GuardContext } from './core/guard.ts';
 import { handoffDir, REPORT_TOOL, worktree } from './core/prompt.ts';
 import { repoRoot } from './core/root.ts';
 import { newTicket, type Decision, type RunState } from './core/state.ts';
-import { activeFile, board, loadActive, mkdirs, mutate, registerAgentTypes, rt, save, statusLine, inflow, inflowError } from './runtime.ts';
+import { activeFile, board, loadActive, mkdirs, mutate, pluginEnv, registerAgentTypes, rt, save, statusLine, inflow, inflowError } from './runtime.ts';
 import { cancelPreview, decide, preflightRun, refusal, resume, startRun, stopTicket, syncLabels } from './actions.ts';
 import { renderBoard } from './board.tsx';
 import { bump, openBoard } from './board-state.ts';
@@ -230,6 +230,14 @@ export const register: Register = (on) => {
       inputSchema: { type: 'object', properties: {} },
       isReadOnly: true,
     });
+
+    // Fetch inflow's pinned bd in the background on the first session after install. Never awaited, so a
+    // slow or offline network can't delay or break the session; /inflow:plan and /inflow:make check again.
+    void (async () => {
+      if (!(await pluginEnv($))) return;
+      const r = await inflow($, await repoRoot($), ['bd', 'ensure']);
+      if (r.code === 0 && r.out?.status === 'installed') $.ui.toast(`inflow: installed bd ${r.out.version}`);
+    })().catch(() => undefined);
 
     // A run that was active when the session started or the mod reloaded waits for /inflow resume.
     if (!rt.state) {
