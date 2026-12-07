@@ -9,7 +9,7 @@ import { renderPlan, toBead, type Plan } from '../src/plan/model.ts';
 import { bdPath } from '../src/bd/install.ts';
 import { BD_VERSION } from '../src/bd/pins.ts';
 import { createTicket, droppedLines, readTickets, updateTicket } from '../src/plan/tickets.ts';
-import { checkShape, checkTickets, dryRunPlan, planClash, writePlan, type PlanFile } from '../src/plan/write.ts';
+import { lockedEdgeProblems, checkShape, checkTickets, dryRunPlan, planClash, writePlan, type PlanFile } from '../src/plan/write.ts';
 import { FakeTracker } from '../src/tracker/fake.ts';
 import { fakeTracker, makeRepo, tmp } from './helpers.ts';
 
@@ -311,4 +311,17 @@ test('dry run of a re-plan shows kept beads from an older plan in the order bead
   const r = dryRunPlan(repo, { epic: 'p-0', title: 't', beads: [bead('new'), bead('one'), bead('two')] }, { tracker, dataDir });
   assert.deepEqual(r.problems, []);
   assert.deepEqual(titles(r.text), ['two', 'left-out', 'one', 'Bead new']);
+});
+
+test('a started or finished bead may not depend on a bead new in this write', () => {
+  const ex = (key: string, status: string, deps: unknown[] = []) => ({ id: `id-${key}`, status, meta: { key, deps } }) as any;
+  const existing = { epic: {}, beads: [ex('a', 'in_progress'), ex('b', 'closed'), ex('c', 'open')] } as any;
+  const dep = (key: string, type = 'blocks') => ({ key, type, reason: 'r' });
+  const file = (...beads: ReturnType<typeof bead>[]) => ({ title: 't', beads }) as PlanFile;
+  const p = lockedEdgeProblems(file(bead('a', { deps: [dep('n')] }), bead('b', { deps: [dep('n', 'related')] }), bead('c'), bead('n')), existing);
+  assert.equal(p.length, 2);
+  assert.match(p[0]!, /a -> n: .*already started or finished.*kept as it is.*Remove the dependency or put the work in a new bead/);
+  assert.match(p[1]!, /b -> n/);
+  assert.deepEqual(lockedEdgeProblems(file(bead('a', { deps: [dep('b')] }), bead('b'), bead('c', { deps: [dep('n')] }), bead('n', { deps: [dep('a')] })), existing), []);
+  assert.deepEqual(lockedEdgeProblems({ title: 't', beads: [null, { key: 'a' }] } as any, existing), []);
 });
