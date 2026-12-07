@@ -143,6 +143,9 @@ export async function renderBoard($: Engine, e: any) {
         <Text bold>
           Preview: plan {g.epic.id}, {g.beads.length} bead(s) into {g.integration.branch}
         </Text>
+        <Text>
+          Checkout: {p.root} (branch {g.integration.branch})
+        </Text>
         <Box flexDirection="column">
           {g.beads.map((b: any) => (
             <Text key={b.id}>

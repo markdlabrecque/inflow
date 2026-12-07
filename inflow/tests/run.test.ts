@@ -139,6 +139,9 @@ test('make previews the approved plan; start begins the first ready bead with it
   await $.session.start(start())
   const previewed = await preview($)
   expect(previewed.result).toContain('Ready to run plan app-e1 (Blocks): 2 bead(s) into main.')
+  // The session's own linked worktree, not the main checkout.
+  expect(previewed.result).toContain('Checkout: /repo (branch main)')
+  expect(previewed.result).not.toContain('/main-checkout')
   expect(previewed.result).toContain('- app-2 Two [sonnet], after app-1 (u2)')
   expect(previewed.result).toContain('Press Start on the Inflow board')
   expect(h.inflowCalls).toEqual(['make preflight'])
@@ -377,6 +380,10 @@ test('the board previews a run, starts it from a button, and resolves an escalat
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount(PANE(surface))
     expect((await ui.find({ type: 'Text', text: /Preview: plan app-e1/ }))?.text).toContain('2 bead(s) into main')
+    const where = (await ui.find({ type: 'Text', text: /Checkout:/ }))?.text
+    expect(where).toContain('/repo')
+    expect(where).toContain('branch main')
+    expect(where).not.toContain('/main-checkout')
     expect(await ui.find({ key: 'cancel' })).toBeDefined()
     await ui.unmount()
   }
