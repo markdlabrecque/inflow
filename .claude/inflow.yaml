@@ -1,0 +1,60 @@
+# Written by inflow init. Review the gates before your first run, then run /inflow check.
+version: 1
+
+defaults:
+  model: sonnet
+  effort: medium
+  max_parallel: 1        # raise once a few runs have gone well
+  stage_timeout: 30m
+  max_visits: 5
+
+# Only used when a bead comes from a tracker ticket. A plan with no tickets never touches a tracker.
+tracker:
+  provider: auto         # auto | gitlab | github, from the origin remote
+  labels:                # these labels must exist in the tracker
+    in_progress: "inflow::in-progress"
+    done: "inflow::done"
+
+worktree:
+  root: .claude/worktrees
+  setup: "cd inflow && npm ci --no-audit --no-fund"   # typescript, for the typecheck gate
+  # teardown: "./scripts/wt-teardown.sh"
+
+branch_prefix: inflow
+
+# Shell commands run in the bead's worktree. Every gate must pass before a bead merges.
+gates:
+  typecheck: "cd inflow && npm run typecheck"
+  test: "cd inflow && npm test"
+  mod: "cd inflow && claude plugin test"
+  e2e: "cd inflow && npm run test:e2e"   # real bd; downloads about 50 MB each time unless INFLOW_E2E_DATA is set
+
+start: implement
+
+# Planning happens in /inflow:plan; each bead already holds its scope, acceptance criteria and plan.
+stages:
+  implement:
+    # No model here on purpose: each bead names its own (haiku, sonnet or opus), and after two failed
+    # attempts the next one steps up a model. Setting model here pins every bead to it.
+    mission: |
+      Implement the bead in {{bead_file}}. Commit on {{branch}}.
+      If {{last_failure}} is set, fix what it describes first.
+    tools: [Read, Grep, Glob, Edit, Write, Bash]
+    max_visits: 6          # two attempts on each model, haiku to opus, before it escalates
+    next: verify
+
+  verify:
+    gates: [typecheck, test, mod, e2e]
+    outcomes: { pass: review, fail: implement }
+    max_visits: 6
+
+  review:
+    mission: Review the diff on {{branch}} against {{bead_file}}.
+    model: opus
+    effort: high
+    tools: [Read, Grep, Glob, Bash]
+    max_visits: 6
+    outcomes: { approve: merge, changes: implement }
+
+merge:
+  on_gate_fail: implement

@@ -1,2 +1,6 @@
 inflow-sandbox/
 .DS_Store
+
+# inflow run data
+.claude/inflow-runs/
+.claude/worktrees/
