@@ -73,8 +73,9 @@ function initText(r: { out: any }): string {
   if (o?.error?.kind === 'config_exists') return '.claude/inflow.yaml already exists. Run /inflow init --force to replace it, or /inflow check to validate it.';
   if (o?.error) return `inflow init failed: ${o.error.message}`;
   const lines = [`${o.overwritten ? 'Replaced' : 'Wrote'} .claude/inflow.yaml.`, '', 'Gates (every one must pass before a bead merges):'];
-  if (o.placeholderGate) lines.push('- test: a placeholder that always fails. No test command was found, so set one before running.');
+  if (o.placeholderGate) lines.push('- test: a placeholder that always fails. Set a real test command before running.');
   for (const g of o.gates) lines.push(`- ${g.name}: ${g.run}   (from ${g.source})`);
+  if (o.setup) lines.push('', `Install step for each new worktree (worktree.setup): ${o.setup}`);
   if (o.gitignoreAdded.length) lines.push('', `Added to .gitignore: ${o.gitignoreAdded.join(', ')}`);
   if (o.errors.length) {
     lines.push('', 'The file has problems:');
