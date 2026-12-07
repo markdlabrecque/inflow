@@ -21,7 +21,7 @@ export type Action =
   | { kind: 'stop'; agentId: string };
 
 export type StartResult = { status: 'started' } | { status: 'setup_failed'; setupLog: string };
-export type GatesResult = { status: 'pass' } | { status: 'fail'; failure: { gate: string | null; reason: string; log: string; failed?: string[] } };
+export type GatesResult = { status: 'pass'; commit?: string } | { status: 'fail'; failure: { gate: string | null; reason: string; log: string; failed?: string[] } };
 export type MergeResult =
   | { status: 'merged'; commit: string }
   | { status: 'conflict'; files: string[] }
@@ -159,6 +159,7 @@ export function goTo(s: RunState, t: Ticket, target: string, now: number, source
     return goTo(s, t, next, now, 'scheduler', `visit limit reached for ${target}`, depth + 1);
   }
   leaveStep(s, t);
+  if (target === IMPLEMENT) t.gatesPassed = null;
   t.visits[target] = visit;
   t.status = 'active';
   t.stage = target;
@@ -175,6 +176,7 @@ function enterResolve(s: RunState, t: Ticket, now: number, files: string[], forc
     return escalate(s, t, `merge conflicts are still unresolved after ${s.config.resolveConflicts.maxVisits} attempts`, now, 'merge');
   }
   leaveStep(s, t);
+  t.gatesPassed = null;
   t.visits.resolve_conflicts = visit;
   t.status = 'active';
   t.stage = 'resolve_conflicts';
@@ -349,9 +351,17 @@ export function onGatesFinished(s: RunState, iid: string, r: GatesResult, now: n
   if (r.status === 'pass') {
     t.lastFailure = null;
     log(t, now, 'gates', 'gates passed', { stage: step.stage });
+    const commit = r.commit ?? '';
+    if (commit) {
+      const prev = t.gatesPassed;
+      const gates = prev && prev.commit === commit ? prev.gates : [];
+      for (const g of stage.gates) if (!gates.includes(g)) gates.push(g);
+      t.gatesPassed = { gates, commit };
+    }
     return goTo(s, t, stage.outcomes.pass, now, 'gates');
   }
   t.lastFailure = r.failure.log;
+  t.gatesPassed = null;
   const names = failedNames(r.failure);
   log(t, now, 'gates', 'gate failed', { stage: step.stage, detail: failureDetail(r.failure) });
   goTo(s, t, stage.outcomes.fail, now, 'gates', `${names} failed`);

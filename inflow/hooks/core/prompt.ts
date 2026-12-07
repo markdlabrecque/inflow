@@ -76,6 +76,15 @@ export function agentPrompt(opts: {
       ...gates.map((g) => `- ${g.name}: ${g.run}`),
     );
   }
+  const passed = stage !== 'implement' ? t.gatesPassed : null;
+  if (passed && passed.gates.length) {
+    const byName = new Map(beadGates(cfg).map((g) => [g.name, g.run]));
+    parts.push(
+      '',
+      `These gates already passed on commit ${passed.commit}. Do not rerun them without a specific reason; you may still run a targeted command to check a concern:`,
+      ...passed.gates.map((g) => `- ${g}${byName.has(g) ? `: ${byName.get(g)}` : ''}`),
+    );
+  }
   if (t.lastFailure) parts.push('', `Read this first; it explains why the bead came back to this stage: ${t.lastFailure}`);
   if (t.guidance) parts.push('', `Guidance for this attempt:\n${t.guidance}`);
   if (opts.handoffFiles.length) parts.push('', 'Notes from earlier stages:', ...opts.handoffFiles.map((f) => `- ${f}`));
