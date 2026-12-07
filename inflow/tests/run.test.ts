@@ -459,6 +459,51 @@ test('a board the surface does not place says how to show it', async ($: any, on
   expect(r.result).toContain('The Inflow board is open but not shown yet (terminal narrower than 144 columns). Run /inflow-status to show it.')
 })
 
+/** The same saved run with two beads that depend on nothing, one slot, and app-1 already active. */
+function slotRun() {
+  const saved = savedRun()
+  saved.config = { ...CONFIG, defaults: { ...CONFIG.defaults, maxParallel: 1 } }
+  saved.tickets['app-2'].dependsOn = []
+  return saved
+}
+
+const NOT_SHOWN = 'The Inflow board is open but not shown yet'
+
+test('a bead waiting for a slot says so in status and on the board pane', async ($: any, on: any) => {
+  const h = engine(on)
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(slotRun()))
+  await $.session.start(start())
+  const status = await $.command.run({ command: 'inflow', args: 'status' })
+  expect(status.text).toContain('- app-2 Two: waiting for a free slot')
+  expect(status.text).not.toContain('waiting on')
+  const ui = await $.ui.mount(PANE('terminal'))
+  expect(await ui.find({ type: 'Text', text: /^waiting for a free slot$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a board the surface does not place is mentioned once per session, across preview and status', async ($: any, on: any) => {
+  engine(on, { 'ui.open': { isPlaced: false, reason: 'no screen' } })
+  await $.session.start(start())
+  const r = await preview($)
+  expect(r.result).toContain(`${NOT_SHOWN} (no screen).`)
+  const second = await $.command.run({ command: 'inflow', args: 'status' })
+  const third = await $.command.run({ command: 'inflow', args: 'status' })
+  expect(second.text).not.toContain(NOT_SHOWN)
+  expect(third.text).not.toContain(NOT_SHOWN)
+})
+
+test('opening the board at session start for a paused run does not use up the one mention', async ($: any, on: any) => {
+  const h = engine(on, { 'ui.open': { isPlaced: false, reason: 'no screen' } })
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(savedRun()))
+  await $.session.start(start())
+  const first = await $.command.run({ command: 'inflow', args: 'status' })
+  const second = await $.command.run({ command: 'inflow', args: 'status' })
+  expect(first.text).toContain(`${NOT_SHOWN} (no screen).`)
+  expect(second.text).not.toContain(NOT_SHOWN)
+})
+
 test('retry with guidance opens its field on the terminal too', async ($: any, on: any) => {
   const h = engine(on)
   await $.session.start(start())

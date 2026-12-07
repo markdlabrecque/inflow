@@ -7,7 +7,7 @@ import { newTicket, type Decision, type RunState } from './core/state.ts';
 import { activeFile, board, loadActive, mkdirs, mutate, pluginEnv, registerAgentTypes, rt, save, statusLine, inflow, inflowError } from './runtime.ts';
 import { cancelPreview, decide, preflightRun, refusal, resume, startRun, stopTicket, syncLabels } from './actions.ts';
 import { renderBoard } from './board.tsx';
-import { bump, openBoard } from './board-state.ts';
+import { bump, openBoard, resetBoardNote } from './board-state.ts';
 
 const COMMAND = 'inflow';
 const REPORT_FULL = 'mcp__inflow__report';
@@ -167,6 +167,7 @@ async function handle($: Engine, sub: string, rest: string[]): Promise<string> {
 
 export const register: Register = (on) => {
   on('session.start', async ($, e, next) => {
+    resetBoardNote();
     const result = await next(e);
     await $.command.register({ name: COMMAND, description: 'Controls for an inflow run (start one with /inflow:make)', argumentHint: 'init | check | status | resume | resolve | drop | stop | cancel | sync-labels' });
     const { tool } = await $.tool.register({
@@ -250,7 +251,7 @@ export const register: Register = (on) => {
         await save($, s);
         $.ui.status(statusLine(s));
         $.ui.toast(`inflow: run ${s.runId} is paused. Run /inflow resume to continue.`);
-        void openBoard($);
+        void openBoard($, { silent: true });
       }
     }
     return result;

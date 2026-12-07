@@ -39,10 +39,7 @@ async function toggle($: Engine, iid: string): Promise<void> {
 }
 
 function where(s: RunState, t: Ticket): string {
-  if (t.status === 'waiting') {
-    const on = t.dependsOn.filter((d) => s.tickets[d]?.status !== 'merged');
-    return on.length ? `waiting on ${on.join(', ')}` : 'waiting for a slot';
-  }
+  if (t.status === 'waiting') return m.waitingFor(s, t);
   if (t.status === 'escalated') return `at ${t.escalation?.stage ?? 'start'}: ${t.escalation?.reason ?? ''}`;
   if (t.status === 'merged') return `as ${t.mergeCommit?.slice(0, 10) ?? ''}`;
   if (t.status === 'dropped') return `${t.dropped?.reason ?? ''}; branch kept`;
@@ -203,7 +200,7 @@ export async function renderBoard($: Engine, e: any) {
           <Button key={`x-${t.iid}`} plain onPress={() => toggle($, t.iid)}>
             {open ? '▾' : '▸'} {t.ref} {t.title}
           </Button>
-          <Text color={STATUS_COLOR[t.status]}>{t.status}</Text>
+          {t.status !== 'waiting' && <Text color={STATUS_COLOR[t.status]}>{t.status}</Text>}
           <Text dimColor>{where(s, t)}</Text>
         </Box>
         {t.model && (
