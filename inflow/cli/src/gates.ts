@@ -5,7 +5,7 @@ import { InflowError } from './errors.ts';
 import { runShell } from './exec.ts';
 import { headTree, mergeInProgress, trackedChanges } from './git.ts';
 import { hookEnv } from './hooks-env.ts';
-import { ticketDir, worktreePath } from './paths.ts';
+import { beadDir, worktreePath } from './paths.ts';
 
 export type GateRecord = { gate: string; tree: string; passed: boolean; at: string; log: string; exitCode: number };
 
@@ -16,7 +16,7 @@ export type GateRunResult = {
   failure: { gate: string | null; reason: string; log: string } | null;
 };
 
-const recordsFile = (repo: string, runId: string, ticket: string) => join(ticketDir(repo, runId, ticket), 'gates.json');
+const recordsFile = (repo: string, runId: string, ticket: string) => join(beadDir(repo, runId, ticket), 'gates.json');
 
 export function readGateRecords(repo: string, runId: string, ticket: string): GateRecord[] {
   const file = recordsFile(repo, runId, ticket);
@@ -56,7 +56,7 @@ export async function runGates(opts: {
   const worktree = worktreePath(repo, cfg, runId, ticket);
   if (!existsSync(worktree)) throw new InflowError('worktree_missing', `${worktree} does not exist`);
   for (const gate of opts.gates) if (!cfg.gates[gate]) throw new InflowError('unknown_gate', `no gate named "${gate}"`);
-  const dir = join(ticketDir(repo, runId, ticket), 'gates');
+  const dir = join(beadDir(repo, runId, ticket), 'gates');
   const results: GateRunResult['results'] = [];
   const failWith = (gate: string | null, reason: string, detail: string, tree: string): GateRunResult => {
     const log = nextLogPath(dir, gate ?? 'precheck');

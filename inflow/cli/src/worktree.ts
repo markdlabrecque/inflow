@@ -5,7 +5,7 @@ import { InflowError } from './errors.ts';
 import { runShell } from './exec.ts';
 import { branchExists, git, gitRaw, isAncestor, resolveCommit } from './git.ts';
 import { hookEnv } from './hooks-env.ts';
-import { branchName, ticketDir, worktreePath } from './paths.ts';
+import { branchName, beadDir, worktreePath } from './paths.ts';
 
 export type StartResult =
   | { status: 'started'; branch: string; worktree: string; base: string; setupLog: string | null }
@@ -27,7 +27,7 @@ export async function startTicket(opts: {
   const base = resolveCommitOrThrow(repo, opts.integrationBranch);
   mkdirSync(join(worktree, '..'), { recursive: true });
   git(repo, ['worktree', 'add', '-b', branch, worktree, base]);
-  const dir = ticketDir(repo, runId, ticket);
+  const dir = beadDir(repo, runId, ticket);
   mkdirSync(dir, { recursive: true });
   if (!cfg.worktree.setup) return { status: 'started', branch, worktree, base, setupLog: null };
   const setupLog = join(dir, 'setup.log');
@@ -65,7 +65,7 @@ export async function cleanupTicket(opts: {
   const worktree = worktreePath(repo, cfg, runId, ticket);
   let teardown: CleanupResult['teardown'] = null;
   if (cfg.worktree.teardown && existsSync(worktree)) {
-    const dir = ticketDir(repo, runId, ticket);
+    const dir = beadDir(repo, runId, ticket);
     mkdirSync(dir, { recursive: true });
     const log = join(dir, 'teardown.log');
     const r = await runShell(cfg.worktree.teardown, {

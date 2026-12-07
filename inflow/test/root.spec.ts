@@ -4,7 +4,7 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { repoRoot } from '../hooks/core/root.ts';
-import { fakeTracker, makeRepo, runInflow, sh, tmp } from '../cli/test/helpers.ts';
+import { makeRepo, runInflow, sh, tmp } from '../cli/test/helpers.ts';
 
 /** A session in `dir`, with real git. Like the engine, session.repo() answers the main checkout. */
 const session = (dir: string, main: string) => ({
@@ -25,11 +25,12 @@ test('a session in a linked worktree runs in that worktree and branch, not the m
 
   for (const dir of [linked, join(linked, 'web')]) assert.equal(await repoRoot(session(dir, main)), linked);
 
-  const tracker = fakeTracker({ issues: { '1': { title: 'One' } } as never });
+  // The CLI, given that root, works on the linked worktree's branch, not the main checkout's.
   const root = await repoRoot(session(linked, main));
-  const { json } = runInflow(['preflight', '--tickets', '1', '--repo', root], { cwd: main, env: { INFLOW_FAKE_TRACKER: tracker } });
-  assert.equal(json.integration.root, linked);
-  assert.equal(json.integration.branch, 'feature');
+  const { json } = runInflow(['git', 'start', '--run-id', 'r1', '--bead', 'b-1', '--integration-branch', 'feature', '--repo', root], { cwd: main });
+  assert.equal(json.ok, true, JSON.stringify(json));
+  assert.ok(json.worktree.startsWith(`${linked}/`));
+  assert.equal(json.base, sh(linked, 'rev-parse', 'feature'));
 });
 
 test('a session in the main checkout runs there', async () => {

@@ -7,7 +7,7 @@ import { readGateRecords, runGates } from '../src/gates.ts';
 import { mergeTicket } from '../src/merge.ts';
 import { reconcile } from '../src/reconcile.ts';
 import { cleanupTicket, startTicket } from '../src/worktree.ts';
-import { commitFile, makeRepo, sh, INFLOW_YAML, writeTicketJson } from './helpers.ts';
+import { commitFile, makeRepo, sh, INFLOW_YAML, writeBeadJson } from './helpers.ts';
 
 const RUN = 'run1';
 
@@ -15,7 +15,7 @@ async function setup(yaml = INFLOW_YAML) {
   const repo = makeRepo(yaml);
   const cfg = requireConfig(repo);
   const start = async (ticket: string) => {
-    writeTicketJson(repo, RUN, ticket);
+    writeBeadJson(repo, RUN, ticket);
     const r = await startTicket({ repo, cfg, runId: RUN, ticket, integrationBranch: 'main' });
     assert.equal(r.status, 'started');
     return r;
@@ -40,7 +40,7 @@ test('start refuses an existing branch', async () => {
 });
 
 test('a failing setup hook is reported with its log', async () => {
-  const yaml = INFLOW_YAML.replace('start: implement', 'worktree:\n  setup: "echo setting up $INFLOW_TICKET; exit 3"\nstart: implement');
+  const yaml = INFLOW_YAML.replace('start: implement', 'worktree:\n  setup: "echo setting up $INFLOW_BEAD; exit 3"\nstart: implement');
   const repo = makeRepo(yaml);
   const cfg = requireConfig(repo);
   const r = await startTicket({ repo, cfg, runId: RUN, ticket: '5', integrationBranch: 'main' });
@@ -86,7 +86,7 @@ test('merge: --no-ff merge commit whose tree is what the gates passed on', async
   assert.equal(sh(repo, 'rev-parse', 'HEAD'), r.commit);
   assert.equal(sh(repo, 'rev-parse', 'HEAD^{tree}'), r.tree);
   assert.equal(sh(repo, 'rev-list', '--parents', '-n', '1', 'HEAD').split(' ').length, 3, 'merge commit has two parents');
-  assert.equal(sh(repo, 'log', '-1', '--format=%s'), 'Merge #1: Ticket 1');
+  assert.equal(sh(repo, 'log', '-1', '--format=%s'), 'Merge 1: Bead 1');
 });
 
 test('merge: a second ticket gets the first merged in and its gates re-run on the combined tree', async () => {
