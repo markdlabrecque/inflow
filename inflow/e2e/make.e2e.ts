@@ -136,10 +136,25 @@ test('make is refused with no plan, and installs the pinned bd without creating 
   assert.equal(existsSync(join(main, '.beads')), false);
 });
 
+/** The header and each bead's block without its number, in a fixed order: beads that wait for nothing in common may list in either order. */
+const blocks = (text: string) => text.split(/\n(?=\d+\. )/).map((b) => b.replace(/^\d+\. /, '')).sort();
+
+/** A plan's text with its bead ids turned back into keys, to compare with a dry run's. */
+const withKeys = (text: string, byKey: Record<string, string>, epicId: string) => {
+  let out = text.replace(epicId, 'new');
+  for (const [k, id] of Object.entries(byKey)) out = out.split(id).join(k);
+  return out;
+};
+
 test('plan writes the graph in one step; make refuses it until it is approved', () => {
+  const dry = ok(main, 'plan', 'write', '--dry-run', '--file', writePlan());
+  assert.equal(dry.dryRun, true);
+  assert.deepEqual(dry.problems, []);
+  assert.equal(existsSync(join(main, '.beads')), false, 'a dry run makes no database');
   const w = ok(main, 'plan', 'write', '--file', writePlan());
   epic = w.epic;
   ids = w.ids;
+  assert.deepEqual(blocks(withKeys(ok(main, 'plan', 'show').text, ids, epic)), blocks(dry.text));
   assert.equal(Object.keys(ids).length, 5);
   const r = inflow(linked, 'make', 'preflight');
   assert.equal(r.code, 1);
@@ -150,7 +165,22 @@ test('plan writes the graph in one step; make refuses it until it is approved', 
 test('re-planning updates the same beads, and a write after approval needs approval again', () => {
   ok(main, 'plan', 'approve');
   PLAN.epic = epic;
+  const before = ok(main, 'plan', 'show');
+  const dry = ok(main, 'plan', 'write', '--dry-run', '--file', writePlan());
+  assert.equal(dry.epic, epic);
+  assert.equal(dry.changes.updated.length, 5);
+  assert.deepEqual(ok(main, 'plan', 'show').plan, before.plan, 'a dry run changes no bead');
+  assert.equal(ok(main, 'plan', 'show').approved, true, 'a dry run keeps the approval');
+  // What a changed plan would add and delete, before anything is written.
+  const changed = join(scratch, 'plan-changed.json');
+  const extra = { ...PLAN.beads[0]!, key: 'extra', title: 'Extra', deps: [] };
+  writeFileSync(changed, JSON.stringify({ ...PLAN, beads: [...PLAN.beads.filter((b) => b.key !== 'docs'), extra] }));
+  const preview = ok(main, 'plan', 'write', '--dry-run', '--file', changed);
+  assert.deepEqual(preview.changes.added, ['extra']);
+  assert.deepEqual(preview.changes.deleted.map((d: any) => d.key), ['docs']);
+  assert.equal(ok(main, 'plan', 'show').plan.beads.length, 5, 'nothing was deleted or added');
   const w = ok(main, 'plan', 'write', '--file', writePlan());
+  assert.deepEqual(blocks(ok(main, 'plan', 'show').text), blocks(dry.text), 're-plan dry run shows the real ids');
   assert.equal(w.created.length, 0);
   assert.equal(w.updated.length, 5);
   assert.deepEqual(w.ids, ids);

@@ -15,6 +15,17 @@ npm install   # from the inflow folder, one level up
 Every command prints JSON. Exit code 0 means the command ran, and `status` carries outcomes such as
 `conflict` or `gate_failed`. Exit code 1 means it could not run, with `{ ok: false, error: { kind, message } }`.
 
+## Plan dry run
+
+`inflow plan write --dry-run --file plan.json` runs every check a real write runs and prints the same text as
+`plan show` would after the write (new beads show their key where an id will be), without writing beads, making a
+database, touching `.git/info/exclude` or changing the tracker. It prints `{ ok, dryRun: true, epic, text,
+pendingUpdates, problems, changes }`. A ticket with gaps whose update is still waiting for permission is listed in
+`pendingUpdates` with its gaps; a real write refuses it. Refused or failed tickets, shape errors, cycles, closed or
+changed tickets and tickets already in another open plan are `problems` (exit code 1, `text` empty). With `epic` set,
+`changes` lists what would be added, updated, kept and deleted. Beads with no ordering between them may list in a
+different order than `plan show` after the write.
+
 ## Data
 
 - `${CLAUDE_PLUGIN_DATA}/bd/1.3.4/bd`: inflow's copy of `bd`; `dolt-root/` holds Dolt's config, so nothing goes to `~`.

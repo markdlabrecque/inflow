@@ -2,11 +2,11 @@
 // asked for (no beads unless every ticket with gaps was updated with permission). Integration tier:
 // real git and files, the fake tracker; no bd, because a refused plan must never reach it.
 import assert from 'node:assert/strict';
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { createTicket, droppedLines, readTickets, updateTicket } from '../src/plan/tickets.ts';
-import { checkShape, checkTickets, writePlan, type PlanFile } from '../src/plan/write.ts';
+import { checkShape, checkTickets, dryRunPlan, writePlan, type PlanFile } from '../src/plan/write.ts';
 import { FakeTracker } from '../src/tracker/fake.ts';
 import { fakeTracker, makeRepo } from './helpers.ts';
 
@@ -149,4 +149,80 @@ test('tracker update keeps the author text, refuses concurrent edits, and report
 test('droppedLines ignores whitespace and blank lines', () => {
   assert.deepEqual(droppedLines('a\n\n  b  c\n', 'a\nb c\nnew'), []);
   assert.deepEqual(droppedLines('a\nb', 'a'), ['b']);
+});
+
+// Dry run: the same checks, nothing written, a plan to show.
+
+const gitState = (repo: string) => {
+  const exclude = join(repo, '.git', 'info', 'exclude');
+  return { beads: existsSync(join(repo, '.beads')), exclude: existsSync(exclude) ? readFileSync(exclude, 'utf8') : null };
+};
+
+test('dry run of a new plan needs no database, shows the plan with keys for ids, and writes nothing', () => {
+  const { repo, tracker } = setup();
+  const before = gitState(repo);
+  const plan: PlanFile = {
+    title: 'Blocks',
+    tickets: [{ ref: '#1', update: 'none', gaps: [] }],
+    beads: [bead('reg', { ticket: '#1' }), bead('data', { deps: [{ key: 'reg', reason: 'rows need the types' }] })],
+  };
+  const r = dryRunPlan(repo, plan, { tracker });
+  assert.equal(r.ok, true);
+  assert.equal(r.dryRun, true);
+  assert.deepEqual(r.problems, []);
+  assert.deepEqual(r.pendingUpdates, []);
+  assert.match(r.text, /^Plan new: Blocks \(not approved\)/);
+  assert.match(r.text, /1\. reg Bead reg \[open\]\n {3}model: sonnet, normal work\n {3}ticket: .*\n2\. data Bead data \[open\]/);
+  assert.match(r.text, /after reg Bead reg: rows need the types/);
+  assert.deepEqual(r.changes.added, ['reg', 'data']);
+  assert.deepEqual(gitState(repo), before);
+  assert.equal(before.beads, false);
+});
+
+test('dry run lists a ticket with gaps and no update as pending, where a write refuses it', () => {
+  const { repo, tracker } = setup();
+  const none: PlanFile = { title: 't', tickets: [{ ref: '#1', update: 'none', gaps: ['no acceptance criteria'] }], beads: [bead('a', { ticket: '#1' })] };
+  const r = dryRunPlan(repo, none, { tracker });
+  assert.equal(r.ok, true);
+  assert.deepEqual(r.problems, []);
+  assert.deepEqual(r.pendingUpdates, [{ ref: '#1', update: 'none', gaps: ['no acceptance criteria'] }]);
+  assert.match(r.text, /Bead a/);
+  const claimed: PlanFile = { title: 't', tickets: [{ ref: '#1', update: 'updated', gaps: ['no acceptance criteria'] }], beads: [bead('a', { ticket: '#1' })] };
+  const c = dryRunPlan(repo, claimed, { tracker });
+  assert.equal(c.ok, true);
+  assert.deepEqual(c.pendingUpdates.map((x) => x.ref), ['#1']);
+  assert.throws(() => writePlan(repo, none, { tracker }), /#1 has gaps/);
+  assert.throws(() => writePlan(repo, claimed, { tracker }), /no record of updating it/);
+  assert.equal(gitState(repo).beads, false);
+});
+
+test('dry run still reports refused, failed, changed and closed tickets, shape errors and cycles as problems', () => {
+  const { repo, tracker } = setup();
+  readTickets(repo, tracker, ['9']);
+  const dry = (p: PlanFile, t = tracker) => dryRunPlan(repo, p, { tracker: t });
+  for (const update of ['refused', 'failed'] as const) {
+    const r = dry({ title: 't', tickets: [{ ref: '#1', update, gaps: ['x'] }], beads: [bead('a', { ticket: '#1' })] });
+    assert.equal(r.ok, false);
+    assert.match(r.problems.join('\n'), update === 'refused' ? /permission refused/ : /update failed/);
+    assert.equal(r.text, '');
+  }
+  const closed = dry({ title: 't', tickets: [{ ref: '#9', update: 'none', gaps: [] }], beads: [bead('a', { ticket: '#9' })] });
+  assert.match(closed.problems.join('\n'), /group\/app#9 is closed/);
+  const changed = dry(
+    { title: 't', tickets: [{ ref: '#1', update: 'none', gaps: [] }], beads: [bead('a', { ticket: '#1' })] },
+    new FakeTracker(fakeTracker({ issues: { ...issues, 'group/app#1': { title: 'x', description: 'Someone rewrote it.' } } })),
+  );
+  assert.match(changed.problems.join('\n'), /changed since it was read/);
+  const shape = dry({ title: '', beads: [bead('a', { deps: [{ key: 'b', reason: 'x' }] }), bead('b', { deps: [{ key: 'a', reason: 'x' }] })] });
+  assert.match(shape.problems.join('\n'), /title is required/);
+  assert.match(shape.problems.join('\n'), /dependency cycle/);
+  assert.equal(gitState(repo).beads, false);
+});
+
+test('dry run of a re-plan with no database is a problem, not a new database', () => {
+  const { repo, tracker } = setup();
+  const r = dryRunPlan(repo, { epic: 'x-1', title: 't', beads: [bead('a')] }, { tracker });
+  assert.equal(r.ok, false);
+  assert.match(r.problems.join('\n'), /no beads database yet/);
+  assert.equal(gitState(repo).beads, false);
 });
