@@ -11,8 +11,11 @@ export type Step =
   | { kind: 'resolve'; visit: number; launched: boolean; agentId: string | null; nudged: boolean; startedAt: number | null }
   | { kind: 'merge'; launched: boolean }
   | { kind: 'finishing'; launched: boolean }
-  /** Removing the worktree and label of a dropped ticket. `started` says whether it got that far. */
-  | { kind: 'dropping'; launched: boolean; started: boolean };
+  /**
+   * Removing the worktree and label of a dropped bead. `started` says whether it got that far; `detach`
+   * lists beads whose edge to this one is removed in beads too (--dependents=detach).
+   */
+  | { kind: 'dropping'; launched: boolean; started: boolean; detach?: string[] };
 
 /** A decision on an escalated or blocked ticket. */
 export type Decision =
@@ -31,12 +34,33 @@ export type HistoryEntry = {
   detail?: string;
 };
 
+/** The model the implement stage runs on for a bead, when the bead's own model is in use. */
+export type ModelState = {
+  /** The model the next implement attempt uses. */
+  current: 'haiku' | 'sonnet' | 'opus';
+  /** Failed attempts on `current`: gates failed, or a later stage sent the bead back to implement. */
+  fails: number;
+  stepUps: { from: string; to: string; at: number }[];
+};
+
+/**
+ * One bead in the run. The names (`Ticket`, `iid`, `tickets`) are kept from the ticket-run design:
+ * `iid` holds the bead id, and `ticket` the tracker ticket the bead came from, if any.
+ */
 export type Ticket = {
   iid: string;
+  /** How the bead is shown: its id. */
   ref: string;
   title: string;
+  /** The tracker ticket's URL, or empty. */
   url: string;
-  /** iids of batch tickets this one waits for. */
+  /** The tracker ticket key (group/repo#12), or null for a bead with no ticket. */
+  ticket?: string | null;
+  /** The bead's implementer model. Null when inflow.yaml sets stages.implement.model, or there is no implement stage. */
+  model?: ModelState | null;
+  /** Bead ids this one stopped waiting for when they were dropped with --dependents=detach. */
+  detached?: string[];
+  /** ids of beads in this run this one waits for. */
   dependsOn: string[];
   status: TicketStatus;
   /** The stage the ticket is in, or the built-in "merge" / "resolve_conflicts". */
@@ -70,7 +94,11 @@ export type RunState = {
   integration: { root: string; branch: string; startHead: string; lastMergeHead: string | null };
   /** The validated config at start. Routing never reads the YAML again during a run. */
   config: Config;
-  /** Ticket iids in command-line order. */
+  /** The plan this run makes. */
+  epic?: { id: string; title: string } | null;
+  /** Tickets with beads in this run; openElsewhere means a bead of the ticket is outside the run and still open. */
+  trackerTickets?: { key: string; beads: string[]; openElsewhere: boolean }[];
+  /** Bead ids in dependency order. */
   order: string[];
   tickets: Record<string, Ticket>;
   /** iids waiting to merge, oldest first. The head is the one merging when its step is launched. */
@@ -85,8 +113,19 @@ export type RunState = {
   completedAt: number | null;
 };
 
-export function newTicket(t: { iid: string; ref: string; title: string; url: string; dependsOn: string[] }): Ticket {
+export function newTicket(t: {
+  iid: string;
+  ref: string;
+  title: string;
+  url: string;
+  dependsOn: string[];
+  ticket?: string | null;
+  model?: ModelState | null;
+}): Ticket {
   return {
+    ticket: null,
+    model: null,
+    detached: [],
     ...t,
     status: 'waiting',
     stage: null,

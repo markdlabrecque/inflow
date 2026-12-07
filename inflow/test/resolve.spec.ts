@@ -106,7 +106,7 @@ test('drop refuses with dependents unless told to drop or detach them', () => {
   const s = escalated({ '1': [], '2': ['1'], '3': ['2'] });
   const refused = m.resolve(s, '1', { kind: 'drop' }, 2, 'main');
   assert.equal(refused.ok, false);
-  assert.match(refused.message, /#2, #3 depend on #1/);
+  assert.match(refused.message, /2, 3 depend on 1\./);
   assert.equal(s.tickets['1']!.status, 'escalated');
 
   assert.ok(m.drop(s, '1', { dependents: 'drop', reason: 'out of scope' }, 2, 'command').ok);

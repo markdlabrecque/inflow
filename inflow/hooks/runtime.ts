@@ -16,8 +16,11 @@ export const rt: {
   agentTypes: Record<string, string>;
   timers: Record<string, Timer>;
   chain: Promise<unknown>;
-  pending: { root: string; tickets: string[]; after: string[]; ignoreEdges: string[]; preflight: any } | null;
-} = { state: null, nodeBin: null, reportTool: null, agentTypes: {}, timers: {}, chain: Promise.resolve(), pending: null };
+  /** Bead writes, one at a time. */
+  beadChain: Promise<unknown>;
+  /** A previewed run: the make preflight it came from, waiting for Start. */
+  pending: { root: string; epic: string | null; preflight: any } | null;
+} = { state: null, nodeBin: null, reportTool: null, agentTypes: {}, timers: {}, chain: Promise.resolve(), beadChain: Promise.resolve(), pending: null };
 
 export const runsRoot = (root: string) => `${root}/.claude/inflow-runs`;
 export const activeFile = (root: string) => `${runsRoot(root)}/active`;
@@ -117,13 +120,17 @@ export function board(s: RunState): string {
   for (const iid of s.order) {
     const t = s.tickets[iid]!;
     let where = '';
-    if (t.status === 'waiting') where = `on ${t.dependsOn.filter((d) => s.tickets[d]?.status !== 'merged').map((d) => `#${d}`).join(', ')}`;
+    if (t.status === 'waiting') where = `on ${t.dependsOn.filter((d) => s.tickets[d]?.status !== 'merged').join(', ')}`;
     else if (t.status === 'escalated') where = `at ${t.escalation?.stage ?? 'start'}: ${t.escalation?.reason ?? ''}`;
     else if (t.status === 'merged') where = `as ${t.mergeCommit?.slice(0, 10) ?? ''}`;
     else if (t.status === 'dropped') where = `(${t.dropped?.reason ?? ''}; branch kept)`;
     else if (t.status === 'blocked') where = 'until you retry, send it to a stage or drop it';
     else if (t.stage) where = `in ${t.stage}${t.visits[t.stage] ? ` (visit ${t.visits[t.stage]})` : ''}`;
     lines.push(`- ${t.ref} ${t.title}: ${t.status}${where ? ` ${where}` : ''}`);
+    if (t.model) {
+      const ups = t.model.stepUps.map((u) => `${u.from} to ${u.to}`).join(', ');
+      lines.push(`  implement model: ${t.model.current}${ups ? ` (stepped up ${ups})` : ''}`);
+    }
     for (const w of t.warnings) lines.push(`  warning: ${w}`);
   }
   return lines.join('\n');
@@ -168,10 +175,10 @@ export function mutate<T>($: Engine, fn: (s: RunState, now: number) => T): Promi
 
 function escalationNotice(s: RunState, t: Ticket): string {
   return [
-    `Workflow run ${s.runId}: ticket ${t.ref} (${t.title}) escalated at ${t.escalation?.stage ?? 'start'}.`,
+    `Workflow run ${s.runId}: bead ${t.ref} (${t.title}) escalated at ${t.escalation?.stage ?? 'start'}.`,
     `Reason: ${t.escalation?.reason}`,
     `Handoff notes: ${handoffDir(s, t.iid)}`,
-    'Other tickets keep running.',
+    'Other beads keep running.',
     'Decide with the resolve tool: retry (optionally with guidance), goto <stage>, block, drop, or ask_user if the person should decide.',
   ].join('\n');
 }
@@ -182,6 +189,8 @@ async function finishRun($: Engine, s: RunState) {
   } catch {
     // Already gone.
   }
+  const finished = await beadWrite($, s.integration.root, ['make', 'finish', '--run-id', s.runId, ...(s.epic ? ['--epic', s.epic.id] : [])]);
+  const epicNote = finished.code !== 0 ? `Could not finish the run in beads: ${inflowError(finished)}` : finished.out?.epicClosed ? `Plan ${s.epic?.id} is closed: every bead merged.` : '';
   const merged = s.order.map((i) => s.tickets[i]!).filter((t) => t.status === 'merged');
   const dropped = s.order.map((i) => s.tickets[i]!).filter((t) => t.status === 'dropped');
   const warnings = merged.flatMap((t) => t.warnings.map((w) => `${t.ref}: ${w}`));
@@ -192,6 +201,8 @@ async function finishRun($: Engine, s: RunState) {
       ...merged.map((t) => `- merged ${t.ref} ${t.title} as ${t.mergeCommit?.slice(0, 10)}`),
       ...dropped.map((t) => `- dropped ${t.ref} ${t.title}; its branch ${branch(s, t.iid)} was kept`),
       ...(warnings.length ? ['Warnings:', ...warnings.map((w) => `- ${w}`)] : []),
+      ...(epicNote ? [epicNote] : []),
+      ...(dropped.length ? ['Dropped beads stay open in the plan, so whatever depends on them stays blocked. Run /inflow:plan to re-plan them.'] : []),
     ].join('\n'),
     true,
   );
@@ -209,21 +220,36 @@ async function stopAgent($: Engine, agentId: string): Promise<void> {
   }
 }
 
+/**
+ * Run a bead write through one queue. Embedded Dolt takes one writer, so the orchestrator never runs two
+ * bead writes at once, even when several beads finish together.
+ */
+export function beadWrite($: Engine, root: string, args: string[]): Promise<InflowOut> {
+  const work = rt.beadChain.then(() => inflow($, root, args));
+  rt.beadChain = work.catch(() => undefined);
+  return work;
+}
+
 export async function execute($: Engine, a: m.Action): Promise<void> {
   const s = rt.state;
   if (!s) return;
   const root = s.integration.root;
   if (a.kind === 'stop') return stopAgent($, a.agentId);
-  const run = ['--run-id', s.runId, '--ticket', a.iid];
+  const run = ['--run-id', s.runId, '--bead', a.iid];
   try {
     switch (a.kind) {
       case 'start': {
-        const fetched = await inflow($, root, ['tracker', 'fetch', ...run]);
-        if (fetched.code !== 0) throw new Error(`fetching the ticket failed: ${inflowError(fetched)}`);
+        const fetched = await inflow($, root, ['beads', 'fetch', ...run]);
+        if (fetched.code !== 0) throw new Error(`reading the bead failed: ${inflowError(fetched)}`);
         const warnings: string[] = [];
-        const label = await inflow($, root, ['tracker', 'label', '--ticket', a.iid, '--event', 'start']);
-        const startFailed = label.code !== 0;
-        if (startFailed) warnings.push(`in-progress label not written: ${inflowError(label)}`);
+        const claimed = await beadWrite($, root, ['beads', 'claim', '--bead', a.iid]);
+        if (claimed.code !== 0) warnings.push(`bead not marked in progress in beads: ${inflowError(claimed)}`);
+        let startFailed = false;
+        if (a.label) {
+          const label = await inflow($, root, ['tracker', 'label', '--ticket', a.label, '--event', 'start']);
+          startFailed = label.code !== 0;
+          if (startFailed) warnings.push(`in-progress label not written on ${a.label}: ${inflowError(label)}`);
+        }
         const started = await inflow($, root, ['git', 'start', ...run, '--integration-branch', s.integration.branch]);
         let result: m.StartResult;
         if (started.code === 0) {
@@ -257,6 +283,7 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
           prompt,
           description: `${t.ref} ${a.stage ?? 'resolve_conflicts'}`,
           cwd: worktree(s, a.iid),
+          ...(a.model ? { model: a.model } : {}),
         });
         if (spawned.deny || !spawned.agentId) throw new Error(`the agent was not started: ${spawned.deny ?? 'no agent id'}`);
         const agentId = spawned.agentId;
@@ -289,9 +316,15 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
 
       case 'finish': {
         const warnings: string[] = [];
-        const label = await inflow($, root, ['tracker', 'label', '--ticket', a.iid, '--event', 'merged']);
-        const doneFailed = label.code !== 0;
-        if (doneFailed) warnings.push(`done label not written: ${inflowError(label)}`);
+        const commit = s.tickets[a.iid]!.mergeCommit ?? 'unknown';
+        const closed = await beadWrite($, root, ['beads', 'close', '--bead', a.iid, '--reason', `merged as ${commit} in inflow run ${s.runId}`]);
+        if (closed.code !== 0) warnings.push(`bead not closed in beads (/inflow resume repairs it): ${inflowError(closed)}`);
+        let doneFailed = false;
+        if (a.label) {
+          const label = await inflow($, root, ['tracker', 'label', '--ticket', a.label, '--event', 'merged']);
+          doneFailed = label.code !== 0;
+          if (doneFailed) warnings.push(`done label not written on ${a.label}: ${inflowError(label)}`);
+        }
         const clean = await inflow($, root, ['git', 'cleanup', ...run, '--integration-branch', s.integration.branch]);
         if (clean.code !== 0) warnings.push(`cleanup failed: ${inflowError(clean)}`);
         await mutate($, (st, now) => {
@@ -303,11 +336,19 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
 
       case 'drop': {
         const warnings: string[] = [];
+        const t = s.tickets[a.iid]!;
+        const reason = t.dropped?.reason ?? 'dropped';
+        const marked = await beadWrite($, root, ['beads', 'drop', '--bead', a.iid, '--reason', reason]);
+        if (marked.code !== 0) warnings.push(`bead not marked dropped in beads (/inflow resume repairs it): ${inflowError(marked)}`);
+        for (const dep of a.detach) {
+          const d = await beadWrite($, root, ['beads', 'detach', '--bead', dep, '--blocker', a.iid, '--reason', `${a.iid} was dropped from run ${s.runId}`]);
+          if (d.code !== 0) warnings.push(`edge ${dep} -> ${a.iid} not removed in beads: ${inflowError(d)}`);
+        }
         let failedDrop = false;
-        if (a.started) {
-          const label = await inflow($, root, ['tracker', 'label', '--ticket', a.iid, '--event', 'dropped']);
+        if (a.unlabel) {
+          const label = await inflow($, root, ['tracker', 'label', '--ticket', a.unlabel, '--event', 'dropped']);
           if (label.code !== 0) {
-            warnings.push(`in-progress label not removed: ${inflowError(label)}`);
+            warnings.push(`in-progress label not removed from ${a.unlabel}: ${inflowError(label)}`);
             failedDrop = true;
           }
         }
