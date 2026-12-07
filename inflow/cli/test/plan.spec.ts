@@ -1,0 +1,120 @@
+// Plan checks that run before beads are touched: the plan's shape, and the ticket step the owner
+// asked for (no beads unless every ticket with gaps was updated with permission). Integration tier:
+// real git and files, the fake tracker; no bd, because a refused plan must never reach it.
+import assert from 'node:assert/strict';
+import { existsSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { droppedLines, readTickets, updateTicket } from '../src/plan/tickets.ts';
+import { checkShape, writePlan, type PlanFile } from '../src/plan/write.ts';
+import { FakeTracker } from '../src/tracker/fake.ts';
+import { fakeTracker, makeRepo } from './helpers.ts';
+
+const issues = {
+  'group/app#1': { title: 'Register block types', description: 'Register the new blocks.' },
+  'group/app#2': { title: 'Import data', description: 'Import rows.\nBlocked by: #1, #9' },
+  'group/app#9': { title: 'Done already', description: 'x', state: 'closed' as const },
+};
+
+const bead = (key: string, extra: Partial<PlanFile['beads'][number]> = {}) => ({
+  key,
+  title: `Bead ${key}`,
+  scope: 'scope',
+  acceptance: 'acceptance',
+  plan: 'plan',
+  model: 'sonnet',
+  model_reason: 'normal work',
+  ...extra,
+});
+
+function setup() {
+  const repo = makeRepo();
+  const tracker = new FakeTracker(fakeTracker({ issues }));
+  readTickets(repo, tracker, ['1', '2']);
+  return { repo, tracker };
+}
+
+test('shape: required fields, models, unknown and self edges, reasons and cycles are all reported', () => {
+  const problems = checkShape({
+    title: '',
+    beads: [
+      bead('a', { model: 'gpt', deps: [{ key: 'b', reason: 'b first' }] }),
+      bead('b', { scope: '', deps: [{ key: 'a', reason: '' }, { key: 'nope', reason: 'x' }, { key: 'b', reason: 'x' }] }),
+    ],
+  });
+  const text = problems.join('\n');
+  assert.match(text, /title is required/);
+  assert.match(text, /model must be haiku, sonnet, opus, not "gpt"/);
+  assert.match(text, /\(b\): scope is required/);
+  assert.match(text, /b -> a: say why this edge exists/);
+  assert.match(text, /no bead with key nope/);
+  assert.match(text, /can't depend on itself/);
+  assert.match(text, /dependency cycle: /);
+  assert.deepEqual(checkShape({ title: 't', beads: [bead('a'), bead('b', { deps: [{ key: 'a', type: 'related', reason: 'same file' }] })] }), []);
+});
+
+test('tracker read resolves blocked-by links with their state', () => {
+  const { repo, tracker } = setup();
+  const r = readTickets(repo, tracker, ['2']);
+  assert.deepEqual(
+    r.tickets[0]!.blockedBy.map((d) => `${d.ref}:${d.state}`),
+    ['#1:open', '#9:closed'],
+  );
+});
+
+test('a refused ticket update stops the whole plan before any beads exist', () => {
+  const { repo, tracker } = setup();
+  const plan: PlanFile = {
+    title: 'Blocks',
+    tickets: [{ ref: '#1', update: 'refused' }, { ref: '#2', update: 'none' }],
+    beads: [bead('reg', { ticket: '#1' }), bead('data', { ticket: '#2', deps: [{ key: 'reg', reason: 'rows need the types' }] })],
+  };
+  assert.throws(() => writePlan(repo, plan, { tracker }), (e: any) => e.kind === 'plan_refused' && /#1: permission refused/.test(e.message) && /run \/inflow:plan again/.test(e.message));
+  assert.equal(existsSync(join(repo, '.beads')), false);
+});
+
+test('a failed update, or one claimed but never made through inflow, refuses too', () => {
+  const { repo, tracker } = setup();
+  const failed: PlanFile = { title: 't', tickets: [{ ref: '#1', update: 'failed' }], beads: [bead('a', { ticket: '#1' })] };
+  assert.throws(() => writePlan(repo, failed, { tracker }), /#1: update failed/);
+  const claimed: PlanFile = { title: 't', tickets: [{ ref: '#1', update: 'updated' }], beads: [bead('a', { ticket: '#1' })] };
+  assert.throws(() => writePlan(repo, claimed, { tracker }), /no record of updating it/);
+  assert.equal(existsSync(join(repo, '.beads')), false);
+});
+
+test('a ticket edited after it was read refuses the plan', () => {
+  const { repo } = setup();
+  const file = fakeTracker({ issues: { ...issues, 'group/app#1': { title: 'Register block types', description: 'Someone rewrote it.' } } });
+  const plan: PlanFile = { title: 't', tickets: [{ ref: '#1', update: 'none' }], beads: [bead('a', { ticket: '#1' })] };
+  assert.throws(() => writePlan(repo, plan, { tracker: new FakeTracker(file) }), /changed since it was read/);
+});
+
+test('a closed ticket, or a bead naming a ticket the plan does not list, is refused', () => {
+  const { repo, tracker } = setup();
+  readTickets(repo, tracker, ['9']);
+  const plan: PlanFile = { title: 't', tickets: [{ ref: '#9', update: 'none' }], beads: [bead('a', { ticket: '#9' }), bead('b', { ticket: '#2' })] };
+  assert.throws(() => writePlan(repo, plan, { tracker }), (e: any) => /group\/app#9 is closed/.test(e.message) && /names group\/app#2, which is not in the plan's tickets/.test(e.message));
+});
+
+test('tracker update keeps the author text, refuses concurrent edits, and reports a failed write', () => {
+  const { repo } = setup();
+  const file = fakeTracker({ issues });
+  const tracker = new FakeTracker(file);
+  readTickets(repo, tracker, ['1']);
+  assert.throws(() => updateTicket(repo, tracker, '1', 'Something else entirely.'), (e: any) => e.kind === 'ticket_text_dropped');
+  const r = updateTicket(repo, tracker, '1', 'Register the new blocks.\n\n## Acceptance\n- hero block');
+  assert.equal(r.updated, true);
+
+  const fails = new FakeTracker(fakeTracker({ issues, failWrites: 1 }));
+  readTickets(repo, fails, ['2']);
+  assert.throws(() => updateTicket(repo, fails, '2', 'Import rows.\nBlocked by: #1, #9\nMore.'), (e: any) => e.kind === 'ticket_update_failed');
+
+  const moved = new FakeTracker(fakeTracker({ issues: { ...issues, 'group/app#2': { title: 'Import data', description: 'Edited by someone.' } } }));
+  assert.throws(() => updateTicket(repo, moved, '2', 'Edited by someone.\nMore.'), (e: any) => e.kind === 'ticket_changed');
+  writeFileSync(join(repo, 'unused'), '');
+});
+
+test('droppedLines ignores whitespace and blank lines', () => {
+  assert.deepEqual(droppedLines('a\n\n  b  c\n', 'a\nb c\nnew'), []);
+  assert.deepEqual(droppedLines('a\nb', 'a'), ['b']);
+});
