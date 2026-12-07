@@ -171,6 +171,9 @@ graph in one step, approval.
      were and weren't updated, and tells the person to update the tickets and run `/inflow:plan` again with the same
      references. There is no "carry on anyway".
    - Tickets with no gaps need no update and no question.
+   - The plan file lists the gaps found per ticket (`tickets[].gaps`, required, empty when none), and `inflow plan write`
+     refuses a ticket that has gaps and `update: none`. Finding the gaps is the agent's judgement; the code only checks
+     that the list is there and that a ticket with gaps was not left as it was.
 6. **Write the graph in one step.** `inflow plan write --file plan.json` validates everything before it writes anything:
    every bead complete, model valid, edges known, no cycle, no bead for a closed ticket, and for each ticket marked as
    shaped, an update recorded by `inflow tracker update` whose text is still the ticket's text. Refused tickets, or a

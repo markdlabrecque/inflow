@@ -25,7 +25,9 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
 ## Rules that are not negotiable
 
 - **Nothing is written to beads before the ticket step passes.** You write the whole graph once, at the end, with
-  `inflow plan write`. It refuses (and writes nothing) if a ticket with gaps was not updated through inflow.
+  `inflow plan write`. It refuses (and writes nothing) if a ticket lists gaps but was not updated through
+  inflow. Finding the gaps is your judgement: the command checks only that each ticket lists them and that a
+  ticket with gaps was not left as it was.
 - **Never edit, comment on or create a tracker ticket without the person saying yes in this session**, after they
   have seen the exact text.
 - **If the person refuses an update to any input ticket, or an update fails, the plan stops.** Write no beads, not
@@ -53,9 +55,10 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
 3. **Read the code.** Find what each piece of work touches: modules, schema, APIs, config, generated files,
    migrations, registrations, tests. Note the files.
 
-4. **Shape.** List the gaps and ambiguities: missing acceptance criteria, unclear scope, decisions nobody made,
-   conflicts between tickets, things the code contradicts. Answer what you can from the code. Ask the person the
-   rest, one at a time, with a recommendation.
+4. **Shape.** For each ticket, list its gaps: what it leaves unsettled that a person had to decide, or that changes a
+   requirement: missing acceptance criteria, unclear scope, decisions nobody made, conflicts between tickets,
+   things the code contradicts. Details the code answers are not gaps: answer them from the code and don't
+   record them. Ask the person the rest, one at a time, with a recommendation.
 
 5. **Tickets.**
    - *Ticket input with gaps.* For each such ticket, write the updated description: keep the author's text as it
@@ -66,6 +69,7 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
        On `ticket_changed`, read it again and re-check with the person.
      - No, or the update fails: stop, as the rules say. Report the gaps per ticket and which tickets were updated.
    - Tickets with no gaps need no update and no question.
+   - A ticket you listed gaps for can't be `update: none`; `inflow plan write` refuses it.
    - *Idea input.* Offer: one ticket for the whole plan, several tickets (say how you'd split them), or no tickets.
      Recommend one. Show the drafts before creating any. For each approved draft:
      `inflow tracker create --title "..." --body-file /tmp/...`. With no tracker (no `origin`), only "no tickets" is
@@ -95,7 +99,7 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
      "epic": null,
      "title": "Short name for the whole plan",
      "summary": "What the plan delivers, a few lines.",
-     "tickets": [{ "ref": "#12", "update": "updated" }, { "ref": "#15", "update": "none" }],
+     "tickets": [{ "ref": "#12", "update": "updated", "gaps": ["No acceptance criteria"] }, { "ref": "#15", "update": "none", "gaps": [] }],
      "beads": [
        {
          "key": "register-blocks",
@@ -123,6 +127,9 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
 
    - `tickets` lists every ticket the plan came from, with `update` one of `none`, `updated`, `created` (and never
      `refused` or `failed`: in those cases you stopped at step 5). Leave `tickets` empty for an idea with no tickets.
+   - `gaps` is required on every ticket: a list of non-empty strings naming what the ticket left unsettled that a person
+     had to decide or that changed a requirement; `[]` when there were none. A ticket with gaps and `none` is refused.
+     The command can't tell whether you found them all; that is your judgement.
    - `ticket` on a bead names its ticket; several beads may share one. Beads with no ticket leave it out.
    - Re-planning: set `"epic"` to the plan's id and keep each existing bead's `key` (from `inflow plan context`) so it
      is updated, not duplicated. Beads a run already started or finished are kept as they are; open beads you leave

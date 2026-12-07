@@ -1,7 +1,8 @@
 // Tracker reads and writes for /inflow:plan. Every read and every update is recorded in the
 // repository's git common directory (local, shared by linked worktrees, never committed), so
-// `inflow plan write` can check that each ticket with gaps was updated, with permission, and still
-// holds the text inflow wrote.
+// `inflow plan write` can check that each ticket the plan lists with gaps was updated, with permission,
+// and still holds the text inflow wrote. The gaps themselves are the agent's judgement; the code only
+// checks that they were listed and that a ticket with gaps was not left as it was.
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';

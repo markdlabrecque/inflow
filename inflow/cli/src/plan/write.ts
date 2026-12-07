@@ -1,6 +1,8 @@
 // `inflow plan write`: check a whole plan, then write it to beads. Nothing is written unless every
 // check passes, ticket permission included: a ticket the person would not let inflow update, or one
 // with gaps that has no recorded update, refuses the whole write, so no beads exist for any of them.
+// What the code enforces: every ticket carries a `gaps` list, and a ticket with gaps and `update: none`
+// is refused. Finding the gaps is the agent's judgement; the code cannot check the list is complete.
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,7 +37,7 @@ export type PlanFile = {
   title: string;
   summary?: string;
   /** Every ticket the plan came from, and what happened to it during shaping. */
-  tickets?: { ref: string; update: TicketUpdate }[];
+  tickets?: { ref: string; update: TicketUpdate; /** What the ticket leaves unsettled; empty when none. */ gaps: string[] }[];
   beads: PlanBeadInput[];
 };
 
@@ -127,6 +129,16 @@ export function checkTickets(repo: string, tracker: Tracker | null, p: PlanFile)
     }
     if (!['none', 'updated', 'created', 'refused', 'failed'].includes(t.update)) {
       problems.push(`${t.ref}: update must be none, updated, created, refused or failed`);
+      continue;
+    }
+    if (!Array.isArray(t.gaps) || t.gaps.some((g) => !nonEmpty(g))) {
+      problems.push(`${t.ref}: gaps is required, a list of non-empty strings (an empty list when the ticket has none)`);
+      continue;
+    }
+    if (t.update === 'none' && t.gaps.length) {
+      problems.push(
+        `${t.ref} has gaps but was not updated (update: none): ${t.gaps.join('; ')}. Allow the update, or fix the ticket yourself, then run /inflow:plan again.`,
+      );
       continue;
     }
     if (t.update === 'refused' || t.update === 'failed') continue;
