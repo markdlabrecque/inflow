@@ -1,428 +1,302 @@
-# PRD: ticket workflow mod for Claude Code
+# PRD: inflow, plan then make
 
-Status: draft, 2026-12-03
+Status: draft, 2026-12-06. Replaces the 2026-12-03 ticket-batch design.
 
 ## Summary
 
-A Claude Code mod that takes a batch of tracker tickets and runs each one through a staged workflow defined in the project's `.claude/inflow.yaml`. Every stage has its own mission, model, effort and tool list. The mod is the orchestrator. Code decides which stage runs next, when a ticket may start, and when it may merge. Models only do the work inside a stage.
+inflow is a Claude Code plugin in two phases, each a skill:
 
-Each ticket gets its own branch and worktree, cut from the session's current branch. That branch is the integration point. A ticket merges back into it with `--no-ff` once its verification gates pass on the exact content being merged. The run ends when every ticket has merged or been explicitly dropped.
+- **`/inflow:plan`** does everything before implementation. It takes an idea, or one or more tracker tickets, reads the
+  code, shapes what is unclear with the person, investigates the dependencies between pieces of work, and writes a
+  [beads](https://github.com/gastownhall/beads) task graph: one epic per plan, one bead per mergeable piece of work,
+  with the dependencies and the reason for each. The plan is done when the person approves the graph.
+- **`/inflow:make`** does implementation and everything after it. It reads the approved graph from beads and runs each
+  bead through the stages in `.claude/inflow.yaml`, each in its own branch and worktree, merging into the session's
+  branch once its gates pass on the exact content being merged. Nothing is pushed.
+
+Make refuses to start without `bd`, a beads database and an approved plan with open work, and says to run
+`/inflow:plan`. The check is code (the `inflow` CLI and the mod), so every way of starting a run goes through it.
+
+The mod (hooks/register.ts) is the make orchestrator: code decides which stage runs next, when a bead may start and
+when it may merge. Models do the work inside a stage, and in plan they do the investigation and shaping.
 
 ## Goals
 
-- Define a project's development workflow once, in YAML, and run it the same way every time.
-- Push every decision that doesn't need judgment into scripts: routing, scheduling, dependency order, gate checks, merging, tracker labels.
-- Run tickets in parallel where their dependencies allow, without letting two individually green tickets break the integration branch together.
-- Keep the integration branch in a state where every merge commit passed every required gate.
-- Survive a crash or a closed session and resume from saved state.
+- Plan: turn an idea or tickets into small, independently mergeable beads that a Sonnet agent can do alone, with
+  investigated dependencies, and with every requirement settled before any code is written.
+- Make: run an approved graph in dependency order, in parallel where it allows, keeping the integration branch in a
+  state where every merge commit passed every required gate. Survive a crash and resume.
+- Push every decision that doesn't need judgment into scripts.
+- macOS and Linux, x64 and arm64, proven in CI.
 
 ## Non-goals
 
-- Pushing to any remote, or opening MRs and PRs. The run ends with a local integration branch. The person pushes.
-- Inferring dependencies with a model.
-- Rebase-based merging.
-- Batches that span more than one repository.
-- Built-in support for DDEV or any other local environment tool. Projects plug those in through the worktree hooks.
-- Running in CI or headless mode. The first version targets an interactive session.
-- Agents other than Claude, and any design work aimed at supporting them.
+- Pushing to a remote, or opening MRs and PRs. Rebase-based merging. Batches across repositories.
+- Sharing beads between machines. Beads are local by default: not committed, not pushed (see "Beads storage").
+- Agents other than Claude. Windows.
 
-## How it's used
+## Plugin layout and commands
 
-1. The person opens Claude Code on the branch they want as the integration point, with a clean working tree.
-2. They run `/inflow run 12 15 19` (or `#12`, or full issue URLs). Optional `--after 19:12` adds a dependency edge for this run only.
-3. The mod validates the YAML, fetches the tickets, builds the dependency graph and opens the board pane showing it, with the tickets that can start now. The person presses Start.
-4. Tickets move through their stages in the background. The board pane shows each ticket's state. The main conversation gets a notice when a ticket merges, blocks or escalates.
-5. Escalations come to the main conversation, which resolves them or asks the person. The person can also resolve them, or drop tickets, from buttons in the pane.
-6. When every ticket is merged or dropped, the mod posts a final report and unlocks the main checkout.
+| Piece | Path | Invoked as |
+|---|---|---|
+| Plan skill | `inflow/skills/plan/SKILL.md` | `/inflow:plan <idea text, or ticket refs>` |
+| Make skill | `inflow/skills/make/SKILL.md` | `/inflow:make [epic id]` |
+| Mod | `inflow/hooks/register.ts` | `/inflow <subcommand>`, the board pane, tools for the main conversation |
+| CLI | `inflow/cli/bin/inflow.ts` | Called by both skills and the mod; prints JSON |
 
-## Concepts
+Plugin skills are namespaced by plugin name (`skills/<name>/SKILL.md` runs as `/<plugin>:<name>`), so the two phases
+are `/inflow:plan` and `/inflow:make`. Both set `disable-model-invocation: true`: the person starts each phase.
 
-| Term | Meaning |
-|---|---|
-| Run | One batch of tickets processed together. Has an ID and a directory under `.claude/inflow-runs/<run-id>/`. |
-| Integration point | The folder and branch of the session that started the run. Recorded at start, with its head commit. |
-| Ticket branch | `<branch_prefix>/<run-id>/<ticket>`, cut from the integration branch head when the ticket starts. |
-| Stage | One step in the workflow. Either an agent stage, which runs a subagent, or a gate stage, which runs shell commands. |
-| Outcome | The label a stage ends with. The YAML maps each outcome to the next stage. |
-| Gate | A named shell command whose exit code decides pass or fail. |
-| Gate record | A saved pass for one gate on one git tree hash. |
-| Built-in stages | `merge` and `resolve_conflicts`. The YAML can configure them but not remove or rename them. |
-| Ticket states | `waiting`, `active`, `escalated`, `blocked`, `merging`, `merged`, `dropped`. |
+`/inflow:make` is the only way to start a run. It previews the run, and the person starts it from the board's Start
+button or by saying so, which calls the `start_run` tool. Both re-run the preflight. `/inflow run` and `/inflow start`
+are gone. The `/inflow` command keeps the controls of a run that exists:
 
-## inflow.yaml
-
-### Example
-
-```yaml
-version: 1
-
-defaults:
-  model: sonnet
-  effort: medium
-  max_parallel: 3
-  stage_timeout: 30m
-  max_visits: 5
-
-tracker:
-  provider: auto            # auto | gitlab | github
-  labels:
-    in_progress: "inflow::in-progress"
-    done: "inflow::done"
-
-worktree:
-  root: .claude/worktrees   # default
-  setup: "./scripts/wt-setup.sh"        # optional
-  teardown: "./scripts/wt-teardown.sh"  # optional
-
-branch_prefix: inflow
-
-gates:
-  test: "npm test"
-  lint: "npm run lint"
-  types:
-    run: "npx tsc --noEmit"
-    timeout: 10m
-
-start: plan
-
-stages:
-  plan:
-    mission: |
-      Read {{ticket_file}}. Write an implementation plan to {{handoff_dir}}/plan.md.
-    model: opus
-    effort: high
-    tools: [Read, Grep, Glob, Write]
-    next: implement
-
-  implement:
-    mission: |
-      Implement the plan in {{handoff_dir}}/plan.md. Commit on {{branch}}.
-      If {{last_failure}} is set, fix what it describes first.
-    tools: [Read, Grep, Glob, Edit, Write, Bash]
-    next: verify
-
-  verify:
-    gates: [test, lint, types]
-    outcomes: { pass: review, fail: implement }
-    max_visits: 3
-    on_exhausted: escalate
-
-  review:
-    mission: Review the diff on {{branch}} against the ticket and the plan.
-    model: opus
-    effort: high
-    tools: [Read, Grep, Glob, Bash]
-    outcomes: { approve: merge, changes: implement }
-
-merge:
-  required_gates: [test, lint, types]   # default: every gate
-  on_gate_fail: implement
-  message: "Merge {{ticket.ref}}: {{ticket.title}}"
-
-resolve_conflicts:
-  model: sonnet
-  effort: high
+```
+/inflow init [--force]    write .claude/inflow.yaml from what the repository holds
+/inflow check             validate it
+/inflow status            the board, and the run as text
+/inflow resume            continue a run after a restart
+/inflow resolve <bead> retry [guidance] | goto <stage> [guidance] | block [reason]
+/inflow drop <bead> [--dependents=drop|detach] [reason]
+/inflow stop <bead>       stop an active bead and escalate it
+/inflow cancel            discard a previewed run
+/inflow sync-labels       retry failed tracker label writes
 ```
 
-### Schema
+## bd: shipped with the plugin
 
-Top level:
+The person never installs `bd`. inflow pins one version, **1.3.4**, with the SHA-256 of each release archive committed
+in `cli/src/bd/pins.ts`:
 
-| Key | Required | Notes |
+| Platform | Archive | Size |
 |---|---|---|
-| `version` | yes | `1`. |
-| `defaults` | no | `model`, `effort`, `max_parallel`, `stage_timeout`, `max_visits`. Defaults: `sonnet`, `medium`, `3`, `30m`, `5`. |
-| `tracker.provider` | no | `auto` reads the `origin` remote. |
-| `tracker.labels.in_progress` | yes | Label added when a ticket starts. |
-| `tracker.labels.done` | yes | Label added when a ticket merges. |
-| `worktree.root` | no | Where worktrees go, relative to the repo root. |
-| `worktree.setup`, `worktree.teardown` | no | Shell commands run in the worktree. |
-| `branch_prefix` | no | Default `inflow`. |
-| `gates` | no | Map of name to command string, or `{ run, timeout }`. |
-| `start` | yes | First stage. |
-| `stages` | yes | Map of stage name to stage definition. |
-| `merge` | no | `required_gates`, `on_gate_fail`, `message`. |
-| `resolve_conflicts` | no | `model`, `effort`, `mission` overrides for the built-in stage. |
+| Linux x64 | `beads_1.3.4_linux_amd64.tar.gz` | 53.4 MB |
+| Linux arm64 | `beads_1.3.4_linux_arm64.tar.gz` | 49.5 MB |
+| macOS x64 | `beads_1.3.4_darwin_amd64.tar.gz` | 53.7 MB |
+| macOS arm64 | `beads_1.3.4_darwin_arm64.tar.gz` | 48.6 MB |
 
-Agent stage keys: `mission` (required), `model`, `effort`, `tools`, `timeout`, `max_visits`, `on_exhausted`, and exactly one of `next` or `outcomes`.
+Bundling was ruled out: four archives are about 200 MB. Claude Code has no install-time hook (`Setup` fires only with
+`--init`/`--init-only`), so the download happens:
 
-Gate stage keys: `gates` (required, list of gate names), `outcomes` with exactly the keys `pass` and `fail`, `max_visits`, `on_exhausted`, `timeout`.
+1. In the background at the first session start after install: the mod's `session.start` hook launches
+   `inflow bd ensure` without waiting for it, so a slow or offline network never delays or breaks the session.
+2. As a backstop at the start of `/inflow:plan` and `/inflow:make`, which wait for it.
 
-`model` accepts `haiku`, `sonnet`, `opus`, `inherit` or a full model ID. `effort` accepts `low`, `medium`, `high`, `xhigh`, `max`. `on_exhausted` names a stage or `escalate`, and defaults to `escalate`.
+`inflow bd ensure` downloads the official release archive for the host's OS and architecture from GitHub with Node's
+`fetch` (no shell, no `curl | sh`), checks its SHA-256 against the pin, extracts only `bd` with `tar`, and renames it into
+`${CLAUDE_PLUGIN_DATA}/bd/1.3.4/bd`. A lock directory makes concurrent sessions download once; the second waits.
+A failure leaves nothing behind except `last-error.json`, and the next call retries. Other platforms get a "not
+supported" message. Nothing is installed system-wide, no PATH or shell profile changes. The data folder survives plugin
+updates. inflow always runs its own copy, never another `bd` on PATH. A download through `fetch` gets no macOS
+quarantine attribute, and the binary is not modified, so its signature stays intact and Gatekeeper does not prompt.
 
-### Mission templates
+beads is MIT-licensed. inflow does not redistribute it; `inflow/THIRD_PARTY.md` names its source and licence.
 
-The mod renders these variables into each mission before spawning the agent:
+## Beads storage
 
-| Variable | Value |
+- The database is beads' default embedded Dolt in `.beads/` at the root of the repository's **main worktree**. `bd`
+  finds it from any linked worktree of the repository, so plan and make sessions in different worktrees share it.
+- Local only. `bd init` would commit its files, edit `.gitignore`, install hooks, write agent files and write
+  `~/.dolt`. inflow runs `bd init` in an empty temporary folder with `--skip-agents --skip-hooks`, moves `.beads/` into
+  place, and adds `.beads/` and `.beads.gate.lock` to `.git/info/exclude`. So nothing is committed, no tracked file
+  changes, `AGENTS.md`/`CLAUDE.md` are untouched and no hooks are installed. Every `bd` call gets `DOLT_ROOT_PATH`
+  inside the plugin data folder, metrics off, non-interactive, and `beads.role` through `GIT_CONFIG_*` variables, so
+  nothing is written to the home folder or git config.
+- If `.beads/` exists and was last opened by a `bd` other than 1.3.4 (its `.local_version`), inflow stops and tells
+  the person, before reading or writing it.
+- **One writer.** Embedded Dolt takes one writer at a time. In make, only the orchestrator writes beads, one call at a
+  time. Stage agents never do: the guardrail refuses `bd` and writes under `.beads/` for them. While a run is active,
+  `inflow plan write` refuses, and the CLI's `bd` passthrough only allows reads.
+
+## The plan model
+
+| Bead field | Holds |
 |---|---|
-| `{{ticket.ref}}`, `{{ticket.title}}`, `{{ticket.url}}` | From the tracker. |
-| `{{ticket_file}}` | Path to `ticket.md`, the fetched description, labels and comments. |
-| `{{handoff_dir}}` | The ticket's directory in the run folder. Stages write notes here for later stages. |
-| `{{branch}}`, `{{worktree}}` | The ticket branch and worktree path. |
-| `{{integration_branch}}` | The integration branch name. |
-| `{{visit}}` | How many times this ticket has entered this stage, starting at 1. |
-| `{{last_failure}}` | Path to the log of the last failed gate or the reason for the last `changes` outcome, empty if none. |
+| epic | One per plan, type `epic`, label `inflow:plan`. Metadata `inflow.approved`, `inflow.approved_hash`. |
+| bead | Type `task`, label `inflow`, child of the epic. One mergeable piece of work: its own branch, gates and merge. |
+| `description` | Scope. |
+| `acceptance_criteria` | Acceptance criteria. |
+| `design` | Implementation plan, step by step. |
+| `notes` | Relevant files, and why each dependency exists. |
+| `external_ref` | The tracker ticket URL, when the bead comes from a ticket. |
+| metadata `inflow` | `model` (`haiku`, `sonnet` or `opus`), `model_reason`, `files`, `deps` (reason per edge), `key`. |
+| `blocks` edge | A true blocker: the dependent can't merge and pass its gates without the other. |
+| `related` edge | Touches the same files or area but doesn't block. Recorded so make expects conflicts, not as an order. |
 
-An unknown variable fails validation.
+A bead holds everything make needs. Make has no plan stage.
 
-### Validation rules
+### Sizing and model
 
-`inflow check` refuses the file if any of these hold:
+A bead is sized so a Sonnet agent can do it alone from the bead's own text. Split only where a piece can merge by
+itself and pass the gates: every bead costs a worktree, gates, a review and a merge. Each bead names the model for its
+implement stage, with a one-line reason: `haiku` for mechanical work the gates fully verify, `sonnet` for the normal
+case, `opus` for work that can't be split sensibly. The graph shows both, and the person can change them before
+approving.
 
-- A stage name is reserved: `merge`, `resolve_conflicts`, `escalate`, `blocked`, `dropped`, `merged`.
-- An outcome is named `escalate`. Every agent stage gets that outcome automatically.
-- `start` or any `next`, outcome target or `on_exhausted` names a stage that doesn't exist and isn't reserved.
-- A stage has both or neither of `next` and `outcomes`.
-- A gate stage's outcomes aren't exactly `pass` and `fail`.
-- A stage or `merge.required_gates` references an undefined gate.
-- Some stage can't reach `merge`.
-- `model`, `effort` or a duration is invalid.
-- The two labels are empty or identical.
+## /inflow:plan
 
-## Run lifecycle
+Mostly skill instructions. The CLI does the parts that must be exact: reading tickets, writing tickets, writing the
+graph in one step, approval.
+
+1. **Orient.** `inflow plan context` installs `bd` if needed and reports existing open plans, their beads and which
+   tickets they cover, and the tracker (if `origin` has one).
+2. **Read the input and the code first.** Tickets through `inflow tracker read`: description, comments, state, native
+   "blocked by" links, `Blocked by:` lines, and the state of every ticket they point at. Then the code.
+3. **Shape.** List the gaps and ambiguities. Ask the person only what the code and tickets can't answer, one decision
+   at a time, each with a recommended answer.
+4. **Investigate dependencies**, not just copy them: tracker links and "blocked by"/"depends on" text, plus what the
+   code shows (shared schema, API or files, data-write ordering, generated files, a registration or migration another
+   piece needs first). Record why each edge exists. Separate true blockers from "touches the same files". Check for
+   cycles, referenced tickets missing from the input, and tickets already closed. A registration a data change needs
+   goes before that data change even if the tickets list it last.
+5. **Tickets.**
+   - Idea input: offer one ticket for the whole plan, several tickets, or none, with a recommendation. Create tickets
+     (`inflow tracker create`) only after the person picks and has seen the drafts. Beads link to them.
+   - Ticket input with gaps: show the exact proposed change to each ticket and ask permission. Once granted,
+     `inflow tracker update` re-reads the ticket, refuses if it changed since it was read, refuses a body that drops the
+     author's text, writes it and records the update. Requirements settled during shaping go into the ticket;
+     implementation detail can live only in the bead.
+   - **Permission refused for any ticket, or an update that fails: the plan stops.** No beads are written, not even for
+     the other tickets, and an existing plan stays as it was. The skill lists the gaps per ticket, says which tickets
+     were and weren't updated, and tells the person to update the tickets and run `/inflow:plan` again with the same
+     references. There is no "carry on anyway".
+   - Tickets with no gaps need no update and no question.
+6. **Write the graph in one step.** `inflow plan write --file plan.json` validates everything before it writes anything:
+   every bead complete, model valid, edges known, no cycle, no bead for a closed ticket, and for each ticket marked as
+   shaped, an update recorded by `inflow tracker update` whose text is still the ticket's text. Refused tickets, or a
+   shaped ticket with no recorded update, refuse the whole write. Then it writes: new beads and their edges in one
+   `bd create --graph` call, then updates to existing beads.
+7. **Approve.** `inflow plan show` prints the graph: beads in dependency order, each edge with its reason, model and
+   reason, ticket links. The skill asks for approval and runs `inflow plan approve` only on a yes. Approval stores a
+   hash of the graph. Any later write resets approval, and make refuses a plan whose graph no longer matches the hash.
+
+### Re-planning
+
+- Running plan again on tickets an open plan already covers updates that plan (`plan.json` names its epic). A write
+  with no epic that covers tickets an open plan has is refused, and so is a new bead with the same ticket and title as
+  an existing one, so nothing is duplicated.
+- Adding a ticket to an existing plan is the same write with more beads.
+- Beads a run has started or finished (`in_progress` or `closed`) are never rewritten: the write keeps them as they
+  are and says so. Open beads left out of the new plan are deleted.
+
+## /inflow:make
+
+The skill calls the `preview_run` tool. The mod runs `inflow make preflight`; any problem stops it with a message and
+changes nothing.
 
 ### Preflight
 
-A script runs these checks before anything starts. Any failure stops the run with a message.
+1. `bd` is installed (downloaded now if not), the beads database exists and was made by the pinned version.
+   Otherwise: run `/inflow:plan` (or, for a database from another `bd`, the message says what was found).
+2. An approved plan with open work exists: an `inflow:plan` epic, approved, hash matching, with open beads. With
+   several, the person names one. Unapproved: run `/inflow:plan` to review and approve it.
+3. `.claude/inflow.yaml` is valid. The checkout is on a branch, clean, with no unfinished merge.
+4. No run is active in the repository (a marker in the git common directory, so linked worktrees see it too).
+5. Tracker checks only if some bead has a ticket: the CLI is signed in and both labels exist. A plan with no tickets
+   never touches a tracker.
+6. Blockers outside the plan must be closed. Beads dropped in an earlier run, and their dependents, are left out and
+   listed; re-plan to include them.
 
-1. `inflow check` passes.
-2. The session's folder is a git repo, on a branch, with a clean working tree. Record the folder, branch and head commit.
-3. The tracker provider resolves and its CLI (`glab` or `gh`) is authenticated.
-4. Both configured labels exist in the project. The mod doesn't create labels.
-5. Every ticket ID resolves to an open issue in the `origin` project.
-6. The dependency graph is valid. See the next section.
-7. No other run is active in this repo.
+### Run
 
-The mod then opens the board pane in its preview state, showing the graph and the tickets that can start, with Start and Cancel buttons. The mod writes no labels and creates no branches or worktrees until the person presses Start. `/inflow run --yes` skips the preview.
-
-### Dependency graph
-
-The tracker script builds one graph from three sources:
-
-1. Native blocking links. GitHub's "blocked by" relationships, and GitLab's "is blocked by" links where the tier has them. If the API returns nothing or the feature is unavailable, this source is empty.
-2. A line in the issue description that starts with `Blocked by:`, case-insensitive. It lists references separated by commas: `#12`, `group/repo#12` or full issue URLs. Only the description is read, not comments.
-3. `--after A:B` flags on the run command, meaning A waits for B.
-
-Validation:
-
-| Case | Result |
+| Term | Meaning |
 |---|---|
-| Cycle | Refuse and print the cycle. |
-| Dependency on a closed issue | Treated as satisfied. |
-| Dependency on an open issue outside the batch | Refuse. Offer to add it to the batch or ignore the edge for this run. |
+| Run | One go at an approved plan. State in `.claude/inflow-runs/<run-id>/state.json`. |
+| Integration point | The folder and branch of the session that started the run. |
+| Bead branch | `<branch_prefix>/<run-id>/<bead-id>`, cut from the integration head when the bead starts. |
+| Stage | An agent stage (a subagent) or a gate stage (shell commands), from `inflow.yaml`. |
+| Built-in stages | `merge` and `resolve_conflicts`. |
+| States | `waiting`, `active`, `escalated`, `blocked`, `merging`, `merged`, `dropped`. |
 
-### Scheduling
+- A bead waits until every bead it depends on (`blocks`) has merged. At most `max_parallel` are active.
+- Starting a bead: write `bead.md` (scope, acceptance criteria, plan, files, ticket link) into the run folder, claim it
+  in beads (`in_progress`), add the tracker's in-progress label if it has a ticket, create its branch and worktree, run
+  `worktree.setup`, enter the `start` stage.
+- Stages, gates, visit limits, timeouts, escalation and its decisions, the merge procedure (gates on the exact tree
+  being merged, one merge at a time, `--no-ff`, tree check after), conflict handling and the guardrails are as before.
+- Merged: close the bead with the merge commit. When every bead of a ticket is closed, the ticket gets the done label.
+  When the run completes, the epic closes if all its beads are closed.
+- Dropped: the bead goes back to `open` with label `inflow:dropped` and a note, and its branch is kept. Because it isn't
+  closed, it keeps blocking its dependents in beads. `--dependents=detach` removes the edges in beads too, with a note.
+  The in-progress label comes off its ticket unless another bead of that ticket is in progress.
 
-- A ticket is `waiting` until all its dependencies are `merged`.
-- At most `max_parallel` tickets are `active` at once. Waiting tickets start in the order given on the command line.
-- `merging` tickets don't count toward `max_parallel`.
+### Mission variables
 
-### Starting a ticket
+`{{bead.id}}`, `{{bead.title}}`, `{{bead.url}}` (ticket link, may be empty), `{{bead_file}}`, `{{handoff_dir}}`,
+`{{branch}}`, `{{worktree}}`, `{{integration_branch}}`, `{{visit}}`, `{{last_failure}}`. Merge messages take
+`{{bead.id}}`, `{{bead.title}}`, `{{bead.url}}`, `{{branch}}`, `{{integration_branch}}`.
 
-1. Add the `in_progress` label.
-2. Create the ticket branch from the integration branch's current head and add a worktree for it.
-3. Run `worktree.setup` if set. If it fails, the ticket goes to `escalated`.
-4. Enter the `start` stage.
+### Implementer model
 
-### Agent stages
+The bead's model applies only to the stage named `implement`. Precedence there: `stages.implement.model` if the file
+sets it (any value, `inherit` included), then the bead's model, then `defaults.model`. Every other stage follows
+`inflow.yaml`. A config with no `implement` stage gets a `check` warning that bead models won't be used. The template
+leaves `stages.implement.model` unset.
 
-At session start, and again whenever the YAML changes, the mod registers one agent type per agent stage, named `inflow:<stage>`, with the stage's model, effort and tools. For each visit the mod spawns that agent type with the worktree as its working folder and the rendered mission as its prompt.
+**Step-up.** When the bead's model is in use, two failed attempts on one model (gates failed, or review asked for
+changes, sending the bead back to implement) move the next implement attempt to the next model up: haiku, sonnet, opus.
+A timeout, a crashed agent or a person's retry is not a failed attempt. A model set in `inflow.yaml` never changes. The
+current model is in run state, so resume keeps it, and the board shows step-ups. The template's `max_visits: 6` lets a
+haiku bead get two attempts on each model before it escalates.
 
-The agent ends by calling the `mcp__inflow__report` tool:
-
-```json
-{ "outcome": "approve", "summary": "One paragraph for the board and later stages." }
-```
-
-`outcome` must be one of the stage's outcome keys or `escalate`. A stage with `next` accepts `done` or `escalate`. The mod writes the summary to the handoff directory. If the agent ends without calling the tool, or with an invalid outcome, the mod resumes it once with a reminder. A second miss escalates the ticket.
-
-Only workflow agents are offered `mcp__inflow__report`.
-
-### Gate stages
-
-The mod runs each listed gate in the worktree, in order, stopping at the first failure. Each pass writes a gate record keyed by the worktree's tree hash. Output goes to `<handoff_dir>/gates/<gate>-<visit>.log`. All pass routes to `pass`. Any failure routes to `fail` and sets `{{last_failure}}`.
-
-### Visit limits and timeouts
-
-Each entry into a stage increments that stage's visit count for the ticket. Entering a stage past its `max_visits` routes to `on_exhausted` instead. A stage that runs past its timeout is stopped and escalated.
-
-### Escalation
-
-An agent can return `escalate` with a reason in its summary. Timeouts, setup failures, missing reports and exhausted visits escalate too. When a ticket escalates:
-
-1. Its state becomes `escalated`. Other tickets keep running.
-2. The mod adds a message to the main conversation with the ticket, stage, reason and handoff directory.
-3. The main conversation resolves it with the `mcp__inflow__resolve` tool, which only the main conversation is offered. The person can resolve it instead from the board pane or with `/inflow resolve`. All three use the same decisions:
-
-| Decision | Effect |
-|---|---|
-| `retry` | Re-enter the same stage, with optional guidance appended to the mission. |
-| `goto <stage>` | Enter the named stage. |
-| `block` | State becomes `blocked`. The run can't finish until the person resolves or drops it. |
-| `drop` | Same as `/inflow drop`. |
-| `ask_user` | Leaves it escalated, asks the person and sends a push notification. Not offered in the pane, since the person is already the one acting. |
-
-The first decision recorded wins. A later one for the same escalation, from any source, gets "already resolved by <source>" and changes nothing.
-
-### Merge
-
-`merge` is a built-in stage. A merge queue processes one ticket at a time, holding a lock for the whole procedure.
-
-1. In the ticket worktree, merge the integration branch's current head into the ticket branch.
-   - On conflict, leave the conflicted state in the worktree, release the lock, and send the ticket to `resolve_conflicts`. That stage commits the resolution and returns to `merge`.
-2. Take the tree hash T of the ticket branch head.
-3. For each required gate, look for a gate record on T. Run any gate that has none. On any failure, release the lock and route to `merge.on_gate_fail` with `{{last_failure}}` set.
-4. In the integration checkout, confirm the branch head still matches the commit merged in step 1 and the tree is clean. If the head moved, go back to step 1.
-5. Run `git merge --no-ff <ticket branch>` with the configured message.
-6. Confirm the merge commit's tree equals T. Because the ticket branch already contains the integration head, it must. If it doesn't, reset the integration branch to its previous head and escalate.
-7. Remove the `in_progress` label and add `done`.
-8. Run `worktree.teardown` if set, remove the worktree, and delete the ticket branch with `git branch -d`.
-9. Mark the ticket `merged`, release the lock and start any tickets that were waiting on it.
-
-Gate records use the tree hash, not the commit hash, so the merge commit in step 5 matches the content the gates ran on.
-
-### Dropping a ticket
-
-`/inflow drop <ticket>`, or `drop` from `mcp__inflow__resolve`.
-
-- If other tickets in the run depend on it, the command needs `--dependents=drop` to drop them too, or `--dependents=detach` to remove the edges so they continue. Without either it refuses and lists the dependents.
-- The mod stops any running agent for the ticket, runs teardown, and removes the worktree. It keeps the branch so no work is lost.
-- It removes the `in_progress` label if it was added.
-- The ticket becomes `dropped`. The run records who dropped it and why.
-
-### Completion
-
-The run is complete when every ticket is `merged` or `dropped`. The mod then posts a report to the main conversation listing merged tickets with their merge commits, dropped tickets with their kept branches, and any label writes that failed. It unlocks the main checkout and marks the run finished.
+**Stale plan.** The prompt inflow adds to every stage says: if the bead's instructions no longer fit the code, stop and
+escalate with what differs; small differences such as moved lines or renamed files are fine to follow.
 
 ### Resume
 
-Run state lives in `.claude/inflow-runs/<run-id>/state.json`, written after every transition. `/inflow resume` reloads it and reconciles it against git before continuing:
-
-- Each active ticket's worktree and branch must exist.
-- The integration branch head must equal the last recorded merge, or the start commit if nothing merged yet.
-
-Any mismatch stops the resume and lists what differs. Stages that were running when the session ended restart from the beginning of that stage.
+Run state is the authority. On `/inflow resume` the run is reconciled against git as before; then `inflow beads sync`
+sets each bead's status in beads to match the run (claimed for active, escalated and merging; closed for merged; open
+and labelled for dropped), and reports what it corrected. A crash between a merge and the bead's close is repaired this
+way, and the state file is written after every transition, so it is never behind git.
 
 ## Tracker integration
 
-- Provider detection reads the `origin` URL. GitLab hosts, including self-hosted ones such as `git.example.org`, use `glab`. `github.com` uses `gh`. `tracker.provider` overrides detection.
-- The fetch step writes each ticket's title, description, labels and comments to `<run-dir>/<ticket>/ticket.md`. Agents read that file and don't call the tracker.
-- The only writes are the two labels. A failed label write retries three times with backoff. After that the mod records a warning and continues, because the local merge is the source of truth. `/inflow sync-labels` retries failed writes.
+- Provider from the `origin` remote: `github.com` uses `gh`, any other host `glab`. `tracker.provider` overrides it.
+- Plan reads tickets, and with permission updates or creates them. Make writes only the two labels, retried three
+  times; failures are warnings and `/inflow sync-labels` retries them.
+- `tracker` in `inflow.yaml` is optional. Its labels default to `inflow::in-progress` and `inflow::done`.
 
 ## Git guardrails
 
-A `tool.call` hook enforces these for every workflow agent:
+Unchanged, plus: workflow agents may not run `bd` or write under `.beads/`.
 
-- Denied Bash commands: `git push`, `git checkout` or `git switch` to another branch, `git merge`, `git rebase`, `git reset --hard`, `git worktree`, `git branch -D`.
-- Edit, Write and NotebookEdit calls outside the agent's worktree are denied.
+## CLI
 
-While a run is active, the same hook denies Edit, Write and NotebookEdit in the main conversation inside the integration checkout, and denies git commands that change the integration branch. The main conversation can still read files and run read-only commands. Only the merge procedure moves the integration branch.
+Every command prints JSON; exit 0 means it ran, exit 1 `{ ok: false, error }`.
 
-## Board pane
-
-The pane is the main way to watch and steer a run. It opens when `/inflow run` reaches the preview and stays open until the person closes it. `/inflow status` reopens it. It must work on the terminal and desktop surfaces.
-
-### Layout
-
-- A header with the run ID, integration branch, and counts per state.
-- One row per ticket: reference and title, state, current stage, visit count for that stage, waiting-on list for waiting tickets, and the last stage summary.
-- A row expands to show the ticket's stage history, each gate result with its log, and the handoff notes.
-- A merge queue section listing tickets in `merging` order.
-
-### Run actions
-
-| Button | Shown when | Effect |
-|---|---|---|
-| Start | Preview | Starts the run. |
-| Cancel | Preview | Discards the run. Nothing has been written to git or the tracker. |
-| Sync labels | Any label write has failed | Same as `/inflow sync-labels`. |
-| Resume | The pane opens on an interrupted run | Same as `/inflow resume`. |
-
-### Ticket actions
-
-| Button | Shown when | Effect |
-|---|---|---|
-| Retry | `escalated`, `blocked` | Re-enter the current stage. |
-| Retry with guidance | `escalated`, `blocked` | Opens a text field. The text is appended to the stage mission for this visit. |
-| Go to stage | `escalated`, `blocked` | A list of the workflow's stages. Enters the chosen one. |
-| Block | `escalated` | State becomes `blocked`. |
-| Escalate | `active` | Stops the running agent or gate and marks the ticket `escalated` with reason "stopped by person". |
-| Drop | Any state except `merging`, `merged`, `dropped` | Opens a confirmation. If other tickets depend on this one, it asks whether to drop them too or detach them. |
-| Open log | An expanded gate result | Opens that gate's log file. |
-| Open worktree | `active`, `escalated`, `blocked` | Opens the ticket's worktree folder. |
-
-A ticket in `merging` has no actions. The merge either finishes or sends the ticket back to a stage, and the buttons return then.
-
-### One code path
-
-Pane buttons, `/inflow` commands and the `mcp__inflow__resolve` tool all call the same resolver in the mod. Each action is written to `state.json` with its source (`pane`, `command` or `main`) and time, and the stage history in the pane shows who did what.
-
-## Mod components
-
-| Component | Purpose |
+| Command | Used by |
 |---|---|
-| `/inflow check` | Validate the YAML and print problems. |
-| `/inflow run <tickets> [--after A:B] [--ignore-edge A:B] [--yes]` | Preflight and preview. `--yes` starts at once. |
-| `/inflow start` | Start the previewed run, the same as the pane's Start button. |
-| `/inflow status` | Reopen the board pane, and print the board as text. |
-| `/inflow drop <ticket> [--dependents=drop\|detach]` | Drop a ticket. |
-| `/inflow resolve <ticket> <decision>` | Resolve an escalation directly, without going through the model. |
-| `/inflow resume` | Reconcile and continue a run. |
-| `/inflow sync-labels` | Retry failed label writes. |
-| `/inflow stop <ticket>` | Stop an active ticket and escalate it with "stopped by person" (the pane's Escalate button). |
-| `/inflow cancel` | Discard a previewed run (the pane's Cancel button). |
-| `inflow:<stage>` agent types | One per agent stage, plus `inflow:resolve_conflicts`. |
-| `mcp__inflow__report` tool | Offered to workflow agents only. |
-| `mcp__inflow__resolve` tool | Offered to the main conversation only. |
-| `tool.call` hooks | Git guardrails and the main checkout lock. |
-| Board pane | Run preview, ticket board and every run and ticket action. See "Board pane". |
-| Status line | Run ID, counts of active, waiting, merged, escalated tickets. |
-| Notices | Merge, block, escalation and the final report, posted to the main conversation. |
+| `inflow bd ensure` / `inflow bd status` | mod at session start, both skills |
+| `inflow bd -- <read-only bd args>` | plan skill, for reading beads |
+| `inflow plan context \| show \| write \| approve` | plan skill |
+| `inflow tracker detect \| read \| update \| create` | plan skill |
+| `inflow make preflight \| start \| finish` | mod |
+| `inflow beads fetch \| claim \| close \| drop \| detach \| sync` | mod |
+| `inflow tracker label` | mod |
+| `inflow git start \| gate \| merge \| cleanup \| reconcile` | mod |
+| `inflow init`, `inflow check` | `/inflow init`, `/inflow check` |
 
-## Scripts
+## Platforms and tests
 
-The mod calls one CLI, `inflow`, for everything deterministic. Each command reads arguments, prints JSON on stdout and exits non-zero on failure, so it can be tested without the mod.
+Linux and macOS, x64 and arm64. Code uses Node rather than shell tools; the only external programs are `git`, `tar`,
+`gh`/`glab` and `bd`. Paths are compared after `realpath`, since `/tmp` and `/var` are symlinks on macOS.
 
-| Command | Does |
-|---|---|
-| `inflow check` | Parse and validate the YAML. Print the normalized config and gitignore warnings. |
-| `inflow preflight --tickets 12,15 [--after A:B] [--ignore-edge A:B]` | Run the preflight checks, including the graph. |
-| `inflow tracker detect` | Print provider, host and project. |
-| `inflow tracker graph --tickets ... [--after A:B] [--ignore-edge A:B]` | Print the graph or its problems. |
-| `inflow tracker fetch --run-id ID --ticket 12` | Write `ticket.md` and `ticket.json`. |
-| `inflow tracker label --ticket 12 --event start\|merged\|dropped` | Write the labels for that event, with retries. |
-| `inflow git start --run-id ID --ticket 12 --integration-branch B` | Create branch and worktree, run setup. |
-| `inflow git gate --run-id ID --ticket 12 --gates a,b [--reuse]` | Run gates, write records and logs. |
-| `inflow git merge --run-id ID --ticket 12 --integration-branch B` | Run the merge procedure. Print `merged`, `conflict` or `gate_failed` with details. Labels and cleanup are separate calls. |
-| `inflow git cleanup --run-id ID --ticket 12 --integration-branch B [--keep-branch] [--force]` | Teardown, remove the worktree, delete the merged branch. |
-| `inflow git reconcile --run-id ID` | Compare `state.json` to git for resume. |
-
-Gates ignore untracked files. A gate fails if the worktree has uncommitted changes to tracked files before it runs, or if the gate changes tracked files or HEAD.
-
-Tests run against a throwaway repo and a fake tracker adapter that reads fixtures from a folder, so they never touch GitLab or GitHub.
+- Unit and integration tests (`npm test`): config, the state machine with model routing, guardrails, git operations,
+  the `bd` installer against a local server (fresh install, second start, bad checksum, offline, two at once), plan
+  write validation and the ticket-refusal path.
+- End-to-end with the real pinned `bd` (`npm run test:e2e`): make refused without a plan and with an unapproved plan,
+  a graph of four beads run in dependency order through real git merges, a dropped blocker, resume after a crash, and
+  a run from a linked worktree.
+- Mod tests (`claude plugin test`): commands, tools, board, preview and start.
+- GitHub Actions runs all of them on Linux and macOS runners.
 
 ## Assumptions
 
-- `inflow` needs Node 22.18 or later, which runs its TypeScript directly. Native Claude Code installs don't bundle Node.
-- The engine has no call to stop a subagent. The mod stops an agent it no longer waits for (timeout, drop, retry) by calling the TaskStop tool with the agent's id, best effort. If that fails, the run still ignores the agent's completion.
-- Reloading the mod (editing it in a `--plugin-dir` session) or restarting the session pauses an active run. `/inflow resume` continues it, relaunching any step that was mid-process.
-- Dropping a ticket doesn't force-remove a worktree that has uncommitted changes. The worktree stays and the ticket records a warning, so nothing is lost.
-
-- Subagents run under the session's permission mode, narrowed by each stage's `tools` list. The guardrails apply on top.
-- One run per repository at a time.
-- Batch tickets all belong to the `origin` project. Dependencies may point at other projects, but only to check whether they're closed.
-- Run directories and worktrees live under `.claude/` and should be gitignored. `inflow check` warns if they aren't.
-- The mod is installed at user level. Each project carries its own `inflow.yaml`.
+- Node 22.18 or later. One run per repository at a time. The mod is installed at user level; each project has its own
+  `inflow.yaml`. Subagents run under the session's permission mode, narrowed by each stage's tools.
+- Mod reloads and session restarts pause a run; `/inflow resume` continues it.
 
 ## Open decisions
 
-- Whether a `blocked` label should exist alongside `in_progress` and `done`. Left out of the first version.
-
-## Milestones
-
-1. `inflow` scripts with tests: config validation, tracker adapters and graph, git operations and the merge procedure.
-2. Mod core: commands, agent registration, scheduler, `mcp__inflow__report`, state file, resume.
-3. Escalation and guardrails: `mcp__inflow__resolve`, the `tool.call` hooks, drop with dependents.
-4. Board pane with its actions, and the status line.
-5. Dogfood on a real project with a small batch, then adjust.
+- Whether beads should optionally be committed or synced (a Dolt remote) for teams.
+- Whether a `blocked` tracker label should exist.
