@@ -50,8 +50,9 @@ are `/inflow:plan` and `/inflow:make`. Neither sets `disable-model-invocation`, 
 approval and the go-ahead to start a run still come from the person: a yes relayed by a coordinator counts only when
 it is the person's own answer to that question.
 
-`/inflow:make` is the only way to start a run. It previews the run, and the person starts it from the board's Start
-button or by saying so, which calls the `start_run` tool. Both re-run the preflight. `/inflow run` and `/inflow start`
+`/inflow:make` is the only way to start a run. It previews the run, and the person starts it by
+saying so, which calls the `start_run` tool. Starting re-runs the preflight. `/inflow run` and
+`/inflow start`
 are gone. The `/inflow` command keeps the controls of a run that exists:
 
 ```
@@ -78,22 +79,20 @@ gates and the install step it chose.
 
 ### Board
 
-The board pane groups the run's beads under three headings with counts, in this order:
+The board pane is a read-only list: the first line is `Integration branch: <branch>`, then one line per bead in run
+order, with its state, id and title. The state is always one of three words:
 
-- **In progress**: active and merging beads, plus escalated and blocked ones. Escalated and blocked beads come
-  first, are marked "needs a decision", and show their actions (Retry, Retry with guidance, Go to stage, Block, Drop)
-  without being opened. Each row shows the bead id and title, then its current stage, attempt and model.
-- **Queued**: waiting beads, each saying which beads it waits on, or that it waits for a free slot.
-- **Completed**: merged beads, and dropped ones, marked "dropped" with the branch kept. The heading counts merged
-  beads and gives dropped ones apart: "Completed (3, 1 dropped)".
+- **in progress**: active and merging beads, plus escalated and blocked ones.
+- **queued**: waiting beads.
+- **completed**: merged and dropped beads.
 
-An empty group still shows its heading, with 0. Other beads show their actions only when you open them; opening one
-also shows its full title, worktree link, last failure, handoff notes, history and model step-ups. Titles are
-shortened to the pane width rather than wrapped.
+Each bead has exactly one line, cut to the pane width rather than wrapped. The board draws no buttons, fields,
+links, group headings, counts or second lines. You act through the `/inflow` commands (`/inflow status` shows a
+bead's stage, step-ups, why it waits or is blocked, and its block reason) or by telling the main conversation.
 
-Before a run the board is the preview: every bead is in Queued ("starts now", "waiting on ...", or "waiting for a free
-slot", with its model), with the checkout folder and branch, any warnings, and Start and Cancel. After a run ends the
-final state stays on the board until the next preview replaces it.
+Before a run the board is the preview: the integration branch and every bead as queued. The same first line
+shows during a run (running or paused) and after it ends, and the final state stays on the board until the next
+preview replaces it.
 
 ## bd: shipped with the plugin
 
@@ -300,7 +299,7 @@ leaves `stages.implement.model` unset.
 **Step-up.** When the bead's model is in use, two failed attempts on one model (gates failed, or review asked for
 changes, sending the bead back to implement) move the next implement attempt to the next model up: haiku, sonnet, opus.
 A timeout, a crashed agent or a person's retry is not a failed attempt. A model set in `inflow.yaml` never changes. The
-current model is in run state, so resume keeps it, and the board shows step-ups. The template's `max_visits: 6` lets a
+current model is in run state, so resume keeps it, and `/inflow status` shows step-ups. The template's `max_visits: 6` lets a
 haiku bead get two attempts on each model before it escalates.
 
 **Stale plan.** The prompt inflow adds to every stage says: if the bead's instructions no longer fit the code, stop and

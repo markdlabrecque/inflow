@@ -30,8 +30,7 @@ Plan named by the person (may be empty): $ARGUMENTS
    - Several approved plans: ask which, then call `preview_run` again with its id.
 3. Show the preview: the checkout folder and branch, the beads in dependency order with their models, what starts now, and anything left out (beads
    dropped in an earlier run and what waits on them). Ask whether to start.
-4. Only on a clear yes, call `start_run`. The person can also press Start on the Inflow board. Either way the checks
-   run again.
+4. Only on a clear yes, call `start_run`. The checks run again.
 5. While it runs, beads move through their stages in the background. When the run posts an escalation, decide with
    the `resolve` tool (retry with guidance, goto a stage, block, drop, or ask_user to ask the person). Don't edit
    files or run git commands that change the integration checkout: the guardrails refuse them, and only the run's

@@ -145,7 +145,7 @@ test('make previews the approved plan; start begins the first ready bead with it
   expect(previewed.result).toContain('Checkout: /repo (branch main)')
   expect(previewed.result).not.toContain('/main-checkout')
   expect(previewed.result).toContain('- app-2 Two [sonnet], after app-1 (u2)')
-  expect(previewed.result).toContain('Press Start on the Inflow board')
+  expect(previewed.result).toContain('Tell me to start and I will call start_run')
   expect(h.inflowCalls).toEqual(['make preflight'])
 
   const started = await startRun($)
@@ -393,62 +393,75 @@ const PANE = (surface: 'terminal' | 'desktop') => ({
   props: { title: 'Inflow', isFocused: true, bodyColumns: 100, placement: 'dock', scroll: { offset: 0, bodyRows: 60 }, view: {} },
 }) as const
 
-test('the board previews a run, starts it from a button, and resolves an escalation', async ($: any, on: any) => {
-  const h = engine(on)
+const NO_CONTROLS = ['Button', 'Input', 'Select', 'Link']
+
+const expectNoControls = async (ui: any) => {
+  for (const type of NO_CONTROLS) expect((await ui.findAll({ type })).length).toBe(0)
+}
+
+const rowTexts = async (ui: any) => (await ui.findAll({ type: 'Text' })).map((t: any) => t.text as string)
+
+test('the board previews a run on the terminal and the desktop, every bead queued, no controls', async ($: any, on: any) => {
+  engine(on)
   await $.session.start(start())
   await preview($)
 
   for (const surface of ['terminal', 'desktop'] as const) {
     const ui = await $.ui.mount(PANE(surface))
-    expect((await ui.find({ type: 'Text', text: /Preview: plan app-e1/ }))?.text).toContain('2 bead(s) into main')
-    const where = (await ui.find({ type: 'Text', text: /Checkout:/ }))?.text
-    expect(where).toContain('/repo')
-    expect(where).toContain('branch main')
-    expect(where).not.toContain('/main-checkout')
-    expect(await ui.find({ key: 'cancel' })).toBeDefined()
+    const texts = await rowTexts(ui)
+    expect(texts[0]).toBe('Integration branch: main')
+    expect(texts.filter((t: string) => t.startsWith('queued')).length).toBe(2)
+    expect(texts).toContain('queued       app-1 One')
+    expect(texts).toContain('queued       app-2 Two')
+    expect(texts.some((t: string) => /Preview|Checkout|Queued \(|Start|Cancel/.test(t))).toBe(false)
+    await expectNoControls(ui)
     await ui.unmount()
   }
+})
 
-  const ui = await $.ui.mount(PANE('desktop'))
-  await ui.press({ key: 'start' })
+test('starting, resolving and dropping go through the commands and the chat tools, not the pane', async ($: any, on: any) => {
+  const h = engine(on)
+  await $.session.start(start())
+  await preview($)
+  await startRun($)
   await settle()
   expect(h.inflowCalls).toContain('git start app-1')
   // The stand-in spawn has no agent id, so app-1 escalates.
-  expect((await ui.find({ type: 'Text', text: /^Run \d/ }))?.text).toContain('running')
-  expect(await ui.find({ key: 'retry-app-1' })).toBeDefined()
-  expect(await ui.find({ key: 'block-app-1' })).toBeDefined()
-  expect(await ui.find({ key: 'retry-app-2' })).toBeUndefined()
+  const ui = await $.ui.mount(PANE('desktop'))
+  expect(await rowTexts(ui)).toContain('in progress  app-1 One')
 
-  await ui.press({ key: 'guide-app-1' })
-  await ui.input({ key: 'guidance-app-1', text: 'use the helper' })
+  const resolved = await $.command.run({ command: 'inflow', args: 'resolve app-1 retry use the helper' })
+  expect(resolved.text).not.toContain('No workflow run')
   await settle()
   const st = JSON.parse([...h.files.entries()].find(([k]) => k.endsWith('state.json'))![1])
-  const resolved = st.tickets['app-1'].history.find((x: any) => x.event === 'resolved: retry')
-  expect(resolved.source).toBe('pane')
-  expect(resolved.detail).toBe('use the helper')
+  const entry = st.tickets['app-1'].history.find((x: any) => x.event === 'resolved: retry')
+  expect(entry.source).toBe('command')
+  expect(entry.detail).toBe('use the helper')
 
   // app-1 escalated again (the spawn fails each time); drop it and detach app-2.
-  await ui.press({ key: 'drop-app-1' })
-  expect((await ui.find({ type: 'Text', text: /Drop app-1\?/ }))?.text).toContain('app-2 depends on it')
-  await ui.press({ key: 'dropdetach-app-1' })
+  await $.command.run({ command: 'inflow', args: 'drop app-1 --dependents=detach' })
   await settle()
-  expect(await ui.find({ type: 'Text', text: /dropped from the board; branch kept/ })).toBeDefined()
   expect(h.inflowCalls).toContain('git start app-2')
+  const texts = await rowTexts(ui)
+  expect(texts).toContain('completed    app-1 One')
+  expect(texts).toContain('in progress  app-2 Two')
+  await expectNoControls(ui)
   await ui.unmount()
 })
 
-test('the board offers Resume on a paused run', async ($: any, on: any) => {
+test('the board of a paused run lists its beads and has no Resume button', async ($: any, on: any) => {
   const h = engine(on)
   h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
   h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(savedRun()))
   await $.session.start(start())
   const ui = await $.ui.mount(PANE('terminal'))
-  expect((await ui.find({ type: 'Text', text: /^Run r1/ }))?.text).toContain('paused')
-  await ui.press({ key: 'resume' })
+  expect(await rowTexts(ui)).toEqual(['Integration branch: main', ' ', 'in progress  app-1 One', 'queued       app-2 Two'])
+  await expectNoControls(ui)
+  await $.command.run({ command: 'inflow', args: 'resume' })
   await settle()
   expect(h.inflowCalls).toEqual(['git reconcile', 'beads sync'])
-  expect((await ui.find({ type: 'Text', text: /^Run r1/ }))?.text).toContain('running')
-  expect(await ui.find({ key: 'resume' })).toBeUndefined()
+  expect((await rowTexts(ui))[0]).toBe('Integration branch: main')
+  await expectNoControls(ui)
   await ui.unmount()
 })
 
@@ -469,7 +482,7 @@ function slotRun() {
 
 const NOT_SHOWN = 'The Inflow board is open but not shown yet'
 
-test('a bead waiting for a slot says so in status and on the board pane', async ($: any, on: any) => {
+test('a bead waiting for a slot says so in status and is queued on the board pane', async ($: any, on: any) => {
   const h = engine(on)
   h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
   h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(slotRun()))
@@ -478,7 +491,7 @@ test('a bead waiting for a slot says so in status and on the board pane', async 
   expect(status.text).toContain('- app-2 Two: waiting for a free slot')
   expect(status.text).not.toContain('waiting on')
   const ui = await $.ui.mount(PANE('terminal'))
-  expect(await ui.find({ type: 'Text', text: /^waiting for a free slot$/ })).toBeDefined()
+  expect(await rowTexts(ui)).toContain('queued       app-2 Two')
   await ui.unmount()
 })
 
@@ -502,23 +515,6 @@ test('opening the board at session start for a paused run does not use up the on
   const second = await $.command.run({ command: 'inflow', args: 'status' })
   expect(first.text).toContain(`${NOT_SHOWN} (no screen).`)
   expect(second.text).not.toContain(NOT_SHOWN)
-})
-
-test('retry with guidance opens its field on the terminal too', async ($: any, on: any) => {
-  const h = engine(on)
-  await $.session.start(start())
-  await preview($)
-  await startRun($)
-  await settle()
-  const ui = await $.ui.mount(PANE('terminal'))
-  expect(await ui.find({ key: 'guide-app-1' })).toBeDefined()
-  await ui.press({ key: 'guide-app-1' })
-  expect(await ui.find({ key: 'guidance-app-1' })).toBeDefined()
-  await ui.input({ key: 'guidance-app-1', text: 'negative: throw' })
-  await settle()
-  const st = JSON.parse([...h.files.entries()].find(([k]) => k.endsWith('state.json'))![1])
-  expect(st.tickets['app-1'].history.find((x: any) => x.event === 'resolved: retry')?.detail).toBe('negative: throw')
-  await ui.unmount()
 })
 
 test('init writes the workflow file and says what to review; check points to init when it is missing', async ($: any, on: any) => {
@@ -580,103 +576,61 @@ for (const [name, head, noted] of [['is the gate commit', 'gc1', true], ['is ano
 
 const PANE_AT = (columns: number) => ({ ...PANE('terminal'), props: { ...PANE('terminal').props, bodyColumns: columns } }) as any
 
-const headingTexts = async (ui: any) => {
-  const out: Record<string, boolean> = {}
-  for (const h of ['In progress', 'Queued', 'Completed']) out[h] = !!(await ui.find({ type: 'Text', text: new RegExp(`^${h} \\(`) }))
-  return out
-}
-
-test('the board shows In progress, Queued and Completed with counts, empty groups too', async ($: any, on: any) => {
+test('a bead moves from queued through in progress to completed in one mounted pane', async ($: any, on: any) => {
   const h = engine(on)
   h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
   h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(slotRun()))
   await $.session.start(start())
   const ui = await $.ui.mount(PANE('terminal'))
-  expect(await headingTexts(ui)).toEqual({ 'In progress': true, Queued: true, Completed: true })
-  expect(await ui.find({ type: 'Text', text: /^In progress \(1\)$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^Queued \(1\)$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^Completed \(0\)$/ })).toBeDefined()
-  // The running bead shows stage, attempt and model on line 2, and no buttons until opened.
-  expect(await ui.find({ type: 'Text', text: /^implement · attempt 1 · sonnet$/ })).toBeDefined()
-  expect(await ui.find({ key: 'stop-app-1' })).toBeUndefined()
-  expect(await ui.find({ key: 'drop-app-2' })).toBeUndefined()
-  await ui.press({ key: 'x-app-1' })
-  expect(await ui.find({ key: 'stop-app-1' })).toBeDefined()
-  await ui.press({ key: 'x-app-2' })
-  expect(await ui.find({ key: 'drop-app-2' })).toBeDefined()
-  await ui.unmount()
-})
-
-test('a bead moves from Queued through In progress to Completed in one mounted pane', async ($: any, on: any) => {
-  const h = engine(on)
-  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
-  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(slotRun()))
-  await $.session.start(start())
-  const ui = await $.ui.mount(PANE('terminal'))
-  await ui.press({ key: 'resume' })
+  expect(await rowTexts(ui)).toContain('queued       app-2 Two')
+  await $.command.run({ command: 'inflow', args: 'resume' })
   await settle()
-  expect(await ui.find({ type: 'Text', text: /^Queued \(1\)$/ })).toBeDefined()
+  expect(await rowTexts(ui)).toContain('queued       app-2 Two')
 
-  // app-1 merges; app-2 leaves Queued and, as the stand-in spawn has no agent id, escalates.
+  // app-1 merges; app-2 leaves the queue and, as the stand-in spawn has no agent id, escalates.
   await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'Done.', agentId: 'ag-1' })
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
   await settle()
-  expect(await ui.find({ type: 'Text', text: /^Queued \(0\)$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^Completed \(1\)$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^In progress \(1\)$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^merged as c1$/ })).toBeDefined()
-  expect(await ui.find({ key: 'retry-app-2' })).toBeDefined()
+  let texts = await rowTexts(ui)
+  expect(texts).toContain('completed    app-1 One')
+  expect(texts).toContain('in progress  app-2 Two')
+  expect(texts).not.toContain('queued       app-2 Two')
 
-  // Dropping it moves it to Completed, marked dropped and not counted as merged.
-  await ui.press({ key: 'drop-app-2' })
-  await ui.press({ key: 'dropok-app-2' })
+  await $.command.run({ command: 'inflow', args: 'drop app-2' })
   await settle()
-  expect(await ui.find({ type: 'Text', text: /^In progress \(0\)$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^Completed \(1, 1 dropped\)$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^dropped: dropped from the board; branch kept$/ })).toBeDefined()
+  texts = await rowTexts(ui)
+  expect(texts).toContain('completed    app-2 Two')
+  expect(texts.filter((t: string) => t.startsWith('completed')).length).toBe(2)
+  await expectNoControls(ui)
   await ui.unmount()
 })
 
-test('a bead that needs a decision is listed first with its buttons, a running bead only when opened', async ($: any, on: any) => {
+test('every status is drawn with its state, in run order', async ($: any, on: any) => {
   const h = engine(on)
   const saved = slotRun()
-  saved.tickets['app-2'].status = 'escalated'
-  saved.tickets['app-2'].stage = 'verify'
-  saved.tickets['app-2'].escalation = { reason: 'gates failed three times', stage: 'verify', at: 0 } as any
+  const base = saved.tickets['app-1']
+  const statuses: [string, string][] = [
+    ['active', 'in progress'], ['merging', 'in progress'], ['escalated', 'in progress'], ['blocked', 'in progress'],
+    ['waiting', 'queued'], ['merged', 'completed'], ['dropped', 'completed'],
+  ]
+  saved.order = []
+  saved.tickets = {} as any
+  statuses.forEach(([status], i) => {
+    const id = `app-${i + 1}`
+    saved.order.push(id)
+    saved.tickets[id] = { ...base, iid: id, ref: id, title: `T${i + 1}`, dependsOn: [], status, stage: null, step: null }
+  })
   h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
   h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
   await $.session.start(start())
   const ui = await $.ui.mount(PANE('terminal'))
-  const two = await ui.find({ key: 'x-app-2' })
-  const one = await ui.find({ key: 'x-app-1' })
-  expect(two).toBeDefined()
-  expect(one).toBeDefined()
-  const keys = (await ui.findAll({ type: 'Button' })).map((b: any) => b.key)
-  expect(keys.indexOf('x-app-2') >= 0 && keys.indexOf('x-app-2') < keys.indexOf('x-app-1')).toBe(true)
-  expect(await ui.find({ type: 'Text', text: /^needs a decision · verify · attempt 1 · / })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /gates failed three times/ })).toBeDefined()
-  for (const k of ['retry', 'guide', 'goto', 'block', 'drop']) expect(await ui.find({ key: `${k}-app-2` })).toBeDefined()
-  expect(await ui.find({ key: 'stop-app-1' })).toBeUndefined()
-  expect(await ui.find({ key: 'drop-app-1' })).toBeUndefined()
+  const texts = await rowTexts(ui)
+  expect(texts.slice(2)).toEqual(statuses.map(([, label], i) => `${label.padEnd(11)}  app-${i + 1} T${i + 1}`))
+  await expectNoControls(ui)
   await ui.unmount()
 })
 
-test('the preview puts every bead in Queued, with Start and Cancel', async ($: any, on: any) => {
-  engine(on)
-  await $.session.start(start())
-  await preview($)
-  const ui = await $.ui.mount(PANE('terminal'))
-  expect(await ui.find({ type: 'Text', text: /^In progress \(0\)$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^Queued \(2\)$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^Completed \(0\)$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^starts now · haiku$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^waiting on app-1 · sonnet$/ })).toBeDefined()
-  expect(await ui.find({ key: 'start' })).toBeDefined()
-  expect(await ui.find({ key: 'cancel' })).toBeDefined()
-  await ui.unmount()
-})
-
-test('with 24 beads in a 40-column pane no row label is longer than the pane', async ($: any, on: any) => {
+test('with 24 beads in a 40-column pane each bead has one line no longer than the pane', async ($: any, on: any) => {
   const h = engine(on)
   const saved = slotRun()
   const base = saved.tickets['app-1']
@@ -687,27 +641,20 @@ test('with 24 beads in a 40-column pane no row label is longer than the pane', a
     const id = `app-${i + 1}`
     saved.order.push(id)
     saved.tickets[id] = {
-      ...base, iid: id, ref: id, dependsOn: [], title: `A rather long title for bead number ${i + 1} that cannot fit`,
-      status: statuses[i % 4], stage: i % 4 === 0 ? 'implement' : null, step: null, visits: i % 4 === 0 ? { implement: 1 } : {},
-      mergeCommit: 'abcdef0123456789', dropped: { by: 'pane', reason: 'no longer needed\nbecause of a long\nreason that goes on and on', at: 0 },
+      ...base, iid: id, ref: id, dependsOn: [], title: `A rather long title\nfor bead number ${i + 1} that cannot fit`,
+      status: statuses[i % 4], stage: null, step: null, visits: {},
     }
   }
   h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
   h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
   await $.session.start(start())
   const ui = await $.ui.mount(PANE_AT(40))
-  for (let i = 1; i <= 24; i++) {
-    const label = (await ui.find({ key: `x-app-${i}` }))?.text ?? ''
-    expect(label.length > 0).toBe(true)
-    expect(label.length <= 40).toBe(true)
+  const texts = (await rowTexts(ui)).slice(2)
+  expect(texts.length).toBe(24)
+  for (const t of texts) {
+    expect(t.includes('\n')).toBe(false)
+    expect(t.length <= 40).toBe(true)
   }
-  const droppedRows = await ui.findAll({ type: 'Text', text: /^dropped: / })
-  expect(droppedRows.length).toBe(6)
-  for (const t of droppedRows) {
-    expect(t.text.includes('\n')).toBe(false)
-    expect(t.text.length <= 38).toBe(true)
-  }
-  expect(await ui.find({ type: 'Text', text: /^Completed \(6, 6 dropped\)$/ })).toBeDefined()
   await ui.unmount()
 })
 
@@ -720,46 +667,46 @@ test('after the run ends the board keeps its final state until the next preview'
   h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
   await $.session.start(start())
   const ui = await $.ui.mount(PANE('terminal'))
-  await ui.press({ key: 'resume' })
+  await $.command.run({ command: 'inflow', args: 'resume' })
   await settle()
   await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'Done.', agentId: 'ag-1' })
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
   await settle()
   expect(JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!).status).toBe('complete')
 
-  // The finished run stays on the board, every bead in Completed.
-  expect(await ui.find({ type: 'Text', text: /^Run r1 into main: complete$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^In progress \(0\)$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^Queued \(0\)$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^Completed \(2\)$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^merged as c1$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^No workflow run/ })).toBeUndefined()
+  // The finished run stays on the board, every bead completed.
+  let texts = await rowTexts(ui)
+  expect(texts[0]).toBe('Integration branch: main')
+  expect(texts.slice(2)).toEqual(['completed    app-1 One', 'completed    app-2 Two'])
+  expect(texts.some((t: string) => /^No workflow run/.test(t))).toBe(false)
+  await expectNoControls(ui)
 
   // The next preview replaces it.
   await preview($)
   await settle()
-  expect(await ui.find({ type: 'Text', text: /^Run r1 into main/ })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: /^Preview: plan app-e1, 2 bead\(s\) into main$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^Queued \(2\)$/ })).toBeDefined()
-  expect(await ui.find({ key: 'start' })).toBeDefined()
+  texts = await rowTexts(ui)
+  expect(texts.slice(2)).toEqual(['queued       app-1 One', 'queued       app-2 Two'])
+  await expectNoControls(ui)
   await ui.unmount()
 })
 
-test('a blocked bead shows blocked and its reason, not a stage', async ($: any, on: any) => {
+test('/inflow status shows a blocked bead\'s reason when one was given', async ($: any, on: any) => {
   const h = engine(on)
   const saved = slotRun()
   const t = saved.tickets['app-2']
   t.status = 'blocked'
   t.stage = null
   t.escalation = null
-  t.history = [...(t.history ?? []), { at: 0, source: 'pane', event: 'blocked', detail: 'waiting on a vendor' }]
+  t.history = [...(t.history ?? []), { at: 0, source: 'command', event: 'blocked', detail: 'waiting on a vendor' }]
+  saved.tickets['app-1'].status = 'blocked'
+  saved.tickets['app-1'].history = []
   h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
   h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
   await $.session.start(start())
+  const status = (await $.command.run({ command: 'inflow', args: 'status' })).text
+  expect(status).toContain('blocked (waiting on a vendor) until you retry, send it to a stage or drop it')
+  expect(status).toContain('- app-1 One: blocked until you retry, send it to a stage or drop it')
   const ui = await $.ui.mount(PANE('terminal'))
-  expect(await ui.find({ type: 'Text', text: /^needs a decision · blocked$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /^blocked: waiting on a vendor$/ })).toBeDefined()
-  expect(await ui.find({ type: 'Text', text: /starting|blocked at start/ })).toBeUndefined()
-  expect(await ui.find({ key: 'retry-app-2' })).toBeDefined()
+  expect(await rowTexts(ui)).toContain('in progress  app-2 Two')
   await ui.unmount()
 })

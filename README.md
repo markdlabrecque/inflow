@@ -26,7 +26,7 @@ data folder the first time it starts; you don't install beads yourself.
 ```
 /inflow init                 # write .claude/inflow.yaml from what the repository holds, then commit it
 /inflow:plan 12 15 19        # or: /inflow:plan <an idea to shape>
-/inflow:make                 # preview the approved plan, then Start
+/inflow:make                 # preview the approved plan, then start when you say so
 ```
 
 Details are in [inflow/README.md](inflow/README.md), and the design is in [docs/PRD-inflow.md](docs/PRD-inflow.md).

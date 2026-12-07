@@ -112,7 +112,7 @@ function ticket(s: RunState, iid: string): Ticket {
 
 /**
  * What a waiting bead waits for: the unmerged beads it depends on, or, when none are left, a slot
- * (the run's maxParallel limit). Shown the same way by the text status, run_status and the board pane.
+ * (the run's maxParallel limit). Shown the same way by the text status and run_status.
  */
 export function waitingFor(s: RunState, t: Ticket): string {
   const on = t.dependsOn.filter((d) => s.tickets[d]?.status !== 'merged');
@@ -572,7 +572,7 @@ export function onDropped(s: RunState, iid: string, warnings: string[], now: num
   log(t, now, 'scheduler', 'cleaned up', { detail: warnings.join('; ') || undefined });
 }
 
-/** A person stops an active ticket from the pane: its agent or gate is abandoned and it escalates. */
+/** A person stops an active ticket: its agent or gate is abandoned and it escalates. */
 export function stopByPerson(s: RunState, iid: string, now: number, source: Source): Outcome {
   const t = s.tickets[iid];
   if (!t) return { ok: false, message: `${iid} is not in this run.` };
