@@ -16,6 +16,7 @@ import { describeGraphProblem, preflight } from '../src/preflight.ts';
 import { reconcile } from '../src/reconcile.ts';
 import { describeTracker, makeTracker } from '../src/tracker/index.ts';
 import { cleanupTicket, startTicket } from '../src/worktree.ts';
+import { bdEnsure, bdPassthrough, bdStatus } from '../src/bd/commands.ts';
 
 const USAGE = `inflow: deterministic steps for the Claude Code ticket workflow. Every command prints JSON.
 
@@ -70,7 +71,37 @@ function findRepo(dir: string): string {
   }
 }
 
-async function main(argv: string[]): Promise<{ code: number; out: unknown }> {
+/** `inflow bd ...`: handled before parseArgs, because the passthrough forwards bd's own flags. */
+async function bdCommand(argv: string[]): Promise<{ code: number; out: unknown; raw?: boolean }> {
+  const [, sub, ...rest] = argv;
+  let repoArg: string | undefined;
+  const i = rest.indexOf('--repo');
+  if (sub !== '--' && i >= 0) repoArg = rest[i + 1];
+  const tryRepo = (dir: string) => {
+    try {
+      return findRepo(dir);
+    } catch {
+      return null;
+    }
+  };
+  switch (sub) {
+    case 'ensure':
+      return { code: 0, out: await bdEnsure() };
+    case 'status':
+      return { code: 0, out: bdStatus(tryRepo(repoArg ?? process.cwd())) };
+    case '--': {
+      // inflow bd -- <args> [--repo is not accepted here: run from inside the repository]
+      const r = bdPassthrough(findRepo(process.env.INFLOW_REPO ?? process.cwd()), rest);
+      process.stderr.write(r.stderr);
+      return { code: r.code, out: r.stdout, raw: true };
+    }
+    default:
+      throw new InflowError('bad_argument', 'usage: inflow bd ensure | inflow bd status | inflow bd -- <read-only bd command>');
+  }
+}
+
+async function main(argv: string[]): Promise<{ code: number; out: unknown; raw?: boolean }> {
+  if (argv[0] === 'bd') return bdCommand(argv);
   const { values, positionals } = parseArgs({ args: argv, options: OPTIONS, allowPositionals: true });
   const [group, sub] = positionals;
   if (values.help || !group) return { code: values.help ? 0 : 1, out: USAGE };
@@ -198,8 +229,9 @@ async function main(argv: string[]): Promise<{ code: number; out: unknown }> {
 }
 
 try {
-  const { code, out } = await main(process.argv.slice(2));
-  process.stdout.write(typeof out === 'string' ? `${out}\n` : `${JSON.stringify(out, null, 2)}\n`);
+  const { code, out, raw } = await main(process.argv.slice(2));
+  if (raw) process.stdout.write(String(out));
+  else process.stdout.write(typeof out === 'string' ? `${out}\n` : `${JSON.stringify(out, null, 2)}\n`);
   process.exitCode = code;
 } catch (e) {
   const error =
