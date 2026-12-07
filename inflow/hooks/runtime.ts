@@ -138,13 +138,14 @@ export function board(s: RunState): string {
   for (const iid of s.order) {
     const t = s.tickets[iid]!;
     let where = '';
-    if (t.status === 'waiting') where = `on ${t.dependsOn.filter((d) => s.tickets[d]?.status !== 'merged').join(', ')}`;
-    else if (t.status === 'escalated') where = `at ${t.escalation?.stage ?? 'start'}: ${t.escalation?.reason ?? ''}`;
-    else if (t.status === 'merged') where = `as ${t.mergeCommit?.slice(0, 10) ?? ''}`;
-    else if (t.status === 'dropped') where = `(${t.dropped?.reason ?? ''}; branch kept)`;
-    else if (t.status === 'blocked') where = 'until you retry, send it to a stage or drop it';
-    else if (t.stage) where = `in ${t.stage}${t.visits[t.stage] ? ` (visit ${t.visits[t.stage]})` : ''}`;
-    lines.push(`- ${t.ref} ${t.title}: ${t.status}${where ? ` ${where}` : ''}`);
+    if (t.status === 'waiting') where = m.waitingFor(s, t);
+    else if (t.status === 'escalated') where = `${t.status} at ${t.escalation?.stage ?? 'start'}: ${t.escalation?.reason ?? ''}`;
+    else if (t.status === 'merged') where = `${t.status} as ${t.mergeCommit?.slice(0, 10) ?? ''}`;
+    else if (t.status === 'dropped') where = `${t.status} (${t.dropped?.reason ?? ''}; branch kept)`;
+    else if (t.status === 'blocked') where = `${t.status} until you retry, send it to a stage or drop it`;
+    else if (t.stage) where = `${t.status} in ${t.stage}${t.visits[t.stage] ? ` (visit ${t.visits[t.stage]})` : ''}`;
+    else where = t.status;
+    lines.push(`- ${t.ref} ${t.title}: ${where}`);
     if (t.model) {
       const ups = t.model.stepUps.map((u) => `${u.from} to ${u.to}`).join(', ');
       lines.push(`  implement model: ${t.model.current}${ups ? ` (stepped up ${ups})` : ''}`);

@@ -11,14 +11,25 @@ export async function bump($: Engine): Promise<void> {
   $.ui.invalidate('ui.render');
 }
 
+/** Whether this session already told the person the board is open but not shown. */
+let noted = false;
+
+/** Start a new session's count of the "not shown" note. */
+export function resetBoardNote(): void {
+  noted = false;
+}
+
 /**
  * Open (or bring back) the board pane. Returns a line for the reply when the surface doesn't draw
- * it now: a pane nobody asked for directly waits for a wide enough terminal (144 columns).
+ * it now: a pane nobody asked for directly waits for a wide enough terminal (144 columns). The line
+ * is given once per session, across replies. A silent open (no reply to show it in) keeps that once.
  */
-export async function openBoard($: Engine): Promise<string> {
+export async function openBoard($: Engine, opts: { silent?: boolean } = {}): Promise<string> {
   try {
     const r = await $.ui.open({ id: PANE, title: 'Inflow' });
     if (r.isPlaced) return '';
+    if (opts.silent || noted) return '';
+    noted = true;
     return `The Inflow board is open but not shown yet (${(r as { reason?: string }).reason ?? 'no room'}). Run /inflow-status to show it.`;
   } catch {
     // No surface to draw a pane (headless, or a host without panes): the commands still work.
