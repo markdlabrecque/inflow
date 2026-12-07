@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { parse } from 'yaml';
 import { validateConfig } from '../cli/src/config.ts';
 import * as m from '../hooks/core/machine.ts';
-import { AGENT_SYSTEM_PROMPT, agentPrompt, beadGates } from '../hooks/core/prompt.ts';
+import { AGENT_SYSTEM_PROMPT, agentPrompt, beadGates, gateLines } from '../hooks/core/prompt.ts';
 import { newTicket, type RunState } from '../hooks/core/state.ts';
 
 const YAML = `version: 1
@@ -234,7 +234,7 @@ test('a stage after a passed gate stage is told which gates passed and on which 
   m.onGatesFinished(s, '1', { status: 'pass', commit: 'abc123' }, 0);
   const t = s.tickets['1']!;
   assert.deepEqual(t.gatesPassed, { gates: ['test'], commit: 'abc123' });
-  const p = agentPrompt({ s, t, stage: 'review', visit: 1, outcomes: ['approve', 'changes'], handoffFiles: [], nudge: false });
+  const p = agentPrompt({ s, t, stage: 'review', visit: 1, outcomes: ['approve', 'changes'], handoffFiles: [], nudge: false, head: 'abc123' });
   assert.match(p, /already passed on commit abc123/);
   assert.match(p, /Do not rerun them without a specific reason/);
   assert.match(p, /- test: true/);
@@ -242,9 +242,9 @@ test('a stage after a passed gate stage is told which gates passed and on which 
   assert.doesNotMatch(impl, /already passed/);
   // Survives a resume (state.json round trip), and old state without the field is treated as absent.
   const back = JSON.parse(JSON.stringify(s)) as RunState;
-  assert.match(agentPrompt({ s: back, t: back.tickets['1']!, stage: 'review', visit: 1, outcomes: ['approve'], handoffFiles: [], nudge: false }), /commit abc123/);
+  assert.match(agentPrompt({ s: back, t: back.tickets['1']!, stage: 'review', visit: 1, outcomes: ['approve'], handoffFiles: [], nudge: false, head: 'abc123' }), /commit abc123/);
   delete back.tickets['1']!.gatesPassed;
-  assert.doesNotMatch(agentPrompt({ s: back, t: back.tickets['1']!, stage: 'review', visit: 1, outcomes: ['approve'], handoffFiles: [], nudge: false }), /already passed/);
+  assert.doesNotMatch(agentPrompt({ s: back, t: back.tickets['1']!, stage: 'review', visit: 1, outcomes: ['approve'], handoffFiles: [], nudge: false, head: 'abc123' }), /already passed/);
   // Changes requested: back to implement, the note is gone.
   report(s, '1', 'a2', 'changes');
   assert.equal(t.gatesPassed, null);
@@ -316,4 +316,28 @@ test('implement prompt lists the gates; none means no section', () => {
   s.config.merge.requiredGates = [];
   (s.config.stages.verify as { gates: string[] }).gates = [];
   assert.doesNotMatch(agentPrompt(args), /Gates this bead/);
+});
+
+test('the passed-gates note shows only when the worktree HEAD is the gate commit', () => {
+  const s = run({ '1': [] });
+  const t = s.tickets['1']!;
+  t.gatesPassed = { gates: ['test'], commit: 'abc123' };
+  const args = { s, t, stage: 'review', visit: 1, outcomes: ['approve'], handoffFiles: [], nudge: false };
+  assert.match(agentPrompt({ ...args, head: 'abc123' }), /already passed on commit abc123/);
+  assert.doesNotMatch(agentPrompt({ ...args, head: 'def456' }), /already passed/);
+  assert.doesNotMatch(agentPrompt({ ...args, head: null }), /already passed/);
+  assert.doesNotMatch(agentPrompt(args), /already passed/);
+});
+
+test('a multi-line gate command is an indented block in both lists', () => {
+  assert.deepEqual(gateLines('lint', 'npm run lint\n'), ['- lint: npm run lint']);
+  assert.deepEqual(gateLines('build', 'cd app\nif x; then\n  make\nfi\n\n'), ['- build:', '    cd app', '    if x; then', '      make', '    fi']);
+  const s = run({ '1': [] });
+  const t = s.tickets['1']!;
+  s.config.gates.test!.run = 'cd app\nnpm test\n';
+  const block = '- test:\n    cd app\n    npm test';
+  assert.ok(agentPrompt({ s, t, stage: 'implement', visit: 1, outcomes: ['done'], handoffFiles: [], nudge: false }).includes(block));
+  t.gatesPassed = { gates: ['test', 'gone'], commit: 'abc123' };
+  const p = agentPrompt({ s, t, stage: 'review', visit: 1, outcomes: ['approve'], handoffFiles: [], nudge: false, head: 'abc123' });
+  assert.ok(p.includes(`${block}\n- gone`));
 });

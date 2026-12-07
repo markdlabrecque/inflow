@@ -53,6 +53,8 @@ type Harness = {
   spawned: { prompt: string; cwd: string; subagentType: string; model?: string }[]
   registeredAgents: any[]
   notices: string[]
+  /** What `git rev-parse HEAD` answers in a worktree; undefined keeps the default answer. */
+  head?: string
 }
 
 /** Stand-ins for everything beneath the mod. inflow answers come from `answers`, keyed by command. */
@@ -96,7 +98,7 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
     h.spawned.push({ prompt: e.prompt, cwd: e.cwd, subagentType: e.subagentType ?? e.subagent_type, model: e.model })
     return { model: 'opus' }
   })
-  on('process.run', (_: unknown, e: any) => ({ value: { exitCode: 0, stdout: e.argv[0] === 'git' ? '/repo\n' : 'v24\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_: unknown, e: any) => ({ value: { exitCode: 0, stdout: e.argv.includes('rev-parse') && e.argv.includes('HEAD') && h.head !== undefined ? `${h.head}\n` : e.argv[0] === 'git' ? '/repo\n' : 'v24\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   on('process.spawn', async function* (_: unknown, e: any) {
     const argv: string[] = e.argv
     const args = argv.slice(2, argv.indexOf('--repo'))
@@ -484,3 +486,30 @@ test('init will not replace an existing file without --force', async ($: any, on
   const r = await $.command.run({ command: 'inflow-init', args: '' })
   expect(r.text).toContain('/inflow init --force')
 })
+
+/** A run whose gate stage is followed by a custom agent stage, review. */
+const withReview = () => {
+  const cfg = JSON.parse(JSON.stringify(CONFIG))
+  cfg.stages.verify.outcomes = { pass: 'review', fail: 'implement' }
+  cfg.stages.review = { kind: 'agent', name: 'review', mission: 'Review {{bead.id}}', model: 'sonnet', modelSet: false, effort: 'high', tools: ['Read'], timeoutMs: 1_800_000, maxVisits: 5, onExhausted: 'escalate', next: null, outcomes: { approve: 'merge', changes: 'implement' } }
+  return cfg
+}
+
+for (const [name, head, noted] of [['is the gate commit', 'gc1', true], ['is another commit', 'other', false]] as const) {
+  test(`a custom stage after the gates is told they passed only when HEAD ${name}`, async ($: any, on: any) => {
+    const h = engine(on, { 'git gate': { ok: true, status: 'pass', commit: 'gc1', results: [], failure: null } })
+    h.head = head
+    const saved = savedRun()
+    saved.config = withReview()
+    h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+    h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
+    await $.session.start(start())
+    await $.command.run({ command: 'inflow', args: 'resume' })
+    await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'Done.', agentId: 'ag-1' })
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
+    await settle()
+    const review = h.spawned.find((x) => x.subagentType === 'inflow:stage-review')
+    expect(review).toBeDefined()
+    expect(review!.prompt.includes('already passed on commit gc1')).toBe(noted)
+  })
+}

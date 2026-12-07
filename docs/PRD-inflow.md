@@ -254,7 +254,11 @@ reporting done. With no gates the section is left out.
 After a gate stage passes, the prompt of every later agent stage (custom missions included) names the gates that passed
 and the commit they ran on, and tells the agent not to rerun them without a specific reason; a targeted command to check
 a concern is still allowed. The note is cleared when a gate run fails and when the bead goes back to `implement` or into
-conflict resolution, so it never describes an older commit. It is kept in the run state, so it survives a resume.
+conflict resolution. Just before each agent is spawned, inflow reads the worktree's HEAD (`git rev-parse HEAD`); the
+note is shown only when that is the commit the gates passed on, so a stage that commits and hands on to another agent
+stage leaves no note for it. If HEAD can't be read the note is left out and the agent still starts. A gate command of
+several lines is shown as an indented block under its gate's name, in both this note and the `implement` list; a
+one-line command stays on the gate's line. The passed gates are kept in the run state, so they survive a resume.
 
 ### Mission variables
 

@@ -295,7 +295,14 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
         } catch {
           // No notes yet.
         }
-        const prompt = agentPrompt({ s, t, stage: a.stage, visit: a.visit, outcomes: m.allowedOutcomes(s.config, t), handoffFiles, nudge: a.nudge });
+        let head: string | null = null;
+        try {
+          const r = await $.process.run(['git', '-C', worktree(s, a.iid), 'rev-parse', 'HEAD'], { timeoutMs: 10_000 });
+          if (r.exitCode === 0) head = String(r.stdout ?? '').trim() || null;
+        } catch {
+          // HEAD unreadable: the passed-gates note is left out.
+        }
+        const prompt = agentPrompt({ s, t, stage: a.stage, visit: a.visit, outcomes: m.allowedOutcomes(s.config, t), handoffFiles, nudge: a.nudge, head });
         const spawned = await $.agent.spawn({
           subagentType: type,
           prompt,
