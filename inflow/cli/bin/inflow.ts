@@ -15,7 +15,7 @@ import { mergeTicket } from '../src/merge.ts';
 import { checkBead } from '../src/paths.ts';
 import { planApprove, planContext, planShow } from '../src/plan/commands.ts';
 import { createTicket, readTickets, updateTicket } from '../src/plan/tickets.ts';
-import { writePlan, type PlanFile } from '../src/plan/write.ts';
+import { dryRunPlan, writePlan, type PlanFile } from '../src/plan/write.ts';
 import { reconcile } from '../src/reconcile.ts';
 import { trackerFor } from '../src/tracker/for-repo.ts';
 import { describeTracker, makeTracker } from '../src/tracker/index.ts';
@@ -31,7 +31,7 @@ const USAGE = `inflow: deterministic steps for /inflow:plan and /inflow:make. Ev
   inflow bd -- <args>            a read-only bd command against the repository's beads
 
   inflow plan context            bd, existing plans and the tickets they cover, the tracker
-  inflow plan write --file plan.json
+  inflow plan write --file plan.json [--dry-run]    --dry-run checks the plan and prints what plan show would, writing nothing
   inflow plan show [--epic ID]
   inflow plan approve [--epic ID]
 
@@ -76,6 +76,7 @@ const OPTIONS = {
   reuse: { type: 'boolean' },
   'keep-branch': { type: 'boolean' },
   force: { type: 'boolean' },
+  'dry-run': { type: 'boolean' },
   epic: { type: 'string' },
   file: { type: 'string' },
   title: { type: 'string' },
@@ -169,6 +170,10 @@ async function main(argv: string[]): Promise<{ code: number; out: unknown; raw?:
         plan = JSON.parse(readFileSync(file, 'utf8'));
       } catch (e) {
         throw new InflowError('bad_argument', `${file} is not readable JSON: ${(e as Error).message}`);
+      }
+      if (values['dry-run']) {
+        const r = dryRunPlan(repo, plan);
+        return { code: r.ok ? 0 : 1, out: r };
       }
       return { code: 0, out: writePlan(repo, plan) };
     }

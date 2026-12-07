@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { checkBash, checkEdit, gitCalls, normalize, shellWrites, type GuardContext } from '../hooks/core/guard.ts';
+import { checkBash, checkEdit, gitCalls, normalize, runsBd, shellWrites, type GuardContext } from '../hooks/core/guard.ts';
 
 const agent: GuardContext = { kind: 'agent', worktree: '/repo/.claude/worktrees/r1/1', integrationRoot: '/repo', cwd: '/repo/.claude/worktrees/r1/1' };
 const main: GuardContext = { kind: 'main', integrationRoot: '/repo', cwd: '/repo' };
@@ -72,4 +72,147 @@ test('agents may write in their worktree and outside the repo, but not elsewhere
   assert.equal(checkBash('echo x > /tmp/scratch', agent), null);
   assert.ok(checkBash('cp CHANGELOG.md /repo/CHANGELOG.md', agent));
   assert.ok(checkBash('echo x > ../2/a.js', agent));
+});
+
+// Agents are also tried from the integration checkout, where a relative write is refused.
+const agentInRoot: GuardContext = { ...agent, cwd: '/repo' };
+const everyone: GuardContext[] = [agent, agentInRoot, main];
+const allowed = (commands: string[]) => {
+  for (const command of commands) {
+    for (const ctx of everyone) assert.equal(checkBash(command, ctx), null, `${ctx.kind} in ${ctx.cwd}: ${command}`);
+  }
+};
+const refused = (commands: string[]) => {
+  for (const command of commands) {
+    for (const ctx of [agentInRoot, main]) assert.ok(checkBash(command, ctx), `${ctx.kind}: ${command.slice(0, 200)}`);
+  }
+};
+
+test('quoted text is not shell syntax', () => {
+  allowed([
+    'python3 -c "print(1) if n>3 else 0"',
+    'echo "first line\ngit merge main"',
+    "echo 'first line\ngit merge main'",
+    'echo "a > b"',
+    "echo 'a; rm x' \"b && git merge main\"",
+    'echo "say \\"hi\\"; git merge main > x"',
+    "echo 'no $(git merge main) or `rm x` here'",
+    "echo $'it\\'s; git merge main'",
+    'echo a\\; git merge main \\> x',
+    'echo "${x:-a > b}" ${x:-a > b}',
+    "ls # don't; git merge main > x",
+    'echo $((3 > 2)) "$(( (n > 3) + 1 ))"',
+    'sort < in.txt 2>&1 >&2 2>&-',
+    'cat <<< "n > 3"',
+  ]);
+  assert.equal(runsBd('echo "one\nbd list"'), false);
+});
+
+test('a heredoc body is text, unless a shell reads it', () => {
+  allowed([
+    'python3 <<EOF\nif n > 3: print("it\'s")\nEOF',
+    "python3 - <<'EOF'\nn > 3\ngit merge main\n$(rm x)\nEOF",
+    'cat <<-"EOF"\n\tgit merge main\n\tEOF\nls',
+    "cat <<A <<'B'\ngit merge main\nA\nrm x\nB\nls",
+    'cat <<EOF\n\\$(git merge main)\nEOF',
+    "echo \"$(cat <<'EOF'\nfix (it's); git merge main > x\nEOF\n)\"",
+    'cat <<EOF | grep bash\ngit merge main\nEOF',
+  ]);
+  refused([
+    ...['sh', 'bash', 'zsh', 'dash', '/bin/bash -s', 'sudo -u me bash', 'if bash'].map((sh) => `${sh} <<'EOF'\ngit merge main\nEOF`),
+    'bash <<EOF\necho x > a.js\nEOF',
+    "bash <<EOF\necho '$(rm a.js)'\nEOF",
+    'bash <<EOF\n\\$(git merge main)\nEOF',
+    "cat <<'EOF' | bash\ngit merge main\nEOF",
+    'cat > file <<EOF\nx\nEOF',
+    'cat <<EOF > "file"\nx\nEOF',
+    'cat <<EOF && git merge main\nx\nEOF',
+    'cat <<EOF\nx\nEOF\ngit merge main',
+    'cat <<A <<B\nx\nA\ny\nB\nrm a.js',
+    'cat <<< EOF\ngit merge main\nEOF',
+  ]);
+  assert.equal(runsBd("python3 <<'EOF'\nbd list\nEOF"), false);
+  assert.equal(runsBd("bash <<'EOF'\nbd list\nEOF"), true);
+});
+
+test('real writes, git calls and bd calls are caught, also in substitutions', () => {
+  const real = ['echo x > a.js', 'echo x >> "a b.js"', "echo x >| 'a.js'", 'ls 2> err', 'ls &> all', 'ls >& all', 'rm a.js', 'touch "a b"', 'git merge main', '"git" merge main'];
+  const wraps = [
+    (c: string) => c,
+    (c: string) => `(${c})`,
+    (c: string) => `{ ${c}; }`,
+    (c: string) => `ls | ${c} &`,
+    (c: string) => `echo $(${c})`,
+    (c: string) => `echo \`${c}\``,
+    (c: string) => `echo "a $(${c}) b"`,
+    (c: string) => `echo "a \`${c.replaceAll('"', '\\"')}\` b"`,
+    (c: string) => `echo "$(echo "$(${c})")"`,
+    (c: string) => `echo "\${x:-$(${c})}"`,
+    (c: string) => `echo $(( $(${c}) + 1 ))`,
+    (c: string) => `echo $((${c}) | cat)`,
+    (c: string) => `echo "$(case x in a) ${c};; esac)"`,
+    (c: string) => `cat <(${c})`,
+    (c: string) => `ls | cat > >(${c})`,
+    (c: string) => `cat <<EOF\nit's $(${c})\nEOF`,
+    (c: string) => `cat <<EOF\nit's \`${c}\`\nEOF`,
+  ];
+  for (const wrap of wraps) {
+    refused(real.map(wrap));
+    assert.match(checkBash(wrap('FOO=1 /x/bd list'), agent)!, /never run bd/, wrap('bd list'));
+  }
+  assert.deepEqual(shellWrites('cd src && echo "$(echo x > "a b.js")" > out', '/r'), ['/r/src/out', '/r/src/a b.js']);
+});
+
+test('text a shell runs is still checked', () => {
+  for (const c of ['git merge main', 'touch a.js', 'echo x > a.js', 'bd list']) {
+    const commands = [
+      `bash -c "cd src; ${c}"`,
+      `sh -c 'true\n${c}'`,
+      `timeout 5 bash -c "true && ${c}"`,
+      `$SHELL -c "true; ${c}"`,
+      `docker exec web bash -c "true; ${c}"`,
+      `eval "true; ${c}"`,
+      `trap "true; ${c}" EXIT`,
+      `x='true; ${c}'; bash -c "$x"`,
+      `bash <<< "true; ${c}"`,
+      `echo "true; ${c}" | bash`,
+      `timeout 5 bash <<EOF\n${c}\nEOF`,
+      `source /dev/stdin <<EOF\n${c}\nEOF`,
+      `(bash) <<EOF\n${c}\nEOF`,
+      `cat <<EOF | (bash)\n${c}\nEOF`,
+      `cat <<EOF |\n${c}\nEOF\nbash`,
+      `bash -c "$(cat <<'EOF'\n${c}\nEOF\n)"`,
+      `cat > /tmp/s.sh <<'EOF'\n${c}\nEOF\nbash /tmp/s.sh`,
+      `python3 - <<'EOF'\nimport os\nos.system("""\n${c}\n""")\nEOF`,
+      // Not text: substitutions that may be empty, odd blanks before a #, a backslash before a heredoc's end.
+      `$(true) ${c}`,
+      `timeout $(echo 5) ${c}`,
+      `echo a #; ${c}`,
+      `cat <<EOF\nx\\\nEOF\n'\nEOF\n${c} #'`,
+    ];
+    if (c === 'bd list') for (const command of commands) assert.equal(runsBd(command), true, command);
+    else refused(commands);
+  }
+  refused(['f() { cd /tmp; }; touch a.js', '{ cd /tmp; } | cat; touch a.js', 'echo x > "$(pwd)/a.js"', 'echo x > "$(git rev-parse --show-toplevel)/a.js"']);
+  allowed(['echo "x; git merge main" | grep -v bash', 'python3 -c "print(1) if n>3 else 0" # the system']);
+});
+
+test('malformed or deeply nested commands are still checked, and neither crash nor hang', { timeout: 20_000 }, () => {
+  const levels = Array.from({ length: 40 }, (_, n) => n);
+  refused([
+    'echo "x; git merge main',
+    "echo 'x\nrm a.js",
+    'echo x > a.js "',
+    'cat <<EOF\ngit merge main',
+    'cat <<\ngit merge main',
+    'echo $(git merge main',
+    'echo `git merge main',
+    'echo ${x; git merge main',
+    `${'$('.repeat(50_000)}git merge main`,
+    `${'$(('.repeat(50_000)}git merge main`,
+    `${levels.map((n) => `$(bash <<E${n}\n`).join('')}git merge main\n${levels.reverse().map((n) => `E${n}\n)\n`).join('')}`,
+  ]);
+  for (const odd of ['', ' ', '\\', '>', '<<', '"', "'", '`', '$(', '${', '$((', "$'", "$'\\", '"\\', ')', '}', '&>', 'esac', '<(', '#']) {
+    for (const ctx of [agent, main]) assert.doesNotThrow(() => checkBash(odd, ctx), odd);
+  }
 });

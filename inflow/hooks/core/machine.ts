@@ -21,11 +21,11 @@ export type Action =
   | { kind: 'stop'; agentId: string };
 
 export type StartResult = { status: 'started' } | { status: 'setup_failed'; setupLog: string };
-export type GatesResult = { status: 'pass' } | { status: 'fail'; failure: { gate: string | null; reason: string; log: string } };
+export type GatesResult = { status: 'pass'; commit?: string } | { status: 'fail'; failure: { gate: string | null; reason: string; log: string; failed?: string[] } };
 export type MergeResult =
   | { status: 'merged'; commit: string }
   | { status: 'conflict'; files: string[] }
-  | { status: 'gate_failed'; failure: { gate: string | null; reason: string; log: string } };
+  | { status: 'gate_failed'; failure: { gate: string | null; reason: string; log: string; failed?: string[] } };
 
 type Source = HistoryEntry['source'];
 
@@ -159,6 +159,7 @@ export function goTo(s: RunState, t: Ticket, target: string, now: number, source
     return goTo(s, t, next, now, 'scheduler', `visit limit reached for ${target}`, depth + 1);
   }
   leaveStep(s, t);
+  if (target === IMPLEMENT) t.gatesPassed = null;
   t.visits[target] = visit;
   t.status = 'active';
   t.stage = target;
@@ -175,6 +176,7 @@ function enterResolve(s: RunState, t: Ticket, now: number, files: string[], forc
     return escalate(s, t, `merge conflicts are still unresolved after ${s.config.resolveConflicts.maxVisits} attempts`, now, 'merge');
   }
   leaveStep(s, t);
+  t.gatesPassed = null;
   t.visits.resolve_conflicts = visit;
   t.status = 'active';
   t.stage = 'resolve_conflicts';
@@ -335,6 +337,11 @@ export function onAgentFinished(s: RunState, agentId: string, now: number): void
   goTo(s, t, target, now, 'agent');
 }
 
+type GateFailure = { gate: string | null; reason: string; failed?: string[] };
+const failedNames = (f: GateFailure) => (f.failed && f.failed.length > 1 ? f.failed.join(', ') : (f.gate ?? 'precheck'));
+const failureDetail = (f: GateFailure) =>
+  f.failed && f.failed.length > 1 ? `${f.failed.length} gates failed: ${f.failed.join(', ')}` : `${f.gate ?? 'precheck'}: ${f.reason}`;
+
 export function onGatesFinished(s: RunState, iid: string, r: GatesResult, now: number): void {
   const t = ticket(s, iid);
   const step = t.step;
@@ -344,11 +351,20 @@ export function onGatesFinished(s: RunState, iid: string, r: GatesResult, now: n
   if (r.status === 'pass') {
     t.lastFailure = null;
     log(t, now, 'gates', 'gates passed', { stage: step.stage });
+    const commit = r.commit ?? '';
+    if (commit) {
+      const prev = t.gatesPassed;
+      const gates = prev && prev.commit === commit ? prev.gates : [];
+      for (const g of stage.gates) if (!gates.includes(g)) gates.push(g);
+      t.gatesPassed = { gates, commit };
+    }
     return goTo(s, t, stage.outcomes.pass, now, 'gates');
   }
   t.lastFailure = r.failure.log;
-  log(t, now, 'gates', 'gate failed', { stage: step.stage, detail: `${r.failure.gate ?? 'precheck'}: ${r.failure.reason}` });
-  goTo(s, t, stage.outcomes.fail, now, 'gates', `${r.failure.gate ?? 'precheck'} failed`);
+  t.gatesPassed = null;
+  const names = failedNames(r.failure);
+  log(t, now, 'gates', 'gate failed', { stage: step.stage, detail: failureDetail(r.failure) });
+  goTo(s, t, stage.outcomes.fail, now, 'gates', `${names} failed`);
 }
 
 export function onMergeFinished(s: RunState, iid: string, r: MergeResult, now: number): void {
@@ -364,10 +380,11 @@ export function onMergeFinished(s: RunState, iid: string, r: MergeResult, now: n
   }
   if (r.status === 'conflict') return enterResolve(s, t, now, r.files);
   t.lastFailure = r.failure.log;
-  log(t, now, 'merge', 'gate failed at merge', { detail: `${r.failure.gate ?? 'precheck'}: ${r.failure.reason}` });
+  t.gatesPassed = null;
+  log(t, now, 'merge', 'gate failed at merge', { detail: failureDetail(r.failure) });
   const target = s.config.merge.onGateFail;
-  if (!target) return escalate(s, t, 'a gate failed at merge and merge.on_gate_fail is not set', now, 'merge');
-  goTo(s, t, target, now, 'merge', 'gate failed at merge');
+  if (!target) return escalate(s, t, `${failedNames(r.failure)} failed at merge and merge.on_gate_fail is not set`, now, 'merge');
+  goTo(s, t, target, now, 'merge', `${failedNames(r.failure)} failed at merge`);
 }
 
 /** Labels and cleanup ran after a merge. Warnings don't stop the ticket from counting as merged. */

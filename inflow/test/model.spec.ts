@@ -168,3 +168,15 @@ test('resume keeps a stepped-up model', () => {
   assert.equal(implementModel(saved), 'sonnet');
   assert.deepEqual(saved.tickets.b1!.model!.stepUps.map((u) => u.to), ['sonnet']);
 });
+
+test('one visit with several failed gates counts as one failed attempt', () => {
+  const s = run({ bead: 'haiku' });
+  start(s);
+  const id = `ag-${++agents}`;
+  m.onAgentSpawned(s, 'b1', id);
+  assert.equal(m.recordReport(s, id, { outcome: 'done', summary: 'done', file: '/h.md' }), null);
+  m.onAgentFinished(s, id, 1);
+  m.schedule(s, 1);
+  m.onGatesFinished(s, 'b1', { status: 'fail', failure: { gate: 'test', reason: 'exit_code', log: '/l', failed: ['test', 'lint'] } }, 1);
+  assert.equal(s.tickets.b1!.model!.fails, 1);
+});

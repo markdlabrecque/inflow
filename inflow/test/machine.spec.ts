@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { parse } from 'yaml';
 import { validateConfig } from '../cli/src/config.ts';
 import * as m from '../hooks/core/machine.ts';
-import { agentPrompt } from '../hooks/core/prompt.ts';
+import { AGENT_SYSTEM_PROMPT, agentPrompt, beadGates } from '../hooks/core/prompt.ts';
 import { newTicket, type RunState } from '../hooks/core/state.ts';
 
 const YAML = `version: 1
@@ -200,6 +200,18 @@ test('merge conflicts go to resolve_conflicts, then back to merge; gate failures
   assert.equal(t2.lastFailure, '/g');
 });
 
+test('a gate failure at merge clears gatesPassed even when on_gate_fail is not implement', () => {
+  const s = run({ '1': [] });
+  s.config.merge.onGateFail = 'review';
+  const t = s.tickets['1']!;
+  m.goTo(s, t, 'merge', 0, 'agent');
+  t.gatesPassed = { gates: ['test'], commit: 'c1' };
+  m.schedule(s, 0);
+  m.onMergeFinished(s, '1', { status: 'gate_failed', failure: { gate: 'test', reason: 'exit_code', log: '/g' } }, 0);
+  assert.equal(t.stage, 'review');
+  assert.equal(t.gatesPassed, null);
+});
+
 test('resume relaunches process steps but not running agents', () => {
   const s = run({ '1': [], '2': [] });
   m.goTo(s, s.tickets['1']!, 'verify', 0, 'agent');
@@ -210,6 +222,48 @@ test('resume relaunches process steps but not running agents', () => {
   assert.deepEqual(m.schedule(s, 0), []);
   m.prepareResume(s);
   assert.deepEqual(kinds(m.schedule(s, 0)), ['gates:1:verify']);
+});
+
+test('a stage after a passed gate stage is told which gates passed and on which commit', () => {
+  const s = run({ '1': [] });
+  m.schedule(s, 0);
+  m.onStarted(s, '1', { status: 'started' }, 0);
+  m.schedule(s, 0);
+  report(s, '1', 'a1', 'done');
+  m.schedule(s, 0);
+  m.onGatesFinished(s, '1', { status: 'pass', commit: 'abc123' }, 0);
+  const t = s.tickets['1']!;
+  assert.deepEqual(t.gatesPassed, { gates: ['test'], commit: 'abc123' });
+  const p = agentPrompt({ s, t, stage: 'review', visit: 1, outcomes: ['approve', 'changes'], handoffFiles: [], nudge: false });
+  assert.match(p, /already passed on commit abc123/);
+  assert.match(p, /Do not rerun them without a specific reason/);
+  assert.match(p, /- test: true/);
+  const impl = agentPrompt({ s, t, stage: 'implement', visit: 2, outcomes: ['done'], handoffFiles: [], nudge: false });
+  assert.doesNotMatch(impl, /already passed/);
+  // Survives a resume (state.json round trip), and old state without the field is treated as absent.
+  const back = JSON.parse(JSON.stringify(s)) as RunState;
+  assert.match(agentPrompt({ s: back, t: back.tickets['1']!, stage: 'review', visit: 1, outcomes: ['approve'], handoffFiles: [], nudge: false }), /commit abc123/);
+  delete back.tickets['1']!.gatesPassed;
+  assert.doesNotMatch(agentPrompt({ s: back, t: back.tickets['1']!, stage: 'review', visit: 1, outcomes: ['approve'], handoffFiles: [], nudge: false }), /already passed/);
+  // Changes requested: back to implement, the note is gone.
+  report(s, '1', 'a2', 'changes');
+  assert.equal(t.gatesPassed, null);
+});
+
+test('conflict resolution and a failed gate run clear the passed gates', () => {
+  const s = run({ '1': [] });
+  const t = s.tickets['1']!;
+  m.goTo(s, t, 'verify', 0, 'agent');
+  m.onGatesFinished(s, '1', { status: 'pass', commit: 'c1' }, 0);
+  assert.equal(t.gatesPassed?.commit, 'c1');
+  m.goTo(s, t, 'verify', 0, 'agent');
+  m.onGatesFinished(s, '1', { status: 'fail', failure: { gate: 'test', reason: 'exit_code', log: '/l' } }, 0);
+  assert.equal(t.gatesPassed, null);
+  m.goTo(s, t, 'verify', 0, 'agent', undefined, 0, true);
+  m.onGatesFinished(s, '1', { status: 'pass', commit: 'c2' }, 0);
+  m.goTo(s, t, 'merge', 0, 'agent');
+  m.onMergeFinished(s, '1', { status: 'conflict', files: ['a'] }, 0);
+  assert.equal(t.gatesPassed, null);
 });
 
 test('agent prompt includes mission, failure, outcomes and nudge', () => {
@@ -226,4 +280,40 @@ test('agent prompt includes mission, failure, outcomes and nudge', () => {
   assert.match(p, /previous attempt/);
   const r = agentPrompt({ s, t, stage: null, visit: 1, outcomes: ['done', 'escalate'], handoffFiles: [], nudge: false });
   assert.match(r, /merge conflicts with main/);
+});
+
+test('agents are told the report summary is the note, not a handoff folder to write', () => {
+  assert.doesNotMatch(AGENT_SYSTEM_PROMPT, /write .*handoff/i);
+  assert.match(AGENT_SYSTEM_PROMPT, /report summary is saved as the note for later stages/);
+  assert.doesNotMatch(AGENT_SYSTEM_PROMPT, /one-paragraph/);
+  const s = run({ '1': [] });
+  const t = s.tickets['1']!;
+  const p = agentPrompt({ s, t, stage: 'implement', visit: 1, outcomes: ['done'], handoffFiles: ['/h/plan-1.md'], nudge: false });
+  assert.doesNotMatch(p, /Handoff folder/);
+  assert.match(p, /Notes from earlier stages:\n- \/h\/plan-1\.md/);
+});
+
+test('several failed gates count as one attempt and name every gate', () => {
+  const s = run({ '1': [] });
+  const t = s.tickets['1']!;
+  m.goTo(s, t, 'verify', 0, 'agent');
+  m.schedule(s, 0);
+  m.onGatesFinished(s, '1', { status: 'fail', failure: { gate: 'test', reason: 'exit_code', log: '/log/all', failed: ['test', 'lint'] } }, 0);
+  assert.equal(t.stage, 'implement');
+  assert.equal(t.lastFailure, '/log/all');
+  assert.equal(t.visits.verify, 1);
+  assert.ok(t.history.some((h) => /test, lint/.test(h.detail ?? '')));
+});
+
+test('implement prompt lists the gates; none means no section', () => {
+  const s = run({ '1': [] });
+  const t = s.tickets['1']!;
+  const args = { s, t, stage: 'implement', visit: 1, outcomes: ['done'], handoffFiles: [], nudge: false };
+  assert.deepEqual(beadGates(s.config), [{ name: 'test', run: 'true' }]);
+  assert.match(agentPrompt(args), /- test: true/);
+  assert.doesNotMatch(agentPrompt({ ...args, stage: 'review' }), /- test: true/);
+  s.config.gates = {};
+  s.config.merge.requiredGates = [];
+  (s.config.stages.verify as { gates: string[] }).gates = [];
+  assert.doesNotMatch(agentPrompt(args), /Gates this bead/);
 });

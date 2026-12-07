@@ -32,6 +32,23 @@ claude plugin install inflow@inflow
   against the SHA-256 pinned in `cli/src/bd/pins.ts`, and always uses that copy. It never installs anything
   system-wide or changes your PATH. Offline, the session starts anyway; plan and make retry the download.
 
+## Running by hand and under supervision
+
+An agent may start `/inflow:plan` and `/inflow:make`, but only when the person asked for that phase, directly or
+through a coordinator. Ticket permission, plan approval and the go-ahead to start a run stay the person's: a relayed
+yes counts only when it is the person's own answer. A supervised agent runs both phases by invoking the two skills
+and relaying each question to the person.
+
+To run the CLI by hand, find the installed copy under the plugin cache and give it the plugin data folder:
+
+```
+CLAUDE_PLUGIN_DATA="$HOME/.claude/plugins/data/inflow-inflow" \
+  node ~/.claude/plugins/cache/inflow/inflow/<version>/cli/bin/inflow.ts <command>
+```
+
+Replace `<version>` with the installed version (`ls ~/.claude/plugins/cache/inflow/inflow`). The data folder is
+`${CLAUDE_PLUGIN_DATA}` as the plugin sees it; if yours differs, use that path. Nothing is added to your PATH.
+
 ## Beads
 
 The beads database lives in `.beads/` at the root of the repository's main worktree and is shared by its linked
@@ -45,7 +62,7 @@ dropped bead goes back to open with the `inflow:dropped` label, so whatever depe
 ## Implementer model
 
 Each bead names a model (`haiku`, `sonnet` or `opus`) for the `implement` stage. `stages.implement.model` in
-`inflow.yaml`, if set, overrides every bead's. After two failed attempts (gates failed, or review asked for changes)
+`inflow.yaml`, if set, overrides every bead's. After two failed attempts (gates failed, or review asked for changes; one run that fails several gates is one attempt)
 the next attempt steps up a model; the board shows step-ups.
 
 ## Commands

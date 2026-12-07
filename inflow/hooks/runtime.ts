@@ -320,7 +320,7 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
       case 'gates': {
         const r = await inflow($, root, ['git', 'gate', ...run, '--gates', a.gates.join(',')]);
         if (r.code !== 0) throw new Error(`running gates failed: ${inflowError(r)}`);
-        const result: m.GatesResult = r.out.status === 'pass' ? { status: 'pass' } : { status: 'fail', failure: r.out.failure };
+        const result: m.GatesResult = r.out.status === 'pass' ? { status: 'pass', commit: String(r.out.commit ?? '') } : { status: 'fail', failure: r.out.failure };
         await mutate($, (st, now) => m.onGatesFinished(st, a.iid, result, now));
         return;
       }

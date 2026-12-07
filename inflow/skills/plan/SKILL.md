@@ -1,12 +1,17 @@
 ---
 name: plan
-description: Shape an idea or one or more tracker tickets into an approved beads task graph that /inflow:make runs. Reads the tickets and the code, asks only what they can't answer, investigates dependencies, and writes every bead in one step after the person approves.
+description: Start only when the person asked to plan (directly, or through a coordinator passing on their request); never on your own initiative. Shape an idea or one or more tracker tickets into an approved beads task graph that /inflow:make runs. Reads the tickets and the code, asks only what they can't answer, investigates dependencies, and writes every bead in one step after the person approves.
 argument-hint: "<idea text> | <ticket refs: 12 #15 group/repo#19 or issue URLs>"
-disable-model-invocation: true
 allowed-tools: Bash(CLAUDE_PLUGIN_DATA="${CLAUDE_PLUGIN_DATA}" node "${CLAUDE_PLUGIN_ROOT}/cli/bin/inflow.ts" *)
 ---
 
 # inflow:plan
+
+**When to start.** Start only when the person asked to plan, directly or through a coordinator passing on their
+request. Never start on your own initiative, and never because a task looks like it needs a plan. Being asked to
+plan is not permission to update a ticket and not approval of the plan: those come from the person, in answer to
+the question itself. A yes relayed by a coordinator counts only when it is the person's own answer to that exact
+question.
 
 You plan work for `/inflow:make`. The output is a beads task graph: one epic per plan and one bead per mergeable
 piece of work, with the dependencies between them and the reason for each. Nothing is implemented here.
@@ -25,7 +30,9 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
 ## Rules that are not negotiable
 
 - **Nothing is written to beads before the ticket step passes.** You write the whole graph once, at the end, with
-  `inflow plan write`. It refuses (and writes nothing) if a ticket with gaps was not updated through inflow.
+  `inflow plan write`. It refuses (and writes nothing) if a ticket lists gaps but was not updated through
+  inflow. Finding the gaps is your judgement: the command checks only that each ticket lists them and that a
+  ticket with gaps was not left as it was.
 - **Never edit, comment on or create a tracker ticket without the person saying yes in this session**, after they
   have seen the exact text.
 - **If the person refuses an update to any input ticket, or an update fails, the plan stops.** Write no beads, not
@@ -41,7 +48,7 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
 1. **Orient.** `inflow plan context`. It installs inflow's pinned `bd` if needed (tell the person if this fails: the
    message says why, and the next run retries), and lists open plans with the tickets they cover, the tracker, and
    any active run. If a run is active, stop: plans can't change while a run uses them. If the input's tickets are
-   already in an open plan, you are re-planning that plan: say so, and set `"epic"` to its id in step 6.
+   already in an open plan, you are re-planning that plan: say so, and set `"epic"` to its id in step 8.
 
 2. **Read the input.**
    - Ticket references: `inflow tracker read --tickets 12,15,19`. This returns each ticket's description, comments,
@@ -53,19 +60,22 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
 3. **Read the code.** Find what each piece of work touches: modules, schema, APIs, config, generated files,
    migrations, registrations, tests. Note the files.
 
-4. **Shape.** List the gaps and ambiguities: missing acceptance criteria, unclear scope, decisions nobody made,
-   conflicts between tickets, things the code contradicts. Answer what you can from the code. Ask the person the
-   rest, one at a time, with a recommendation.
+4. **Shape.** For each ticket, list its gaps: what it leaves unsettled that a person had to decide, or that changes a
+   requirement: missing acceptance criteria, unclear scope, decisions nobody made, conflicts between tickets,
+   things the code contradicts. Details the code answers are not gaps: answer them from the code and don't
+   record them. Ask the person the rest, one at a time, with a recommendation.
 
 5. **Tickets.**
    - *Ticket input with gaps.* For each such ticket, write the updated description: keep the author's text as it
      is and add the settled requirements (acceptance criteria, scope, decisions). Requirements belong in the ticket;
-     implementation detail can live only in the bead. Show the exact new text per ticket and ask permission.
+     implementation detail can live only in the bead. Show the exact new text per ticket and ask permission (through
+     a coordinator, you may ask together with graph approval: see step 9).
      - Yes: save the text to a file, then `inflow tracker update --ticket 12 --body-file /tmp/...`. It re-reads the
        ticket and refuses if someone changed it since you read it, or if your text drops any of the author's lines.
        On `ticket_changed`, read it again and re-check with the person.
      - No, or the update fails: stop, as the rules say. Report the gaps per ticket and which tickets were updated.
    - Tickets with no gaps need no update and no question.
+   - A ticket you listed gaps for can't be `update: none`; `inflow plan write` refuses it.
    - *Idea input.* Offer: one ticket for the whole plan, several tickets (say how you'd split them), or no tickets.
      Recommend one. Show the drafts before creating any. For each approved draft:
      `inflow tracker create --title "..." --body-file /tmp/...`. With no tracker (no `origin`), only "no tickets" is
@@ -88,14 +98,18 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
    reason: `haiku` for mechanical work the gates fully verify, `sonnet` for the normal case, `opus` for work that
    can't be split sensibly.
 
-8. **Write the plan file** (JSON) and run `inflow plan write --file /tmp/inflow-plan.json`:
+8. **Write the plan file** (JSON). First run `inflow plan write --dry-run --file /tmp/inflow-plan.json`: it checks the
+   plan like a real write and writes nothing. It returns `text` (what `inflow plan show` will print, new beads shown by
+   key), `pendingUpdates` (tickets with gaps whose update you haven't made through inflow yet) and `problems` (fix
+   these; nothing else can proceed). Then, once every ticket step is settled, run
+   `inflow plan write --file /tmp/inflow-plan.json`:
 
    ```json
    {
      "epic": null,
      "title": "Short name for the whole plan",
      "summary": "What the plan delivers, a few lines.",
-     "tickets": [{ "ref": "#12", "update": "updated" }, { "ref": "#15", "update": "none" }],
+     "tickets": [{ "ref": "#12", "update": "updated", "gaps": ["No acceptance criteria"] }, { "ref": "#15", "update": "none", "gaps": [] }],
      "beads": [
        {
          "key": "register-blocks",
@@ -123,6 +137,9 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
 
    - `tickets` lists every ticket the plan came from, with `update` one of `none`, `updated`, `created` (and never
      `refused` or `failed`: in those cases you stopped at step 5). Leave `tickets` empty for an idea with no tickets.
+   - `gaps` is required on every ticket: a list of non-empty strings naming what the ticket left unsettled that a person
+     had to decide or that changed a requirement; `[]` when there were none. A ticket with gaps and `none` is refused.
+     The command can't tell whether you found them all; that is your judgement.
    - `ticket` on a bead names its ticket; several beads may share one. Beads with no ticket leave it out.
    - Re-planning: set `"epic"` to the plan's id and keep each existing bead's `key` (from `inflow plan context`) so it
      is updated, not duplicated. Beads a run already started or finished are kept as they are; open beads you leave
@@ -134,6 +151,12 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
    reason, ticket link, and each edge with its reason. Ask for approval. They may change models, edges or beads: edit
    the file, write again, show again. Only on a clear yes run `inflow plan approve`. Any later write clears the
    approval.
+
+   *Through a coordinator.* When you reach the person only through a coordinator, you may ask in one message for the
+   ticket updates (the exact new text per ticket in `pendingUpdates`) and for approval of the graph, using the dry
+   run's `text`. After their yes, make the updates, mark those tickets `updated`, write, and run `inflow plan show`.
+   If the written `text` differs from what they approved (apart from ids replacing keys), show it and ask again
+   before `inflow plan approve`.
 
 10. **Hand over.** Tell them the plan id, and that `/inflow:make` runs it (after `/inflow init` if the repository has
     no `.claude/inflow.yaml` yet). An unapproved plan is not done: make will refuse it.

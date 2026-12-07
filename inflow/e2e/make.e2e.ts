@@ -136,10 +136,22 @@ test('make is refused with no plan, and installs the pinned bd without creating 
   assert.equal(existsSync(join(main, '.beads')), false);
 });
 
+/** A plan's text with its bead ids turned back into keys, to compare with a dry run's. A new plan's epic id shows as `new` in a dry run. */
+const withKeys = (text: string, byKey: Record<string, string>, newEpicId?: string) => {
+  let out = newEpicId ? text.replace(newEpicId, 'new') : text;
+  for (const [k, id] of Object.entries(byKey)) out = out.split(id).join(k);
+  return out;
+};
+
 test('plan writes the graph in one step; make refuses it until it is approved', () => {
+  const dry = ok(main, 'plan', 'write', '--dry-run', '--file', writePlan());
+  assert.equal(dry.dryRun, true);
+  assert.deepEqual(dry.problems, []);
+  assert.equal(existsSync(join(main, '.beads')), false, 'a dry run makes no database');
   const w = ok(main, 'plan', 'write', '--file', writePlan());
   epic = w.epic;
   ids = w.ids;
+  assert.equal(withKeys(ok(main, 'plan', 'show').text, ids, epic), dry.text, 'the dry run shows the plan as written, in the same order');
   assert.equal(Object.keys(ids).length, 5);
   const r = inflow(linked, 'make', 'preflight');
   assert.equal(r.code, 1);
@@ -150,11 +162,44 @@ test('plan writes the graph in one step; make refuses it until it is approved', 
 test('re-planning updates the same beads, and a write after approval needs approval again', () => {
   ok(main, 'plan', 'approve');
   PLAN.epic = epic;
+  const before = ok(main, 'plan', 'show');
+  const dry = ok(main, 'plan', 'write', '--dry-run', '--file', writePlan());
+  assert.equal(dry.epic, epic);
+  assert.equal(dry.changes.updated.length, 5);
+  assert.deepEqual(ok(main, 'plan', 'show').plan, before.plan, 'a dry run changes no bead');
+  assert.equal(ok(main, 'plan', 'show').approved, true, 'a dry run keeps the approval');
+  // What a changed plan would add and delete, before anything is written.
+  const changed = join(scratch, 'plan-changed.json');
+  const extra = { ...PLAN.beads[0]!, key: 'extra', title: 'Extra', deps: [] };
+  writeFileSync(changed, JSON.stringify({ ...PLAN, beads: [...PLAN.beads.filter((b) => b.key !== 'docs'), extra] }));
+  const preview = ok(main, 'plan', 'write', '--dry-run', '--file', changed);
+  assert.deepEqual(preview.changes.added, ['extra']);
+  assert.deepEqual(preview.changes.deleted.map((d: any) => d.key), ['docs']);
+  assert.equal(ok(main, 'plan', 'show').plan.beads.length, 5, 'nothing was deleted or added');
   const w = ok(main, 'plan', 'write', '--file', writePlan());
+  assert.equal(ok(main, 'plan', 'show').text, dry.text, 're-plan dry run shows the real ids');
   assert.equal(w.created.length, 0);
   assert.equal(w.updated.length, 5);
   assert.deepEqual(w.ids, ids);
   assert.equal(inflow(linked, 'make', 'preflight').out.next, 'approve');
+  // A re-plan that adds a bead lists it where the real write puts it.
+  const grown = join(scratch, 'plan-grown.json');
+  writeFileSync(grown, JSON.stringify({ ...PLAN, beads: [PLAN.beads[0]!, extra, ...PLAN.beads.slice(1)] }));
+  const growDry = ok(main, 'plan', 'write', '--dry-run', '--file', grown);
+  assert.deepEqual(growDry.changes.added, ['extra']);
+  const grow = ok(main, 'plan', 'write', '--file', grown);
+  assert.equal(withKeys(ok(main, 'plan', 'show').text, grow.ids), withKeys(growDry.text, grow.ids));
+  assert.deepEqual(ok(main, 'plan', 'write', '--file', writePlan()).deleted, [grow.ids.extra]);
+  // A bead listed before its two blockers: swapping them in the file changes no edge, and no text either way.
+  const early = join(scratch, 'plan-early.json');
+  for (const blockers of [['search', 'ui'], ['ui', 'search']]) {
+    const docs = { ...PLAN.beads.find((b) => b.key === 'docs')!, deps: blockers.map((key) => ({ key, reason: 'documents it' })) };
+    writeFileSync(early, JSON.stringify({ ...PLAN, beads: [docs, ...PLAN.beads.filter((b) => b.key !== 'docs')] }));
+    const earlyDry = ok(main, 'plan', 'write', '--dry-run', '--file', early);
+    ok(main, 'plan', 'write', '--file', early);
+    assert.equal(ok(main, 'plan', 'show').text, earlyDry.text, blockers.join());
+  }
+  ok(main, 'plan', 'write', '--file', writePlan());
   const shown = ok(main, 'plan', 'show');
   assert.match(shown.text, /after .* Schema: reads the new tables/);
   assert.match(shown.text, /related to .* API: same routes file/);
@@ -226,6 +271,15 @@ test('dropping a blocker leaves it and its dependents open in beads, so nothing 
   assert.equal(next.out.next, 'plan');
   assert.deepEqual(next.out.excluded.map((x: any) => x.id).sort(), [ids.ui, ids.docs].sort());
   assert.equal(ok(main, 'plan', 'context').activeRun, null);
+});
+
+test('a dry run of a re-plan after the run keeps the beads the run touched', () => {
+  const dry = ok(main, 'plan', 'write', '--dry-run', '--file', writePlan());
+  assert.deepEqual(dry.problems, []);
+  assert.deepEqual(dry.changes.kept.map((k: any) => k.key).sort(), ['api', 'schema', 'search']);
+  assert.match(dry.changes.kept[0].reason, /finished in a run|started in a run/);
+  assert.deepEqual(dry.changes.updated.map((u: any) => u.key).sort(), ['docs', 'ui']);
+  assert.equal(bead(main, ids.schema!).status, 'closed');
 });
 
 test('nothing leaked: main untouched, merges only on feature, beads never in git, HOME clean', () => {

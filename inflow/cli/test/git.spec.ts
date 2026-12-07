@@ -58,10 +58,64 @@ test('gates pass, fail and record by tree', async () => {
   const fail = await runGates({ repo, cfg, runId: RUN, ticket: '1', gates: ['test', 'lint'], reuse: false });
   assert.equal(fail.status, 'fail');
   assert.equal(fail.failure?.gate, 'test');
-  assert.deepEqual(fail.results.map((r) => r.gate), ['test'], 'stops at the first failure');
+  assert.deepEqual(fail.results.map((r) => r.gate), ['test', 'lint'], 'runs every gate');
+  assert.deepEqual(fail.failure?.failed, ['test']);
   const records = readGateRecords(repo, RUN, '1');
-  assert.deepEqual(records.map((r) => [r.gate, r.passed]), [['test', true], ['lint', true], ['test', false]]);
+  assert.deepEqual(records.map((r) => [r.gate, r.passed]), [['test', true], ['lint', true], ['test', false], ['lint', true]]);
   assert.notEqual(records[0]!.tree, records[2]!.tree);
+});
+
+test('several failing gates all run and share one combined log', async () => {
+  const yaml = INFLOW_YAML.replace('lint: "true"', 'lint: "seq 1 60; exit 3"');
+  const { repo, cfg, start } = await setup(yaml);
+  const { worktree } = await start('1');
+  commitFile(worktree, 'FAIL', 'x');
+  const r = await runGates({ repo, cfg, runId: RUN, ticket: '1', gates: ['test', 'lint'], reuse: false });
+  assert.equal(r.status, 'fail');
+  assert.equal(r.failure?.gate, 'test');
+  assert.equal(r.failure?.reason, 'exit_code');
+  assert.deepEqual(r.failure?.failed, ['test', 'lint']);
+  assert.deepEqual(r.results.map((x) => x.status), ['fail', 'fail']);
+  const log = readFileSync(r.failure!.log, 'utf8');
+  assert.match(log, /== test: exit_code/);
+  assert.match(log, /== lint: exit_code/);
+  assert.match(log, /lint-1\.log/);
+  assert.match(log, /\n60\n/);
+  assert.doesNotMatch(log, /\n20\n/, 'only the last 40 lines');
+});
+
+test('a gate that modifies files stops the run before later gates', async () => {
+  const yaml = INFLOW_YAML.replace('test: "test ! -f FAIL"', 'test: "echo changed >> shared.txt"');
+  const { repo, cfg, start } = await setup(yaml);
+  await start('1');
+  const r = await runGates({ repo, cfg, runId: RUN, ticket: '1', gates: ['test', 'lint'], reuse: false });
+  assert.equal(r.failure?.reason, 'gate_modified_worktree');
+  assert.deepEqual(r.results.map((x) => x.gate), ['test']);
+});
+
+test('a modifying gate after a normal failure keeps the earlier failure and skips later gates', async () => {
+  const yaml = INFLOW_YAML.replace('lint: "true"', 'lint: "echo changed >> shared.txt"\n  extra: "true"');
+  const { repo, cfg, start } = await setup(yaml);
+  const { worktree } = await start('1');
+  commitFile(worktree, 'FAIL', 'x');
+  const r = await runGates({ repo, cfg, runId: RUN, ticket: '1', gates: ['test', 'lint', 'extra'], reuse: false });
+  assert.equal(r.status, 'fail');
+  assert.equal(r.failure?.gate, 'test');
+  assert.equal(r.failure?.reason, 'exit_code');
+  assert.deepEqual(r.failure?.failed, ['test', 'lint']);
+  assert.deepEqual(r.results.map((x) => x.gate), ['test', 'lint']);
+  const log = readFileSync(r.failure!.log, 'utf8');
+  assert.match(log, /== test: exit_code/);
+  assert.match(log, /== lint: gate_modified_worktree/);
+});
+
+test('reuse skips passed gates and reruns only the failed one', async () => {
+  const { repo, cfg, start } = await setup();
+  const { worktree } = await start('1');
+  commitFile(worktree, 'FAIL', 'x');
+  await runGates({ repo, cfg, runId: RUN, ticket: '1', gates: ['test', 'lint'], reuse: true });
+  const again = await runGates({ repo, cfg, runId: RUN, ticket: '1', gates: ['test', 'lint'], reuse: true });
+  assert.deepEqual(again.results.map((x) => [x.gate, x.reused]), [['test', false], ['lint', true]]);
 });
 
 test('gates refuse uncommitted changes and gates that modify files', async () => {

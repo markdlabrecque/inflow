@@ -1,11 +1,15 @@
 ---
 name: make
-description: Run the approved beads plan from /inflow:plan through the stages in .claude/inflow.yaml, each bead in its own worktree, merging into this session's branch once its gates pass. Refuses, changing nothing, when there is no approved plan.
+description: Start only when the person asked to run the plan (directly, or through a coordinator passing on their request); never on your own initiative. Run the approved beads plan from /inflow:plan through the stages in .claude/inflow.yaml, each bead in its own worktree, merging into this session's branch once its gates pass. Refuses, changing nothing, when there is no approved plan.
 argument-hint: "[plan epic id]"
-disable-model-invocation: true
 ---
 
 # inflow:make
+
+**When to start.** Start only when the person asked to make (run) the plan, directly or through a coordinator
+passing on their request. Never start on your own initiative. Being asked to make is not the go-ahead to start the
+run: that is the person's yes to the preview in step 4. A yes relayed by a coordinator counts only when it is the
+person's own answer to that question.
 
 You start an inflow run of the approved plan. The inflow mod does the run itself: code decides which bead starts,
 which stage runs, and when it merges. Your part is to preview, get the person's go-ahead, and then handle
@@ -24,7 +28,7 @@ Plan named by the person (may be empty): $ARGUMENTS
    - No `.claude/inflow.yaml`: `/inflow init`, then commit it.
    - `bd` could not be installed: the message says why; the next run retries.
    - Several approved plans: ask which, then call `preview_run` again with its id.
-3. Show the preview: the beads in dependency order with their models, what starts now, and anything left out (beads
+3. Show the preview: the checkout folder and branch, the beads in dependency order with their models, what starts now, and anything left out (beads
    dropped in an earlier run and what waits on them). Ask whether to start.
 4. Only on a clear yes, call `start_run`. The person can also press Start on the Inflow board. Either way the checks
    run again.

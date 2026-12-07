@@ -53,8 +53,8 @@ function parseDecision(kind: string, words: string[]): Decision | string {
 }
 
 /** The run /inflow:make would start, from the make preflight. */
-function preview(p: any): string {
-  const lines = [`Ready to run plan ${p.epic.id} (${p.epic.title}): ${p.beads.length} bead(s) into ${p.integration.branch}.`, ''];
+function preview(p: any, root: string): string {
+  const lines = [`Ready to run plan ${p.epic.id} (${p.epic.title}): ${p.beads.length} bead(s) into ${p.integration.branch}.`, `Checkout: ${root} (branch ${p.integration.branch})`, ''];
   const own = p.config?.stages?.implement?.kind === 'agent' && !p.config.stages.implement.modelSet;
   for (const b of p.beads) {
     const after = b.dependsOn.length ? `, after ${b.dependsOn.join(', ')}` : '';
@@ -132,7 +132,7 @@ async function handle($: Engine, sub: string, rest: string[]): Promise<string> {
         rt.pending = { root, epic, preflight: r.out };
         await bump($);
         const shown = await openBoard($);
-        return [preview(r.out), 'Press Start on the Inflow board, or tell me to start and I will call start_run.', shown].filter(Boolean).join('\n\n');
+        return [preview(r.out, rt.pending.root), 'Press Start on the Inflow board, or tell me to start and I will call start_run.', shown].filter(Boolean).join('\n\n');
       }
       case 'status': {
         const shown = await openBoard($);
@@ -178,7 +178,7 @@ export const register: Register = (on) => {
         type: 'object',
         properties: {
           outcome: { type: 'string', description: 'One of the outcomes listed in your task, or "escalate".' },
-          summary: { type: 'string', description: 'One paragraph: what you did, what you found, and anything the next stage must know.' },
+          summary: { type: 'string', description: 'What you did, what you found, and anything the next stage must know. Saved as the note for later stages.' },
         },
         required: ['outcome', 'summary'],
       },

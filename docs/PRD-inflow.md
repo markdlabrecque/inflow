@@ -45,7 +45,10 @@ when it may merge. Models do the work inside a stage, and in plan they do the in
 | CLI | `inflow/cli/bin/inflow.ts` | Called by both skills and the mod; prints JSON |
 
 Plugin skills are namespaced by plugin name (`skills/<name>/SKILL.md` runs as `/<plugin>:<name>`), so the two phases
-are `/inflow:plan` and `/inflow:make`. Both set `disable-model-invocation: true`: the person starts each phase.
+are `/inflow:plan` and `/inflow:make`. Neither sets `disable-model-invocation`, so an agent may start a phase, but only when the person asked for that phase
+(directly, or through a coordinator passing on their request) and never on its own initiative. Ticket permission, plan
+approval and the go-ahead to start a run still come from the person: a yes relayed by a coordinator counts only when
+it is the person's own answer to that question.
 
 `/inflow:make` is the only way to start a run. It previews the run, and the person starts it from the board's Start
 button or by saying so, which calls the `start_run` tool. Both re-run the preflight. `/inflow run` and `/inflow start`
@@ -171,13 +174,23 @@ graph in one step, approval.
      were and weren't updated, and tells the person to update the tickets and run `/inflow:plan` again with the same
      references. There is no "carry on anyway".
    - Tickets with no gaps need no update and no question.
+   - The plan file lists the gaps found per ticket (`tickets[].gaps`, required, empty when none), and `inflow plan write`
+     refuses a ticket that has gaps and `update: none`. Finding the gaps is the agent's judgement; the code only checks
+     that the list is there and that a ticket with gaps was not left as it was.
 6. **Write the graph in one step.** `inflow plan write --file plan.json` validates everything before it writes anything:
    every bead complete, model valid, edges known, no cycle, no bead for a closed ticket, and for each ticket marked as
    shaped, an update recorded by `inflow tracker update` whose text is still the ticket's text. Refused tickets, or a
    shaped ticket with no recorded update, refuse the whole write. Then it writes: new beads and their edges in one
    `bd create --graph` call, then updates to existing beads.
+   `inflow plan write --dry-run --file plan.json` runs the same checks and returns the text `plan show` would print after
+   the write (new beads show their key), `pendingUpdates` (tickets with gaps whose update is still waiting for the
+   person's permission, listed rather than refused), `problems`, and for a re-plan what would be added, updated, kept and
+   deleted. It writes nothing: no database, no `.git/info/exclude` entry, no bead, no tracker change. Everything else
+   stays a problem: refused or failed updates, shape errors, cycles, closed or changed tickets, tickets in another open plan.
 7. **Approve.** `inflow plan show` prints the graph: beads in dependency order, each edge with its reason, model and
-   reason, ticket links. The skill asks for approval and runs `inflow plan approve` only on a yes. Approval stores a
+   reason, ticket links. When the person is reached through a coordinator, the skill may put the ticket updates and
+   the graph (the dry run's text) in one message. If the graph written afterwards differs from what they approved,
+   it asks again. The skill asks for approval and runs `inflow plan approve` only on a yes. Approval stores a
    hash of the graph. Any later write resets approval, and make refuses a plan whose graph no longer matches the hash.
 
 ### Re-planning
@@ -230,6 +243,18 @@ changes nothing.
   closed, it keeps blocking its dependents in beads. `--dependents=detach` removes the edges in beads too, with a note.
   The in-progress label comes off its ticket unless another bead of that ticket is in progress.
 
+**Gate runs.** A gate run (a verify visit, or the gates at merge) runs every gate, not just up to the first failure. One
+visit that fails several gates counts as one failed attempt, and the next implement visit gets one combined log: each
+failed gate, its reason, its full log path and the last 40 lines. A gate that changes tracked files or HEAD, uncommitted
+changes and an unfinished merge still stop the run at once. Gates that already passed on the same tree are not re-run.
+The prompt inflow adds to the `implement` stage lists the bead's gates and their commands (gates in gate stages and
+`merge.required_gates`, in config order, without duplicates) and asks the agent to run them and fix failures before
+reporting done. With no gates the section is left out.
+After a gate stage passes, the prompt of every later agent stage (custom missions included) names the gates that passed
+and the commit they ran on, and tells the agent not to rerun them without a specific reason; a targeted command to check
+a concern is still allowed. The note is cleared when a gate run fails and when the bead goes back to `implement` or into
+conflict resolution, so it never describes an older commit. It is kept in the run state, so it survives a resume.
+
 ### Mission variables
 
 `{{bead.id}}`, `{{bead.title}}`, `{{bead.url}}` (ticket link, may be empty), `{{bead_file}}`, `{{handoff_dir}}`,
@@ -251,6 +276,11 @@ haiku bead get two attempts on each model before it escalates.
 
 **Stale plan.** The prompt inflow adds to every stage says: if the bead's instructions no longer fit the code, stop and
 escalate with what differs; small differences such as moved lines or renamed files are fine to follow.
+
+**Report summary.** Agents do not write files into the handoff folder. The report summary an agent gives with its
+outcome is saved there as the note for later stages, so it can be as long as they need. The system prompt says so, and
+the task prompt lists those saved notes under "Notes from earlier stages" (the folder itself is not given as a place to
+write). `{{handoff_dir}}` still points at the folder.
 
 ### Resume
 
