@@ -73,7 +73,6 @@ a warning that lists them. It writes `worktree.setup` from lockfiles: `npm ci`, 
 warning. DDEV projects keep the commented suggestion; Python, Cargo and Go get no install step. `/inflow init` shows the
 gates and the install step it chose.
 
-
 ## bd: shipped with the plugin
 
 The person never installs `bd`. inflow pins one version, **1.3.4**, with the SHA-256 of each release archive committed

@@ -163,13 +163,52 @@ test('workspace packages share the root lockfile and install once from there', (
   assert.equal(r.json.setup, 'npm ci');
 });
 
-test('root package with a lockfile gets an install without cd, next to a subfolder install', () => {
+test('root package with a lockfile gets an install without cd', () => {
   const repo = bareRepo({
     'package.json': pkgJson(),
     'pnpm-lock.yaml': '',
   });
   const { r } = initChecked(repo);
   assert.equal(r.json.setup, 'pnpm install --frozen-lockfile');
+});
+
+test('a root-lockfile install is joined with a subfolder install', () => {
+  const repo = bareRepo({
+    'package.json': JSON.stringify({ private: true }),
+    'pnpm-lock.yaml': '',
+    'packages/a/package.json': pkgJson(),
+    'packages/b/package.json': pkgJson(),
+    'packages/b/package-lock.json': '{}',
+  });
+  const { r } = initChecked(repo);
+  assert.equal(r.json.setup, 'pnpm install --frozen-lockfile && (cd packages/b && npm ci)');
+});
+
+test('an ignored manifest beside a tracked file in a subfolder does not count', () => {
+  const repo = bareRepo({
+    'web/package.json': pkgJson(),
+    'web/package-lock.json': '{}',
+    'docs/README.md': 'x\n',
+    '.gitignore': 'docs/package.json\n',
+  });
+  writeFileSync(join(repo, 'docs/package.json'), pkgJson());
+  const { r } = initChecked(repo);
+  assert.deepEqual(gatesOf(r.json), { test: 'cd web && npm test' });
+  assert.equal(r.json.setup, 'cd web && npm ci');
+});
+
+test('an ignored root package.json does not stop the subfolder search', () => {
+  const repo = bareRepo({ 'web/package.json': pkgJson(), 'web/package-lock.json': '{}', '.gitignore': '/package.json\n' });
+  writeFileSync(join(repo, 'package.json'), pkgJson());
+  const { r } = initChecked(repo);
+  assert.deepEqual(gatesOf(r.json), { test: 'cd web && npm test' });
+});
+
+test('a folder starting with a dash is reached with ./', () => {
+  const repo = bareRepo({ '-web/package.json': pkgJson(), '-web/package-lock.json': '{}' });
+  const { r } = initChecked(repo);
+  assert.deepEqual(gatesOf(r.json), { test: "cd ./-web && npm test" });
+  assert.equal(r.json.setup, 'cd ./-web && npm ci');
 });
 
 test('gate names are slugged and de-duplicated', () => {

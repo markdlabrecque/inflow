@@ -71,6 +71,10 @@ function candidateFolders(files: Set<string>): string[] {
 
 const joinRel = (dir: string, name: string) => (dir === '' ? name : `${dir}/${name}`);
 
+/** A file counts only when git lists it (so not ignored) and it exists on disk (the index can list deleted files). */
+const present = (repo: string, dir: string, name: string, files: Set<string>) =>
+  files.has(joinRel(dir, name)) && existsSync(join(repo, dir, name));
+
 type Tool = 'npm' | 'pnpm' | 'yarn' | 'bun';
 const LOCKFILES: [Tool, string[]][] = [
   ['pnpm', ['pnpm-lock.yaml']],
@@ -100,19 +104,19 @@ function detectFolder(repo: string, rel: string, files: Set<string>): DetectedGa
   const add = (name: string, run: string, source: string) => {
     if (!found.has(name)) found.set(name, { name, run, source });
   };
-  const has = (...names: string[]) => names.find((n) => existsSync(join(abs, n))) ?? null;
+  const has = (...names: string[]) => names.find((n) => present(repo, rel, n, files)) ?? null;
 
-  const pkg = readJson(join(abs, 'package.json'));
+  const pkg = has('package.json') ? readJson(join(abs, 'package.json')) : null;
   const scripts: Record<string, unknown> = pkg?.scripts ?? {};
   if (pkg) {
-    const n = RUNNERS[nodeLock(rel, files)?.tool ?? 'npm'];
+    const n = RUNNERS[nodeLock(repo, rel, files)?.tool ?? 'npm'];
     const real = (s: string) => typeof scripts[s] === 'string' && !/no test specified/.test(scripts[s] as string);
     if (real('test')) add('test', n.test, 'package.json scripts.test');
     if (real('lint')) add('lint', n.run('lint'), 'package.json scripts.lint');
     if (real('typecheck')) add('typecheck', n.run('typecheck'), 'package.json scripts.typecheck');
   }
 
-  const composer = readJson(join(abs, 'composer.json'));
+  const composer = has('composer.json') ? readJson(join(abs, 'composer.json')) : null;
   if (composer) {
     const cs: Record<string, unknown> = composer.scripts ?? {};
     if (cs.test) add('test', 'composer test', 'composer.json scripts.test');
@@ -136,7 +140,7 @@ function detectFolder(repo: string, rel: string, files: Set<string>): DetectedGa
     add('test', 'go test ./...', 'go.mod');
     add('lint', 'go vet ./...', 'go.mod');
   }
-  const pyproject = existsSync(join(abs, 'pyproject.toml')) ? readFileSync(join(abs, 'pyproject.toml'), 'utf8') : '';
+  const pyproject = has('pyproject.toml') ? readFileSync(join(abs, 'pyproject.toml'), 'utf8') : '';
   const pytest = has('pytest.ini') ?? (/\[tool\.pytest/.test(pyproject) ? 'pyproject.toml' : null);
   if (pytest) add('test', 'pytest', pytest);
   if (/\[tool\.ruff/.test(pyproject) || has('ruff.toml', '.ruff.toml')) add('lint', 'ruff check .', 'ruff config');
@@ -148,12 +152,11 @@ function detectFolder(repo: string, rel: string, files: Set<string>): DetectedGa
 }
 
 /** The package manager and the folder of the nearest lockfile, from `rel` up to the repository root. */
-function nodeLock(rel: string, files: Set<string>): { tool: Tool; dir: string } | null {
-  const listed = (path: string) => files.has(path);
+function nodeLock(repo: string, rel: string, files: Set<string>): { tool: Tool; dir: string } | null {
   let dir = rel;
   for (;;) {
     for (const [tool, names] of LOCKFILES) {
-      if (names.some((n) => listed(joinRel(dir, n)))) return { tool, dir };
+      if (names.some((n) => present(repo, dir, n, files))) return { tool, dir };
     }
     if (dir === '') return null;
     const i = dir.lastIndexOf('/');
@@ -166,25 +169,24 @@ function shq(s: string): string {
   return /^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
-const inFolder = (dir: string, cmd: string) => (dir === '' ? cmd : `cd ${shq(dir)} && ${cmd}`);
+const inFolder = (dir: string, cmd: string) => (dir === '' ? cmd : `cd ${shq(dir.startsWith('-') ? `./${dir}` : dir)} && ${cmd}`);
 
 /** Install steps for one package: [folder, command], plus a warning when a manifest has no lockfile. */
 function installSteps(rel: string, files: Set<string>, repo: string): { steps: [string, string][]; warnings: string[] } {
   const steps: [string, string][] = [];
   const warnings: string[] = [];
   const where = rel === '' ? 'the repository root' : rel;
-  const abs = rel === '' ? repo : join(repo, rel);
-  if (existsSync(join(abs, 'package.json'))) {
-    const lock = nodeLock(rel, files);
+  if (present(repo, rel, 'package.json', files)) {
+    const lock = nodeLock(repo, rel, files);
     if (!lock) warnings.push(`${where} has a package.json but no lockfile, so no install step was written`);
     else {
       let cmd = INSTALL[lock.tool];
-      if (lock.tool === 'yarn' && files.has(joinRel(lock.dir, '.yarnrc.yml'))) cmd = 'yarn install --immutable';
+      if (lock.tool === 'yarn' && present(repo, lock.dir, '.yarnrc.yml', files)) cmd = 'yarn install --immutable';
       steps.push([lock.dir, cmd]);
     }
   }
-  if (existsSync(join(abs, 'composer.json'))) {
-    if (files.has(joinRel(rel, 'composer.lock'))) steps.push([rel, 'composer install --no-interaction']);
+  if (present(repo, rel, 'composer.json', files)) {
+    if (present(repo, rel, 'composer.lock', files)) steps.push([rel, 'composer install --no-interaction']);
     else warnings.push(`${where} has a composer.json but no composer.lock, so no Composer install step was written`);
   }
   return { steps, warnings };

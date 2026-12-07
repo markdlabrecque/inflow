@@ -454,7 +454,7 @@ test('init writes the workflow file and says what to review; check points to ini
       ok: true, file: '/repo/.claude/inflow.yaml', overwritten: false, placeholderGate: false, ddev: false, setup: 'cd web && npm ci',
       gates: [{ name: 'test', run: 'vendor/bin/phpunit', source: 'phpunit.xml.dist' }],
       gitignoreAdded: ['.claude/inflow-runs/'], errors: [],
-      warnings: [{ path: 'worktree.setup', message: 'DDEV project' }],
+      warnings: [{ path: 'worktree.setup', message: 'no lockfile in api' }],
     },
     check: { ok: false, error: { kind: 'config_missing', message: 'no workflow file' } },
   })
@@ -466,7 +466,7 @@ test('init writes the workflow file and says what to review; check points to ini
   expect(r.text).toContain('- test: vendor/bin/phpunit   (from phpunit.xml.dist)')
   expect(r.text).toContain('Install step for each new worktree (worktree.setup): cd web && npm ci')
   expect(r.text).toContain('Added to .gitignore: .claude/inflow-runs/')
-  expect(r.text).toContain('warning, worktree.setup: DDEV project')
+  expect(r.text).toContain('warning, worktree.setup: no lockfile in api')
   expect(r.text).toContain('/inflow:plan, and /inflow:make')
   expect(h.inflowCalls).toEqual(['check', 'init'])
 })
