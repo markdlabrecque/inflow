@@ -2,7 +2,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { join } from 'node:path';
 import { CONFIG_PATH, loadConfig } from './config.ts';
 import { InflowError } from './errors.ts';
-import { isIgnored } from './git.ts';
+import { gitRaw, isIgnored } from './git.ts';
 
 /** A gate init found, and the file that suggested it. */
 export interface DetectedGate {
@@ -14,6 +14,9 @@ export interface DetectedGate {
 export interface Detection {
   gates: DetectedGate[];
   ddev: { project: string | null } | null;
+  /** The worktree.setup command, or null when there is none to write. */
+  setup: string | null;
+  warnings: { path: string; message: string }[];
 }
 
 export interface InitResult {
@@ -23,6 +26,7 @@ export interface InitResult {
   gates: DetectedGate[];
   placeholderGate: boolean;
   ddev: boolean;
+  setup: string | null;
   gitignoreAdded: string[];
   errors: { path: string; message: string }[];
   warnings: { path: string; message: string }[];
@@ -30,6 +34,9 @@ export interface InitResult {
 
 const RUN_DIRS = ['.claude/inflow-runs/', '.claude/worktrees/'];
 export const PLACEHOLDER_GATE = `echo "Set a real test command in ${CONFIG_PATH}" >&2; exit 1`;
+const MAX_PACKAGES = 5;
+const MAX_DEPTH = 2;
+const SKIP_DIRS = /^(node_modules|vendor|examples?|fixtures?|tests?)$/i;
 
 function readJson(file: string): any {
   try {
@@ -39,33 +46,73 @@ function readJson(file: string): any {
   }
 }
 
-const has = (repo: string, ...names: string[]) => names.find((n) => existsSync(join(repo, n))) ?? null;
-
-function nodeRunner(repo: string): { test: string; run: (s: string) => string } {
-  if (has(repo, 'pnpm-lock.yaml')) return { test: 'pnpm test', run: (s) => `pnpm run ${s}` };
-  if (has(repo, 'yarn.lock')) return { test: 'yarn test', run: (s) => `yarn run ${s}` };
-  if (has(repo, 'bun.lock', 'bun.lockb')) return { test: 'bun run test', run: (s) => `bun run ${s}` };
-  return { test: 'npm test', run: (s) => `npm run ${s}` };
+/** Every file git knows about or could add, relative to the repository root. Ignored files are left out. */
+function listFiles(repo: string): Set<string> {
+  const r = gitRaw(repo, ['ls-files', '-z', '--cached', '--others', '--exclude-standard']);
+  if (r.code !== 0) throw new InflowError('git_failed', `git ls-files failed: ${(r.stderr || r.stdout).trim()}`);
+  return new Set(r.stdout.split('\0').filter(Boolean));
 }
 
-/** Look at the repository's build files and suggest gates. First match per gate name wins. */
-export function detect(repo: string): Detection {
+const skipped = (segment: string) => segment.startsWith('.') || SKIP_DIRS.test(segment);
+
+/** Folders one or two levels down that hold listed files, shallowest first and sorted, skip list applied. */
+function candidateFolders(files: Set<string>): string[] {
+  const out = new Set<string>();
+  for (const f of files) {
+    const parts = f.split('/');
+    for (let depth = 1; depth <= MAX_DEPTH && depth < parts.length; depth++) {
+      const dir = parts.slice(0, depth);
+      if (dir.some(skipped)) break;
+      out.add(dir.join('/'));
+    }
+  }
+  return [...out].sort((a, b) => a.split('/').length - b.split('/').length || (a < b ? -1 : a > b ? 1 : 0));
+}
+
+const joinRel = (dir: string, name: string) => (dir === '' ? name : `${dir}/${name}`);
+
+type Tool = 'npm' | 'pnpm' | 'yarn' | 'bun';
+const LOCKFILES: [Tool, string[]][] = [
+  ['pnpm', ['pnpm-lock.yaml']],
+  ['yarn', ['yarn.lock']],
+  ['bun', ['bun.lock', 'bun.lockb']],
+  ['npm', ['package-lock.json', 'npm-shrinkwrap.json']],
+];
+
+const RUNNERS: Record<Tool, { test: string; run: (s: string) => string }> = {
+  npm: { test: 'npm test', run: (s) => `npm run ${s}` },
+  pnpm: { test: 'pnpm test', run: (s) => `pnpm run ${s}` },
+  yarn: { test: 'yarn test', run: (s) => `yarn run ${s}` },
+  bun: { test: 'bun run test', run: (s) => `bun run ${s}` },
+};
+
+const INSTALL: Record<Tool, string> = {
+  npm: 'npm ci',
+  pnpm: 'pnpm install --frozen-lockfile',
+  yarn: 'yarn install --frozen-lockfile',
+  bun: 'bun install --frozen-lockfile',
+};
+
+/** One folder's gates, with commands relative to that folder. */
+function detectFolder(repo: string, rel: string, files: Set<string>): DetectedGate[] {
+  const abs = rel === '' ? repo : join(repo, rel);
   const found = new Map<string, DetectedGate>();
   const add = (name: string, run: string, source: string) => {
     if (!found.has(name)) found.set(name, { name, run, source });
   };
+  const has = (...names: string[]) => names.find((n) => existsSync(join(abs, n))) ?? null;
 
-  const pkg = readJson(join(repo, 'package.json'));
+  const pkg = readJson(join(abs, 'package.json'));
   const scripts: Record<string, unknown> = pkg?.scripts ?? {};
   if (pkg) {
-    const n = nodeRunner(repo);
+    const n = RUNNERS[nodeLock(rel, files)?.tool ?? 'npm'];
     const real = (s: string) => typeof scripts[s] === 'string' && !/no test specified/.test(scripts[s] as string);
     if (real('test')) add('test', n.test, 'package.json scripts.test');
     if (real('lint')) add('lint', n.run('lint'), 'package.json scripts.lint');
     if (real('typecheck')) add('typecheck', n.run('typecheck'), 'package.json scripts.typecheck');
   }
 
-  const composer = readJson(join(repo, 'composer.json'));
+  const composer = readJson(join(abs, 'composer.json'));
   if (composer) {
     const cs: Record<string, unknown> = composer.scripts ?? {};
     if (cs.test) add('test', 'composer test', 'composer.json scripts.test');
@@ -74,28 +121,102 @@ export function detect(repo: string): Detection {
     if (cs.phpstan) add('analyse', 'composer phpstan', 'composer.json scripts.phpstan');
     else if (cs.analyse) add('analyse', 'composer analyse', 'composer.json scripts.analyse');
   }
-  const phpunit = has(repo, 'phpunit.xml', 'phpunit.xml.dist');
+  const phpunit = has('phpunit.xml', 'phpunit.xml.dist');
   if (phpunit) add('test', 'vendor/bin/phpunit', phpunit);
-  const phpcs = has(repo, 'phpcs.xml', 'phpcs.xml.dist', '.phpcs.xml', '.phpcs.xml.dist');
+  const phpcs = has('phpcs.xml', 'phpcs.xml.dist', '.phpcs.xml', '.phpcs.xml.dist');
   if (phpcs) add('lint', 'vendor/bin/phpcs', phpcs);
-  const phpstan = has(repo, 'phpstan.neon', 'phpstan.neon.dist', 'phpstan.dist.neon');
+  const phpstan = has('phpstan.neon', 'phpstan.neon.dist', 'phpstan.dist.neon');
   if (phpstan) add('analyse', 'vendor/bin/phpstan analyse --no-progress', phpstan);
 
-  if (has(repo, 'Cargo.toml')) {
+  if (has('Cargo.toml')) {
     add('test', 'cargo test', 'Cargo.toml');
     add('lint', 'cargo clippy -- -D warnings', 'Cargo.toml');
   }
-  if (has(repo, 'go.mod')) {
+  if (has('go.mod')) {
     add('test', 'go test ./...', 'go.mod');
     add('lint', 'go vet ./...', 'go.mod');
   }
-  const pyproject = existsSync(join(repo, 'pyproject.toml')) ? readFileSync(join(repo, 'pyproject.toml'), 'utf8') : '';
-  const pytest = has(repo, 'pytest.ini') ?? (/\[tool\.pytest/.test(pyproject) ? 'pyproject.toml' : null);
+  const pyproject = existsSync(join(abs, 'pyproject.toml')) ? readFileSync(join(abs, 'pyproject.toml'), 'utf8') : '';
+  const pytest = has('pytest.ini') ?? (/\[tool\.pytest/.test(pyproject) ? 'pyproject.toml' : null);
   if (pytest) add('test', 'pytest', pytest);
-  if (/\[tool\.ruff/.test(pyproject) || has(repo, 'ruff.toml', '.ruff.toml')) add('lint', 'ruff check .', 'ruff config');
+  if (/\[tool\.ruff/.test(pyproject) || has('ruff.toml', '.ruff.toml')) add('lint', 'ruff check .', 'ruff config');
 
-  const makefile = has(repo, 'Makefile', 'makefile');
-  if (makefile && /^test:/m.test(readFileSync(join(repo, makefile), 'utf8'))) add('test', 'make test', makefile);
+  const makefile = has('Makefile', 'makefile');
+  if (makefile && /^test:/m.test(readFileSync(join(abs, makefile), 'utf8'))) add('test', 'make test', makefile);
+
+  return [...found.values()];
+}
+
+/** The package manager and the folder of the nearest lockfile, from `rel` up to the repository root. */
+function nodeLock(rel: string, files: Set<string>): { tool: Tool; dir: string } | null {
+  const listed = (path: string) => files.has(path);
+  let dir = rel;
+  for (;;) {
+    for (const [tool, names] of LOCKFILES) {
+      if (names.some((n) => listed(joinRel(dir, n)))) return { tool, dir };
+    }
+    if (dir === '') return null;
+    const i = dir.lastIndexOf('/');
+    dir = i < 0 ? '' : dir.slice(0, i);
+  }
+}
+
+/** Quote a folder for the shell only when it needs it. */
+function shq(s: string): string {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+const inFolder = (dir: string, cmd: string) => (dir === '' ? cmd : `cd ${shq(dir)} && ${cmd}`);
+
+/** Install steps for one package: [folder, command], plus a warning when a manifest has no lockfile. */
+function installSteps(rel: string, files: Set<string>, repo: string): { steps: [string, string][]; warnings: string[] } {
+  const steps: [string, string][] = [];
+  const warnings: string[] = [];
+  const where = rel === '' ? 'the repository root' : rel;
+  const abs = rel === '' ? repo : join(repo, rel);
+  if (existsSync(join(abs, 'package.json'))) {
+    const lock = nodeLock(rel, files);
+    if (!lock) warnings.push(`${where} has a package.json but no lockfile, so no install step was written`);
+    else {
+      let cmd = INSTALL[lock.tool];
+      if (lock.tool === 'yarn' && files.has(joinRel(lock.dir, '.yarnrc.yml'))) cmd = 'yarn install --immutable';
+      steps.push([lock.dir, cmd]);
+    }
+  }
+  if (existsSync(join(abs, 'composer.json'))) {
+    if (files.has(joinRel(rel, 'composer.lock'))) steps.push([rel, 'composer install --no-interaction']);
+    else warnings.push(`${where} has a composer.json but no composer.lock, so no Composer install step was written`);
+  }
+  return { steps, warnings };
+}
+
+/** Join install steps into one shell command. Folders other than the root get a subshell when there are several. */
+function setupCommand(steps: [string, string][]): string | null {
+  if (!steps.length) return null;
+  if (steps.length === 1) return inFolder(steps[0]![0], steps[0]![1]);
+  return steps.map(([dir, cmd]) => (dir === '' ? cmd : `(${inFolder(dir, cmd)})`)).join(' && ');
+}
+
+const slug = (folder: string) => {
+  const s = folder.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+  return /^[a-z]/.test(s) ? s : `pkg-${s}`.replace(/-+$/, '');
+};
+
+/** Look at the repository's build files and suggest gates and an install step. */
+export function detect(repo: string): Detection {
+  const files = listFiles(repo);
+  const warnings: Detection['warnings'] = [];
+  const packages: { dir: string; gates: DetectedGate[] }[] = [];
+
+  const rootGates = detectFolder(repo, '', files);
+  if (rootGates.length) packages.push({ dir: '', gates: rootGates });
+  else {
+    for (const dir of candidateFolders(files)) {
+      if (packages.some((p) => dir.startsWith(`${p.dir}/`))) continue;
+      const gates = detectFolder(repo, dir, files);
+      if (gates.length) packages.push({ dir, gates });
+    }
+  }
 
   let ddev: Detection['ddev'] = null;
   if (existsSync(join(repo, '.ddev', 'config.yaml'))) {
@@ -103,7 +224,47 @@ export function detect(repo: string): Detection {
     ddev = { project: m?.[1] ?? null };
   }
 
-  return { gates: [...found.values()], ddev };
+  if (packages.length > MAX_PACKAGES) {
+    warnings.push({
+      path: 'gates.test',
+      message: `found ${packages.length} packages (${packages.map((p) => p.dir).join(', ')}); the placeholder gate stays until you pick the ones the gates should cover`,
+    });
+    return { gates: [], ddev, setup: null, warnings };
+  }
+
+  const gates: DetectedGate[] = [];
+  const several = packages.length > 1;
+  const used = new Set<string>();
+  for (const p of packages) {
+    let prefix = '';
+    if (several) {
+      const base = slug(p.dir);
+      let s = base;
+      for (let i = 2; used.has(s); i++) s = `${base}-${i}`;
+      used.add(s);
+      prefix = `${s}-`;
+    }
+    for (const g of p.gates) {
+      gates.push({
+        name: `${prefix}${g.name}`,
+        run: inFolder(p.dir, g.run),
+        source: p.dir === '' ? g.source : `${p.dir}/${g.source}`,
+      });
+    }
+  }
+
+  let setup: string | null = null;
+  if (!ddev) {
+    const steps: [string, string][] = [];
+    for (const p of packages) {
+      const r = installSteps(p.dir, files, repo);
+      for (const w of r.warnings) warnings.push({ path: 'worktree.setup', message: w });
+      for (const s of r.steps) if (!steps.some((x) => x[0] === s[0] && x[1] === s[1])) steps.push(s);
+    }
+    setup = setupCommand(steps);
+  }
+
+  return { gates, ddev, setup, warnings };
 }
 
 const q = (s: string) => JSON.stringify(s);
@@ -122,7 +283,10 @@ export function render(d: Detection): string {
         `  # setup: "ddev config --project-name=${project}-inflow-$INFLOW_RUN_ID-$INFLOW_BEAD && ddev start -y && ddev composer install"`,
         '  # teardown: "ddev delete --omit-snapshot -y"',
       ]
-    : ['  # setup: "./scripts/wt-setup.sh"', '  # teardown: "./scripts/wt-teardown.sh"'];
+    : [
+        d.setup ? `  setup: ${q(d.setup)}` : '  # setup: "./scripts/wt-setup.sh"',
+        '  # teardown: "./scripts/wt-teardown.sh"',
+      ];
 
   return [
     '# Written by inflow init. Review the gates before your first run, then run /inflow check.',
@@ -206,8 +370,8 @@ export function init(repo: string, opts: { force?: boolean } = {}): InitResult {
   }
 
   const v = loadConfig(repo);
-  const warnings = [...v.warnings];
-  if (!d.gates.length) warnings.push({ path: 'gates.test', message: 'no test command was found; the placeholder gate fails until you replace it' });
+  const warnings = [...v.warnings, ...d.warnings];
+  if (!d.gates.length && !d.warnings.some((w) => w.path === 'gates.test')) warnings.push({ path: 'gates.test', message: 'no test command was found; the placeholder gate fails until you replace it' });
   if (d.ddev) warnings.push({ path: 'worktree.setup', message: 'DDEV project: decide whether gates need a per-worktree DDEV site (commented suggestion in the file)' });
   return {
     ok: v.errors.length === 0,
@@ -216,6 +380,7 @@ export function init(repo: string, opts: { force?: boolean } = {}): InitResult {
     gates: d.gates,
     placeholderGate: d.gates.length === 0,
     ddev: d.ddev !== null,
+    setup: d.setup,
     gitignoreAdded,
     errors: v.errors,
     warnings,

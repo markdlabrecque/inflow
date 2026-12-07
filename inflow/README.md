@@ -68,6 +68,17 @@ the next attempt steps up a model; the board shows step-ups.
 `composer.json`, phpunit, phpcs, phpstan, Cargo, Go, pytest, ruff or a Makefile, notes a DDEV project, and gitignores
 the run folders. With no test command found, it writes a placeholder gate that fails until you replace it.
 
+If the repository root has no checks, init looks up to two levels down, skipping `node_modules`, `vendor`, hidden
+folders, git-ignored files and folders named `example(s)`, `fixture(s)`, `test` or `tests`. One package keeps plain gate
+names and runs in its folder (`test: "cd web && npm test"`). Two to five get names that start with the folder
+(`web-test`, `api-test`). More than five keep the placeholder gate and are listed in a warning, so you pick.
+
+Init also writes `worktree.setup` so gates work in a fresh worktree: it installs exactly what the lockfile says (`npm ci`,
+`pnpm install --frozen-lockfile`, `yarn install --immutable` or `--frozen-lockfile`, `bun install --frozen-lockfile`,
+`composer install --no-interaction`). Workspace packages that share a lockfile install once, from its folder. With no
+lockfile it writes no install step and warns. A DDEV project keeps the commented suggestion, and Python, Cargo and Go get
+no install step.
+
 ## Layout
 
 - `skills/plan`, `skills/make`: the two phases.

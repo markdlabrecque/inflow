@@ -63,6 +63,17 @@ are gone. The `/inflow` command keeps the controls of a run that exists:
 /inflow sync-labels       retry failed tracker label writes
 ```
 
+`/inflow init` picks gates from the repository root. If the root has none, it searches up to two levels down (skipping
+`node_modules`, `vendor`, hidden and git-ignored files, and folders named `example(s)`, `fixture(s)`, `test`, `tests`),
+without searching inside a package it found. One package keeps plain gate names and runs in its folder
+(`cd web && npm test`); two to five get folder-prefixed names (`web-test`); more than five keep the placeholder gate and
+a warning that lists them. It writes `worktree.setup` from lockfiles: `npm ci`, `pnpm install --frozen-lockfile`, yarn
+`install --immutable` (with `.yarnrc.yml`) or `--frozen-lockfile`, `bun install --frozen-lockfile`, and
+`composer install --no-interaction`, once per lockfile folder for workspaces. No lockfile means no install step and a
+warning. DDEV projects keep the commented suggestion; Python, Cargo and Go get no install step. `/inflow init` shows the
+gates and the install step it chose.
+
+
 ## bd: shipped with the plugin
 
 The person never installs `bd`. inflow pins one version, **1.3.4**, with the SHA-256 of each release archive committed
