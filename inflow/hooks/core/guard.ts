@@ -608,7 +608,7 @@ function mainGit({ sub, args }: GitCall): string | null {
 export const inBeads = (path: string) => /(^|\/)\.beads(\/|$)/.test(path);
 
 const BEADS_DENIED =
-  'Workflow agents never run bd or change .beads/: embedded Dolt takes one writer, and the run itself keeps the plan in beads up to date.';
+  'Workflow agents never run bd directly or change .beads/: embedded Dolt takes one writer, and the run itself keeps the plan in beads up to date. Tests and scripts may use bd on temporary repositories.';
 
 /** Whether a shell command runs bd, bare or by path, past env assignments and wrappers. Best effort. */
 export function runsBd(command: string): boolean {

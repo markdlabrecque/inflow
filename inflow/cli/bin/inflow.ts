@@ -9,7 +9,8 @@ import { runGates } from '../src/gates.ts';
 import { isIgnored, repoRoot } from '../src/git.ts';
 import { init } from '../src/init.ts';
 import { applyLabelEvent, LABEL_EVENTS, type LabelEvent } from '../src/labels.ts';
-import { claimBead, closeBead, detachBead, dropBead, fetchBead, finishRun, startRun, syncBeads } from '../src/make/beads.ts';
+import { claimBead, closeBead, detachBead, dropBead, fetchBead, finishRun, outsideFields, runBeadIds, startRun, syncBeads } from '../src/make/beads.ts';
+import { withOutsideCheck } from '../src/make/outside.ts';
 import { makePreflight } from '../src/make/preflight.ts';
 import { mergeTicket } from '../src/merge.ts';
 import { checkBead } from '../src/paths.ts';
@@ -85,6 +86,12 @@ const OPTIONS = {
 } as const;
 
 type Values = ReturnType<typeof parseArgs<{ options: typeof OPTIONS; allowPositionals: true }>>['values'];
+
+/** A bead write with the outside-change check around it. */
+function checked<T extends object>(repo: string, touched: string[], fn: () => T): T & { changedOutside?: unknown; outsideCheckError?: string } {
+  const c = withOutsideCheck(repo, touched, fn);
+  return { ...c.result, ...outsideFields(c) };
+}
 
 function need(values: Values, name: keyof Values): string {
   const v = values[name];
@@ -226,19 +233,19 @@ async function main(argv: string[]): Promise<{ code: number; out: unknown; raw?:
       return { code: 0, out: { ok: true, ...fetchBead(repo, need(values, 'run-id'), bead()) } };
 
     case 'beads claim':
-      return { code: 0, out: { ok: true, ...claimBead(repo, bead()) } };
+      return { code: 0, out: { ok: true, ...checked(repo, [bead()], () => claimBead(repo, bead())) } };
 
     case 'beads close':
-      return { code: 0, out: { ok: true, ...closeBead(repo, bead(), need(values, 'reason')) } };
+      return { code: 0, out: { ok: true, ...checked(repo, [bead()], () => closeBead(repo, bead(), need(values, 'reason'))) } };
 
     case 'beads drop':
-      return { code: 0, out: { ok: true, ...dropBead(repo, bead(), need(values, 'reason')) } };
+      return { code: 0, out: { ok: true, ...checked(repo, [bead()], () => dropBead(repo, bead(), need(values, 'reason'))) } };
 
     case 'beads detach':
-      return { code: 0, out: { ok: true, ...detachBead(repo, bead(), checkBead(need(values, 'blocker')), need(values, 'reason')) } };
+      return { code: 0, out: { ok: true, ...checked(repo, [bead()], () => detachBead(repo, bead(), checkBead(need(values, 'blocker')), need(values, 'reason'))) } };
 
     case 'beads sync':
-      return { code: 0, out: { ok: true, ...syncBeads(repo, need(values, 'run-id')) } };
+      return { code: 0, out: { ok: true, ...checked(repo, runBeadIds(repo, need(values, 'run-id')), () => syncBeads(repo, need(values, 'run-id'))) } };
 
     case 'git start': {
       const cfg = requireConfig(repo);

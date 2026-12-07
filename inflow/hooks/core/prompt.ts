@@ -20,7 +20,7 @@ export const AGENT_SYSTEM_PROMPT = `You are one stage of a workflow, working on 
 
 Rules:
 - Your working directory is the bead's worktree. Read and change files only there.
-- Never run bd or touch .beads/: the workflow keeps the plan's records itself.
+- The project's own beads are off limits, reading included, whether through bd, the inflow CLI or files in .beads/: the workflow keeps the plan's records itself, and the guard refuses bd run directly. Using bd on temporary repositories, from tests and scripts, is fine.
 - Commit your work on the current branch. Never push, switch branches, merge, rebase, reset, or touch other worktrees or the main checkout.
 - Your report summary is saved as the note for later stages, so put in it whatever they need to know.
 - When you are done, call the ${REPORT_TOOL} tool exactly once with your outcome and a summary, then end your turn.

@@ -119,7 +119,12 @@ beads is MIT-licensed. inflow does not redistribute it; `inflow/THIRD_PARTY.md` 
   the person, before reading or writing it.
 - **One writer.** Embedded Dolt takes one writer at a time. In make, only the orchestrator writes beads, one call at a
   time. Stage agents never do: the guardrail refuses `bd` and writes under `.beads/` for them. While a run is active,
-  `inflow plan write` refuses, and the CLI's `bd` passthrough only allows reads.
+  `inflow plan write` refuses, and the CLI's `bd` passthrough only allows reads. Agents are told the project's own
+  beads are off limits, reading included, whether through `bd`, the inflow CLI or `.beads/`; tests and scripts may use
+  `bd` on temporary repositories. Anything else that changes the project's beads during a run is noticed, not blocked:
+  every bead write, resume and finish compares the beads with a snapshot kept beside the run marker
+  (`beads-seen.json`) and reports, once, each bead changed (with the fields), added or deleted by something other than
+  the run. The report goes to the main conversation and the person, and the run keeps going.
 
 ## The plan model
 
@@ -303,7 +308,7 @@ way, and the state file is written after every transition, so it is never behind
 
 ## Git guardrails
 
-Unchanged, plus: workflow agents may not run `bd` or write under `.beads/`.
+Unchanged, plus: workflow agents may not run `bd` directly or write under `.beads/`.
 
 The text of `bash -c "..."` is read as commands. When a shell runs text the guard can't fully read (a script file, a
 variable, piped input, `eval`), all quoted text in the line is checked as if it were commands. During a run the main
