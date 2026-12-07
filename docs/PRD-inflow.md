@@ -45,7 +45,10 @@ when it may merge. Models do the work inside a stage, and in plan they do the in
 | CLI | `inflow/cli/bin/inflow.ts` | Called by both skills and the mod; prints JSON |
 
 Plugin skills are namespaced by plugin name (`skills/<name>/SKILL.md` runs as `/<plugin>:<name>`), so the two phases
-are `/inflow:plan` and `/inflow:make`. Both set `disable-model-invocation: true`: the person starts each phase.
+are `/inflow:plan` and `/inflow:make`. Neither sets `disable-model-invocation`, so an agent may start a phase, but only when the person asked for that phase
+(directly, or through a coordinator passing on their request) and never on its own initiative. Ticket permission, plan
+approval and the go-ahead to start a run still come from the person: a yes relayed by a coordinator counts only when
+it is the person's own answer to that question.
 
 `/inflow:make` is the only way to start a run. It previews the run, and the person starts it from the board's Start
 button or by saying so, which calls the `start_run` tool. Both re-run the preflight. `/inflow run` and `/inflow start`

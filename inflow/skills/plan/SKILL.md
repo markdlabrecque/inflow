@@ -1,12 +1,17 @@
 ---
 name: plan
-description: Shape an idea or one or more tracker tickets into an approved beads task graph that /inflow:make runs. Reads the tickets and the code, asks only what they can't answer, investigates dependencies, and writes every bead in one step after the person approves.
+description: Start only when the person asked to plan (directly, or through a coordinator passing on their request); never on your own initiative. Shape an idea or one or more tracker tickets into an approved beads task graph that /inflow:make runs. Reads the tickets and the code, asks only what they can't answer, investigates dependencies, and writes every bead in one step after the person approves.
 argument-hint: "<idea text> | <ticket refs: 12 #15 group/repo#19 or issue URLs>"
-disable-model-invocation: true
 allowed-tools: Bash(CLAUDE_PLUGIN_DATA="${CLAUDE_PLUGIN_DATA}" node "${CLAUDE_PLUGIN_ROOT}/cli/bin/inflow.ts" *)
 ---
 
 # inflow:plan
+
+**When to start.** Start only when the person asked to plan, directly or through a coordinator passing on their
+request. Never start on your own initiative, and never because a task looks like it needs a plan. Being asked to
+plan is not permission to update a ticket and not approval of the plan: those come from the person, in answer to
+the question itself. A yes relayed by a coordinator counts only when it is the person's own answer to that exact
+question.
 
 You plan work for `/inflow:make`. The output is a beads task graph: one epic per plan and one bead per mergeable
 piece of work, with the dependencies between them and the reason for each. Nothing is implemented here.
