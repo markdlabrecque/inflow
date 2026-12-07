@@ -9,6 +9,12 @@ export function blockReason(t: Ticket): string | undefined {
   return undefined;
 }
 
+/** The stage a bead was last in: blocking clears its stage, so read it from history. */
+function lastStage(t: Ticket): string | undefined {
+  for (let i = t.history.length - 1; i >= 0; i--) if (t.history[i]!.stage) return t.history[i]!.stage;
+  return undefined;
+}
+
 const ordered = (s: RunState) => s.order.map((i) => s.tickets[i]!);
 
 export function escalationText(s: RunState, t: Ticket): string {
@@ -36,7 +42,7 @@ export function haltedText(s: RunState): string {
     ...stuck.map((t) =>
       t.status === 'escalated'
         ? `- stuck ${t.ref} ${t.title}: escalated at ${t.escalation?.stage ?? 'start'}. Reason: ${t.escalation?.reason}. Handoff notes: ${handoffDir(s, t.iid)}`
-        : `- stuck ${t.ref} ${t.title}: blocked at ${t.stage ?? 'start'}. Reason: ${blockReason(t) ?? 'none given'}. Handoff notes: ${handoffDir(s, t.iid)}`,
+        : `- stuck ${t.ref} ${t.title}: blocked at ${t.stage ?? lastStage(t) ?? 'start'}. Reason: ${blockReason(t) ?? 'none given'}. Handoff notes: ${handoffDir(s, t.iid)}`,
     ),
     ...waiting.map((t) => `- waiting ${t.ref} ${t.title}: ${waitingFor(s, t)}`),
     ...(warnings.length ? ['Warnings:', ...warnings.map((w) => `- ${w}`)] : []),

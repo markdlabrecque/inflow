@@ -109,11 +109,12 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
   on('turn.complete', (_: unknown, e: any) => ({ text: e.answer }))
   on('ui.status', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
-  // answers['prompt.submit']: 'hang' never settles, 'fail' rejects.
+  // answers['prompt.submit']: 'hang' never settles, 'fail' rejects, 'drop' answers { drop }.
   on('prompt.submit', async (_: unknown, e: any) => {
     h.prompts.push(e.text)
     if (answers['prompt.submit'] === 'hang') await new Promise(() => {})
     if (answers['prompt.submit'] === 'fail') throw new Error('no session')
+    if (answers['prompt.submit'] === 'drop') return { drop: 'busy' }
     return { text: e.text }
   })
   on('ui.close', () => {
@@ -984,6 +985,28 @@ test('a failed prompt falls back to the model-only note', async ($: any, on: any
   await escalate($, 'ag-2', 'cannot decide')
   expect(h.prompts.length).toBe(1)
   expect(h.notices.some((n) => n.includes('bead app-2 (Two) escalated at implement'))).toBe(true)
+})
+
+test('an escalation in a paused run sends the notice only and wakes nothing', async ($: any, on: any) => {
+  const h = engine(on)
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(parallelRun()))
+  await $.session.start(start())
+  expect((await $.command.run({ command: 'inflow', args: 'status' })).text).toContain('paused')
+  await escalate($, 'ag-2', 'cannot decide')
+  expect(h.prompts.length).toBe(0)
+  expect(h.notices.filter((n) => n.includes('bead app-2 (Two) escalated at implement')).length).toBe(1)
+})
+
+test('a submit that answers drop falls back to the note, and a halt leaves the board open', async ($: any, on: any) => {
+  const h = engine(on, { 'prompt.submit': 'drop' })
+  const saved = savedRun()
+  saved.tickets['app-1']!.dependsOn = []
+  await resumeSaved($, h, saved)
+  await escalate($, 'ag-1', 'stuck on it')
+  expect(h.prompts.length).toBe(1)
+  expect(h.notices.some((n) => n.includes('has halted'))).toBe(true)
+  expect(h.closed).toBe(0)
 })
 
 test('after completion /inflow status returns text and does not open the board', async ($: any, on: any) => {

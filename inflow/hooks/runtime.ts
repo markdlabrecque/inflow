@@ -209,7 +209,11 @@ export function mutate<T>($: Engine, fn: (s: RunState, now: number) => T): Promi
     if (halted) void wake($, haltedText(s));
     for (const t of Object.values(s.tickets)) {
       if (before[t.iid] === t.status) continue;
-      if (t.status === 'escalated' && !halted) void wake($, escalationText(s, t));
+      if (t.status === 'escalated' && !halted) {
+        // A paused run keeps its agents going but wakes nothing: the person gets the notice, as before.
+        if (s.status === 'running') void wake($, escalationText(s, t));
+        else await notify($, escalationText(s, t), true);
+      }
       if (t.status === 'merged') $.ui.toast(`inflow: ${t.ref} merged into ${s.integration.branch}`);
     }
     if (s.status === 'complete' && !wasComplete) await finishRun($, s);

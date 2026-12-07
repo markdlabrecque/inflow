@@ -87,7 +87,7 @@ After `inflow plan approve`, the plan skill calls the `show_plan` tool, and the 
 `Integration branch: <checked-out branch>` (`none (detached HEAD)` on a detached HEAD), then one line per bead in the
 order `inflow plan show` lists them. Open beads are queued, in-progress ones in progress, closed and dropped ones
 completed. `show_plan` starts and writes nothing, and refuses when the plan is not approved (or changed since) or a run
-is running or paused; only the main conversation is offered it. A shown plan replaces a finished run, a make preview
+is running or paused; only the main conversation is offered it. A make preview
 replaces the shown plan, and a started run shows only the run. While the plan is shown, `/inflow status` says the plan
 is ready and to run `/inflow:make`.
 

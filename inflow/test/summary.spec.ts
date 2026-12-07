@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { parse } from 'yaml';
 import { validateConfig } from '../cli/src/config.ts';
+import * as m from '../hooks/core/machine.ts';
 import { isHalted } from '../hooks/core/machine.ts';
 import { completeText, escalationText, haltedText } from '../hooks/core/summary.ts';
 import { newTicket, type RunState } from '../hooks/core/state.ts';
@@ -106,9 +107,12 @@ test('haltedText lists merged, dropped, stuck and waiting beads and asks Claude 
   s.tickets.b!.status = 'merged';
   s.tickets.b!.mergeCommit = 'abcdef123456789';
   s.tickets.b!.warnings.push('cleanup failed');
-  s.tickets.d!.status = 'blocked';
+  // Built through the machine: blocking clears the bead's stage, so the summary reads it from history.
   s.tickets.d!.stage = 'review';
-  s.tickets.d!.history.push({ at: 1, source: 'main', event: 'blocked', detail: 'needs a person' });
+  m.escalate(s, s.tickets.d!, 'unsure', 1, 'agent');
+  assert.ok(m.resolve(s, 'd', { kind: 'block', reason: 'needs a person' }, 2, 'main').ok);
+  assert.equal(s.tickets.d!.status, 'blocked');
+  assert.equal(s.tickets.d!.stage, null);
   const text = haltedText(s);
   assert.equal(text.split('\n')[0], 'Workflow run r1 has halted: nothing is running and nothing else can start.');
   assert.match(text, /- merged b T b as abcdef1234/);
@@ -120,6 +124,14 @@ test('haltedText lists merged, dropped, stuck and waiting beads and asks Claude 
   assert.match(text, /retry with guidance, go to a stage, block it, or drop it/);
   assert.match(text, /Post a short summary/);
   assert.match(text, /resolve tool/);
+});
+
+test('haltedText names the stage of a bead a stage outcome routed to blocked', () => {
+  const s = run({ a: [] });
+  m.goTo(s, s.tickets.a!, 'review', 1, 'scheduler');
+  m.goTo(s, s.tickets.a!, 'blocked', 2, 'agent', 'cannot proceed');
+  assert.equal(s.tickets.a!.stage, null);
+  assert.match(haltedText(s), /- stuck a T a: blocked at review\. Reason: cannot proceed\./);
 });
 
 test('completeText lists merged, dropped and warnings, the plan note, and asks Claude to post', () => {
