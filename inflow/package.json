@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "inflow for Claude Code: /inflow:plan writes a beads task graph, /inflow:make runs it",
+  "license": "Apache-2.0",
   "type": "module",
   "bin": {
     "inflow": "./cli/bin/inflow.ts"

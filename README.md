@@ -30,3 +30,8 @@ data folder the first time it starts; you don't install beads yourself.
 ```
 
 Details are in [inflow/README.md](inflow/README.md), and the design is in [docs/PRD-inflow.md](docs/PRD-inflow.md).
+
+## Licence
+
+inflow is licensed under the [Apache License 2.0](LICENSE). beads, which inflow downloads, is MIT-licensed; see
+[inflow/THIRD_PARTY.md](inflow/THIRD_PARTY.md).
