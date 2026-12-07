@@ -21,7 +21,8 @@ function engine(on: any) {
 test('session start registers the command and the report tool', async ($: any, on: any) => {
   const registered = engine(on)
   await $.session.start({ cwd: '/nowhere', surface: 'terminal', isInteractive: true })
-  expect(registered.commands).toEqual(['inflow', 'inflow-init', 'inflow-check', 'inflow-start', 'inflow-status', 'inflow-resume', 'inflow-sync-labels'])
+  // No start command: /inflow:make (through preview_run) is the only way to begin a run.
+  expect(registered.commands).toEqual(['inflow', 'inflow-init', 'inflow-check', 'inflow-status', 'inflow-resume', 'inflow-sync-labels'])
   expect(registered.tools).toEqual(['report', 'preview_run', 'start_run', 'resolve', 'run_status'])
 })
 
@@ -29,7 +30,7 @@ test('status with no run says so', async ($: any, on: any) => {
   engine(on)
   await $.session.start({ cwd: '/nowhere', surface: 'terminal', isInteractive: true })
   const r = await $.command.run({ command: 'inflow', args: 'status' })
-  expect(r.text).toBe('No workflow run in this session.')
+  expect(r.text).toBe('No workflow run in this session. Run /inflow:make to preview one.')
 })
 
 test('the report tool is hidden from the main conversation and offered to workflow agents', async ($: any, on: any) => {

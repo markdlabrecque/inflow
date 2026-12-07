@@ -20,7 +20,7 @@ start: plan
 stages:
   plan:
     mission: |
-      Read {{ticket_file}}. Write an implementation plan to {{handoff_dir}}/plan.md.
+      Read {{bead_file}}. Write an implementation plan to {{handoff_dir}}/plan.md.
     model: opus
     effort: high
     tools: [Read, Grep, Glob, Write]
@@ -37,7 +37,7 @@ stages:
     max_visits: 3
     on_exhausted: escalate
   review:
-    mission: Review the diff on {{branch}} against the ticket and the plan.
+    mission: Review the diff on {{branch}} against {{bead_file}} and the plan.
     model: opus
     effort: high
     tools: [Read, Grep, Glob, Bash]
@@ -45,7 +45,7 @@ stages:
 merge:
   required_gates: [test, lint, types]
   on_gate_fail: implement
-  message: "Merge {{ticket.ref}}: {{ticket.title}}"
+  message: "Merge {{bead.id}}: {{bead.title}}"
 resolve_conflicts: { model: sonnet, effort: high }
 `;
 
@@ -84,7 +84,7 @@ test('defaults fill in what the file leaves out', () => {
   assert.equal(c.branchPrefix, 'inflow');
   assert.equal(c.worktree.root, '.claude/worktrees');
   assert.deepEqual(c.merge.requiredGates, ['test', 'lint']);
-  assert.equal(c.merge.message, 'Merge {{ticket.ref}}: {{ticket.title}}');
+  assert.equal(c.merge.message, 'Merge {{bead.id}}: {{bead.title}}');
   const review = c.stages.review!;
   assert.ok(review.kind === 'agent' && review.tools === null);
 });
@@ -135,9 +135,27 @@ test('model, effort and duration values are checked', () => {
   assert.ok(withChange('max_visits: 3', 'max_visits: 0').some((e) => e.startsWith('stages.verify.max_visits')));
 });
 
-test('labels are required and must differ', () => {
+test('tracker is optional, its labels default, and they must differ', () => {
   assert.ok(withChange('done: "inflow::done"', 'done: "inflow::in-progress"').includes('tracker.labels: in_progress and done must be different labels'));
-  assert.ok(withChange('    done: "inflow::done"\n', '').includes('tracker.labels.done: is required'));
+  const start = INFLOW_YAML.indexOf('tracker:');
+  const end = INFLOW_YAML.indexOf('gates:');
+  const r = validate(INFLOW_YAML.slice(0, start) + INFLOW_YAML.slice(end));
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual(r.config!.tracker.labels, { inProgress: 'inflow::in-progress', done: 'inflow::done' });
+});
+
+test('stages.implement.model is recorded as set only when the file sets it', () => {
+  const c = validate(INFLOW_YAML).config!;
+  assert.ok(c.stages.implement!.kind === 'agent' && c.stages.implement!.modelSet === false);
+  assert.ok(c.stages.review!.kind === 'agent' && c.stages.review!.modelSet === true);
+  const inherit = validate(INFLOW_YAML.replace('    next: verify', '    model: inherit\n    next: verify')).config!;
+  assert.ok(inherit.stages.implement!.kind === 'agent' && inherit.stages.implement!.modelSet === true);
+});
+
+test('a config with no implement stage warns that bead models are not used', () => {
+  const r = validate(INFLOW_YAML.replace(/implement/g, 'build'));
+  assert.deepEqual(r.errors, []);
+  assert.ok(r.warnings.some((w) => w.path === 'stages' && /no agent stage named "implement"/.test(w.message)));
 });
 
 test('unknown template variables and keys are refused', () => {

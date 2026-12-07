@@ -47,7 +47,7 @@ gates:
 start: implement
 stages:
   implement:
-    mission: Implement {{ticket.ref}} on {{branch}}.
+    mission: Implement {{bead.id}} on {{branch}}.
     next: verify
   verify:
     gates: [test, lint]
@@ -96,13 +96,11 @@ export function fakeTracker(data: Partial<FakeData> = {}): string {
   return file;
 }
 
-export function writeTicketJson(repo: string, runId: string, ticket: string, title = `Ticket ${ticket}`) {
-  const dir = join(repo, '.claude', 'inflow-runs', runId, ticket);
+/** The bead.json make writes when a bead starts; merge reads its title for the merge message. */
+export function writeBeadJson(repo: string, runId: string, bead: string, title = `Bead ${bead}`) {
+  const dir = join(repo, '.claude', 'inflow-runs', runId, bead);
   mkdirSync(dir, { recursive: true });
-  writeFileSync(
-    join(dir, 'ticket.json'),
-    JSON.stringify({ ref: `#${ticket}`, key: `group/app#${ticket}`, title, url: `https://example.test/${ticket}` }),
-  );
+  writeFileSync(join(dir, 'bead.json'), JSON.stringify({ id: bead, title, ticketUrl: `https://example.test/${bead}` }));
 }
 
 export function runInflow(args: string[], opts: { cwd: string; env?: NodeJS.ProcessEnv }) {

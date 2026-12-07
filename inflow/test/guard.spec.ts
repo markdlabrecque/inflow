@@ -58,6 +58,15 @@ test('during a run, shell writes into the integration checkout are refused', () 
   assert.equal(checkBash('npm test 2>&1 | tail', main), null);
 });
 
+test('agents never run bd or change .beads/, even in the main worktree outside the integration checkout', () => {
+  for (const bad of ['bd list', 'cd x && BEADS_DIR=/m/.beads bd close b-1', '/home/u/.claude/plugins/data/inflow/bd/1.3.4/bd ready', 'env FOO=1 bd update x', 'echo x > /main/.beads/config.yaml']) {
+    assert.match(checkBash(bad, agent)!, /never run bd/, bad);
+  }
+  assert.match(checkEdit('/main/.beads/metadata.json', agent)!, /never run bd/);
+  for (const ok of ['bdiff a b', 'echo bd', 'grep -r bd src', 'cat /main/.beads/README.md']) assert.equal(checkBash(ok, agent), null, ok);
+  assert.equal(checkBash('bd list', main), null, 'the main conversation may read beads');
+});
+
 test('agents may write in their worktree and outside the repo, but not elsewhere in the checkout', () => {
   assert.equal(checkBash('echo x > notes.txt && sed -i "" s/a/b/ src/a.js', agent), null);
   assert.equal(checkBash('echo x > /tmp/scratch', agent), null);

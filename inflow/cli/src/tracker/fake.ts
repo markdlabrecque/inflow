@@ -18,6 +18,9 @@ export type FakeData = {
   authFails?: boolean;
   failLabelWrites?: number;
   labelLog?: { key: string; add: string[]; remove: string[] }[];
+  /** Fail this many description updates or creates, then succeed. */
+  failWrites?: number;
+  writeLog?: { kind: 'update' | 'create'; key: string; description: string }[];
 };
 
 export class FakeTracker implements Tracker {
@@ -69,6 +72,38 @@ export class FakeTracker implements Tracker {
   missingLabels(names: string[]): string[] {
     const labels = this.load().labels;
     return names.filter((n) => !labels.includes(n));
+  }
+
+  private failWrite(data: FakeData) {
+    if (data.failWrites && data.failWrites > 0) {
+      data.failWrites -= 1;
+      this.save(data);
+      throw new InflowError('tracker_failed', 'simulated tracker write failure');
+    }
+  }
+
+  updateDescription(ref: IssueRef, description: string): void {
+    const data = this.load();
+    this.failWrite(data);
+    const issue = data.issues[refKey(ref)];
+    if (!issue) throw new InflowError('issue_not_found', `${refKey(ref)} was not found`);
+    issue.description = description;
+    (data.writeLog ??= []).push({ kind: 'update', key: refKey(ref), description });
+    this.save(data);
+  }
+
+  createIssue(title: string, description: string): Issue {
+    const data = this.load();
+    this.failWrite(data);
+    const used = Object.keys(data.issues)
+      .filter((k) => k.startsWith(`${this.project}#`))
+      .map((k) => Number(k.split('#').pop()));
+    const iid = Math.max(0, ...used) + 1;
+    const key = `${this.project}#${iid}`;
+    data.issues[key] = { title, description, state: 'open', labels: [], comments: [] };
+    (data.writeLog ??= []).push({ kind: 'create', key, description });
+    this.save(data);
+    return this.getIssue({ project: this.project, iid });
   }
 
   setLabels(ref: IssueRef, add: string[], remove: string[]): void {

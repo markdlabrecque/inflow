@@ -4,14 +4,19 @@ import type { Config, Stage } from '../../cli/src/config-types.ts';
 import type { Decision, HistoryEntry, Report, RunState, Ticket } from './state.ts';
 
 export type Action =
-  | { kind: 'start'; iid: string }
-  /** stage null means the built-in resolve_conflicts stage. */
-  | { kind: 'agent'; iid: string; stage: string | null; visit: number; nudge: boolean }
+  /** label: add the in-progress label to the bead's ticket (its first bead to start). */
+  | { kind: 'start'; iid: string; label: string | null }
+  /** stage null means the built-in resolve_conflicts stage. model undefined: the agent type's own. */
+  | { kind: 'agent'; iid: string; stage: string | null; visit: number; nudge: boolean; model?: string }
   | { kind: 'gates'; iid: string; stage: string; gates: string[] }
   | { kind: 'merge'; iid: string }
-  | { kind: 'finish'; iid: string }
-  /** Remove a dropped ticket's worktree (keeping its branch) and, if it started, its in-progress label. */
-  | { kind: 'drop'; iid: string; started: boolean }
+  /** label: the ticket to mark done, when this was its last open bead. */
+  | { kind: 'finish'; iid: string; label: string | null }
+  /**
+   * Mark a dropped bead in beads, remove its worktree (keeping its branch), remove edges to `detach`,
+   * and take the in-progress label off its ticket when no other bead of the ticket is in progress.
+   */
+  | { kind: 'drop'; iid: string; started: boolean; unlabel: string | null; detach: string[] }
   /** Try to stop an agent the run no longer waits for. */
   | { kind: 'stop'; agentId: string };
 
@@ -25,6 +30,75 @@ export type MergeResult =
 type Source = HistoryEntry['source'];
 
 const ROUTE_TARGETS = ['merge', 'escalate', 'blocked'];
+
+/** The stage whose model a bead may choose, and the order a bead's model steps up in. */
+export const IMPLEMENT = 'implement';
+export const LADDER = ['haiku', 'sonnet', 'opus'] as const;
+/** Failed attempts on one model before the next implement attempt steps up. */
+export const FAILS_PER_MODEL = 2;
+
+/**
+ * The model an agent stage runs on for this bead. For implement: stages.implement.model when the file
+ * sets it, then the bead's model, then defaults.model. Every other stage follows inflow.yaml.
+ * undefined means "inherit": the agent type's own setting decides.
+ */
+export function stageModel(s: RunState, t: Ticket, stage: string | null): string | undefined {
+  const pick = (m: string) => (m === 'inherit' ? undefined : m);
+  if (stage === null) return pick(s.config.resolveConflicts.model);
+  const st = s.config.stages[stage];
+  if (!st || st.kind !== 'agent') return undefined;
+  if (stage === IMPLEMENT && !st.modelSet) return t.model?.current ?? pick(s.config.defaults.model);
+  return pick(st.model);
+}
+
+/** Whether a bead uses its own model: implement exists and the file doesn't set its model. */
+export function usesBeadModel(cfg: Config): boolean {
+  const st = cfg.stages[IMPLEMENT];
+  return !!st && st.kind === 'agent' && !st.modelSet;
+}
+
+/**
+ * A bead is sent back to implement by a later stage: gates failed (in a gate stage or at merge), or an
+ * agent stage asked for changes. Two such failures on one model step the next attempt up a model.
+ * A person's retry, a timeout or a crashed agent never gets here.
+ */
+function noteFailedAttempt(t: Ticket, target: string, source: Source, now: number) {
+  if (target !== IMPLEMENT || !t.model) return;
+  if (!t.stage || t.stage === IMPLEMENT || !(t.visits[IMPLEMENT] ?? 0)) return;
+  if (source !== 'gates' && source !== 'agent' && source !== 'merge') return;
+  t.model.fails += 1;
+  const i = LADDER.indexOf(t.model.current);
+  if (t.model.fails >= FAILS_PER_MODEL && i >= 0 && i < LADDER.length - 1) {
+    const from = t.model.current;
+    const to = LADDER[i + 1]!;
+    t.model.current = to;
+    t.model.fails = 0;
+    t.model.stepUps.push({ from, to, at: now });
+    log(t, now, 'scheduler', 'model stepped up', { stage: IMPLEMENT, detail: `${from} to ${to} after ${FAILS_PER_MODEL} failed attempts` });
+  }
+}
+
+const LIVE: Ticket['status'][] = ['active', 'escalated', 'blocked', 'merging'];
+const others = (s: RunState, t: Ticket) => Object.values(s.tickets).filter((x) => x.iid !== t.iid && !!t.ticket && x.ticket === t.ticket);
+
+/** The ticket to label in progress: this bead's, when it is the first of its ticket to start. */
+function startLabel(s: RunState, t: Ticket): string | null {
+  if (!t.ticket) return null;
+  return others(s, t).some((x) => x.history.some((h) => h.event === 'started')) ? null : t.ticket;
+}
+
+/** The ticket to label done: this bead's, when every other bead of the ticket has merged. */
+function doneLabel(s: RunState, t: Ticket): string | null {
+  if (!t.ticket) return null;
+  const elsewhere = s.trackerTickets?.find((x) => x.key === t.ticket)?.openElsewhere ?? false;
+  return !elsewhere && others(s, t).every((x) => x.status === 'merged') ? t.ticket : null;
+}
+
+/** The ticket to take the in-progress label off: this bead's, when no other bead of it is in progress. */
+function dropLabel(s: RunState, t: Ticket, started: boolean): string | null {
+  if (!t.ticket || !started) return null;
+  return others(s, t).some((x) => LIVE.includes(x.status)) ? null : t.ticket;
+}
 
 function log(t: Ticket, now: number, source: Source, event: string, extra: Omit<HistoryEntry, 'at' | 'source' | 'event'> = {}) {
   t.history.push({ at: now, source, event, ...extra });
@@ -74,6 +148,7 @@ export function goTo(s: RunState, t: Ticket, target: string, now: number, source
   }
   const stage: Stage | undefined = cfg.stages[target];
   if (!stage) return escalate(s, t, `routing named an unknown stage "${target}"`, now, 'scheduler');
+  if (depth === 0) noteFailedAttempt(t, target, source, now);
   const visit = (t.visits[target] ?? 0) + 1;
   if (visit > stage.maxVisits && !force) {
     log(t, now, 'scheduler', 'visit limit reached', { stage: target, detail: `${stage.maxVisits} visits` });
@@ -144,8 +219,9 @@ export function schedule(s: RunState, now: number): Action[] {
     if (!t.dependsOn.every((dep) => s.tickets[dep]?.status === 'merged')) continue;
     t.status = 'active';
     t.step = { kind: 'starting', launched: true };
+    const label = startLabel(s, t);
     log(t, now, 'scheduler', 'started');
-    actions.push({ kind: 'start', iid: t.iid });
+    actions.push({ kind: 'start', iid: t.iid, label });
     active++;
   }
 
@@ -155,11 +231,11 @@ export function schedule(s: RunState, now: number): Action[] {
     if (step.kind === 'agent') {
       step.launched = true;
       step.startedAt = now;
-      actions.push({ kind: 'agent', iid: t.iid, stage: step.stage, visit: step.visit, nudge: step.nudged });
+      actions.push({ kind: 'agent', iid: t.iid, stage: step.stage, visit: step.visit, nudge: step.nudged, model: stageModel(s, t, step.stage) });
     } else if (step.kind === 'resolve') {
       step.launched = true;
       step.startedAt = now;
-      actions.push({ kind: 'agent', iid: t.iid, stage: null, visit: step.visit, nudge: step.nudged });
+      actions.push({ kind: 'agent', iid: t.iid, stage: null, visit: step.visit, nudge: step.nudged, model: stageModel(s, t, null) });
     } else if (step.kind === 'gates') {
       const stage = s.config.stages[step.stage];
       step.launched = true;
@@ -167,7 +243,7 @@ export function schedule(s: RunState, now: number): Action[] {
       actions.push({ kind: 'gates', iid: t.iid, stage: step.stage, gates: stage?.kind === 'gate' ? stage.gates : [] });
     } else if (step.kind === 'starting') {
       step.launched = true;
-      actions.push({ kind: 'start', iid: t.iid });
+      actions.push({ kind: 'start', iid: t.iid, label: startLabel(s, t) });
     }
   }
 
@@ -180,11 +256,11 @@ export function schedule(s: RunState, now: number): Action[] {
   for (const t of tickets) {
     if (t.step?.kind === 'finishing' && !t.step.launched) {
       t.step.launched = true;
-      actions.push({ kind: 'finish', iid: t.iid });
+      actions.push({ kind: 'finish', iid: t.iid, label: doneLabel(s, t) });
     }
     if (t.step?.kind === 'dropping' && !t.step.launched) {
       t.step.launched = true;
-      actions.push({ kind: 'drop', iid: t.iid, started: t.step.started });
+      actions.push({ kind: 'drop', iid: t.iid, started: t.step.started, unlabel: dropLabel(s, t, t.step.started), detach: t.step.detach ?? [] });
     }
   }
 
@@ -361,15 +437,15 @@ export function dependentsOf(s: RunState, iid: string): string[] {
  */
 export function resolve(s: RunState, iid: string, d: Decision, now: number, source: Source): Outcome {
   const t = s.tickets[iid];
-  if (!t) return { ok: false, message: `#${iid} is not in this run.` };
+  if (!t) return { ok: false, message: `${iid} is not in this run.` };
   if (d.kind === 'drop') return drop(s, iid, { dependents: d.dependents, reason: d.reason ?? 'dropped at escalation' }, now, source);
   if (t.status !== 'escalated' && t.status !== 'blocked') {
     const by = t.resolution ? ` by ${SOURCE_NAMES[t.resolution.by]} (${t.resolution.decision})` : '';
-    return { ok: false, message: `#${iid} is ${t.status}, not escalated: already resolved${by}. Nothing changed.` };
+    return { ok: false, message: `${iid} is ${t.status}, not escalated: already resolved${by}. Nothing changed.` };
   }
   if (d.kind === 'ask_user') {
     log(t, now, source, 'asked the person', { detail: d.question });
-    return { ok: true, message: `#${iid} stays escalated until the person decides.` };
+    return { ok: true, message: `${iid} stays escalated until the person decides.` };
   }
   const stage = t.escalation?.stage ?? null;
   const record = () => {
@@ -380,7 +456,7 @@ export function resolve(s: RunState, iid: string, d: Decision, now: number, sour
     record();
     t.escalation = null;
     goTo(s, t, 'blocked', now, source, d.reason);
-    return { ok: true, message: `#${iid} is blocked. The run can't finish until it is retried, sent to a stage or dropped.` };
+    return { ok: true, message: `${iid} is blocked. The run can't finish until it is retried, sent to a stage or dropped.` };
   }
   let target: string;
   if (d.kind === 'goto') {
@@ -399,12 +475,12 @@ export function resolve(s: RunState, iid: string, d: Decision, now: number, sour
     leaveStep(s, t);
     t.status = 'waiting';
     t.stage = null;
-    return { ok: true, message: `#${iid} will start again when a slot is free.` };
+    return { ok: true, message: `${iid} will start again when a slot is free.` };
   }
   // A person's decision gets one more visit even past max_visits, or it would escalate straight back.
   if (target === 'resolve_conflicts') enterResolve(s, t, now, [], true);
   else goTo(s, t, target, now, source, `resolved: ${d.kind}`, 0, true);
-  return { ok: true, message: `#${iid} ${d.kind === 'retry' ? 'retries' : 'goes to'} ${target}.` };
+  return { ok: true, message: `${iid} ${d.kind === 'retry' ? 'retries' : 'goes to'} ${target}.` };
 }
 
 /**
@@ -419,17 +495,17 @@ export function drop(
   source: Source,
 ): Outcome {
   const t = s.tickets[iid];
-  if (!t) return { ok: false, message: `#${iid} is not in this run.` };
-  if (t.status === 'dropped') return { ok: false, message: `#${iid} is already dropped.` };
-  if (t.status === 'merged') return { ok: false, message: `#${iid} has already merged.` };
+  if (!t) return { ok: false, message: `${iid} is not in this run.` };
+  if (t.status === 'dropped') return { ok: false, message: `${iid} is already dropped.` };
+  if (t.status === 'merged') return { ok: false, message: `${iid} has already merged.` };
   if ((t.step?.kind === 'merge' && t.step.launched) || t.step?.kind === 'finishing') {
-    return { ok: false, message: `#${iid} is merging right now. Try again once the merge finishes.` };
+    return { ok: false, message: `${iid} is merging right now. Try again once the merge finishes.` };
   }
   const deps = dependentsOf(s, iid);
   if (deps.length && !opts.dependents) {
     return {
       ok: false,
-      message: `${deps.map((x) => `#${x}`).join(', ')} depend${deps.length === 1 ? 's' : ''} on #${iid}. Say what to do with them: dependents "drop" drops them too, "detach" removes the dependency so they continue.`,
+      message: `${deps.map((x) => `${x}`).join(', ')} depend${deps.length === 1 ? 's' : ''} on ${iid}. Say what to do with them: dependents "drop" drops them too, "detach" removes the dependency so they continue.`,
     };
   }
   const dropOne = (x: Ticket, reason: string) => {
@@ -444,17 +520,21 @@ export function drop(
   };
   dropOne(t, opts.reason);
   if (opts.dependents === 'drop') {
-    for (const d of deps) dropOne(s.tickets[d]!, `depends on #${iid}, which was dropped`);
+    for (const d of deps) dropOne(s.tickets[d]!, `depends on ${iid}, which was dropped`);
   } else if (opts.dependents === 'detach') {
+    const detach: string[] = [];
     for (const x of Object.values(s.tickets)) {
       if (x.dependsOn.includes(iid)) {
         x.dependsOn = x.dependsOn.filter((y) => y !== iid);
-        log(x, now, source, 'dependency removed', { detail: `#${iid} was dropped` });
+        (x.detached ??= []).push(iid);
+        detach.push(x.iid);
+        log(x, now, source, 'dependency removed', { detail: `${iid} was dropped` });
       }
     }
+    if (t.step?.kind === 'dropping') t.step.detach = detach;
   }
-  const extra = deps.length ? (opts.dependents === 'drop' ? ` Also dropped ${deps.map((x) => `#${x}`).join(', ')}.` : ` ${deps.map((x) => `#${x}`).join(', ')} no longer wait for it.`) : '';
-  return { ok: true, message: `Dropped #${iid}. Its branch is kept.${extra}` };
+  const extra = deps.length ? (opts.dependents === 'drop' ? ` Also dropped ${deps.map((x) => `${x}`).join(', ')}.` : ` ${deps.map((x) => `${x}`).join(', ')} no longer wait for it.`) : '';
+  return { ok: true, message: `Dropped ${iid}. Its branch is kept.${extra}` };
 }
 
 /** A dropped ticket's worktree and label were cleaned up, as far as they could be. */
@@ -469,8 +549,8 @@ export function onDropped(s: RunState, iid: string, warnings: string[], now: num
 /** A person stops an active ticket from the pane: its agent or gate is abandoned and it escalates. */
 export function stopByPerson(s: RunState, iid: string, now: number, source: Source): Outcome {
   const t = s.tickets[iid];
-  if (!t) return { ok: false, message: `#${iid} is not in this run.` };
-  if (t.status !== 'active') return { ok: false, message: `#${iid} is ${t.status}, not active.` };
+  if (!t) return { ok: false, message: `${iid} is not in this run.` };
+  if (t.status !== 'active') return { ok: false, message: `${iid} is ${t.status}, not active.` };
   escalate(s, t, 'stopped by person', now, source);
-  return { ok: true, message: `Stopped #${iid}; it is escalated until you decide.` };
+  return { ok: true, message: `Stopped ${iid}; it is escalated until you decide.` };
 }

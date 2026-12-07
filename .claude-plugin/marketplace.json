@@ -7,7 +7,7 @@
     {
       "name": "inflow",
       "source": "./inflow",
-      "description": "Runs a batch of tracker tickets through the stages in .claude/inflow.yaml, each in its own worktree, and merges them into the session's branch once their gates pass"
+      "description": "/inflow:plan writes an approved beads task graph from an idea or tickets; /inflow:make runs it, each bead in its own worktree, merging into the session branch once its gates pass"
     }
   ]
 }

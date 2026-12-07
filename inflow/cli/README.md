@@ -1,28 +1,28 @@
 # inflow
 
-The deterministic half of the ticket workflow mod: config validation, tracker reads and label writes,
-the dependency graph, worktrees, gates and the gated `--no-ff` merge. The mod calls it; you can also run it
-by hand. The design is in [docs/PRD-inflow.md](../../docs/PRD-inflow.md).
+The deterministic half of inflow: the pinned `bd` install, plans and tickets for `/inflow:plan`, the make preflight
+and bead writes for `/inflow:make`, worktrees, gates and the gated `--no-ff` merge. The skills and the mod call it;
+you can also run it by hand. The design is in [docs/PRD-inflow.md](../../docs/PRD-inflow.md).
 
-Requires Node 22.18 or later (it runs the TypeScript directly), git, and `glab` or `gh` signed in to the tracker.
+Requires Node 22.18 or later (it runs the TypeScript directly), git, and `glab` or `gh` signed in when tickets are
+involved. Commands that need `bd` read `CLAUDE_PLUGIN_DATA`, the plugin's data folder, which Claude Code provides.
 
 ```bash
 npm install   # from the inflow folder, one level up
 ./bin/inflow.ts --help
 ```
 
-`./bin/inflow.ts init` writes a starting `.claude/inflow.yaml` for the repository; see `--help` for the rest.
-
 Every command prints JSON. Exit code 0 means the command ran, and `status` carries outcomes such as
 `conflict` or `gate_failed`. Exit code 1 means it could not run, with `{ ok: false, error: { kind, message } }`.
 
-## Run data
+## Data
 
-`inflow` reads `.claude/inflow.yaml` and writes under `.claude/inflow-runs/<run-id>/<ticket>/`:
-`ticket.json`, `ticket.md`, `gates.json` (gate records by tree hash), `gates/<gate>-<n>.log`, `setup.log`
-and `teardown.log`. Worktrees go under `worktree.root`. Both folders should be gitignored; `inflow check` warns if not.
-
-`inflow git reconcile` reads `state.json` in the run folder, which the mod writes.
+- `${CLAUDE_PLUGIN_DATA}/bd/1.3.4/bd`: inflow's copy of `bd`; `dolt-root/` holds Dolt's config, so nothing goes to `~`.
+- `<main worktree>/.beads/`: the beads database, excluded through `.git/info/exclude`.
+- `<git common dir>/inflow/`: `tickets.json` (what plan read and wrote on each ticket) and `active-run.json`.
+- `.claude/inflow-runs/<run-id>/<bead>/`: `bead.json`, `bead.md`, `gates.json` (gate records by tree hash),
+  `gates/<gate>-<n>.log`, `setup.log`, `teardown.log`, and the mod's `state.json`. Worktrees go under `worktree.root`.
+  Both folders should be gitignored; `inflow check` warns if not.
 
 ## Tests
 
@@ -32,4 +32,5 @@ npm run typecheck
 ```
 
 Tests build throwaway repositories in the system temp folder with git's global config and hooks switched
-off, and use a fake tracker (`INFLOW_FAKE_TRACKER=<file>`), so they never call GitLab or GitHub.
+off, and use a fake tracker (`INFLOW_FAKE_TRACKER=<file>`), so they never call GitLab or GitHub. The bd installer is
+tested against a local HTTP server; `npm run test:e2e` uses the real release.

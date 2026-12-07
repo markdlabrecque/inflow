@@ -15,6 +15,8 @@ export type AgentStage = {
   name: string;
   mission: string;
   model: string;
+  /** Whether the file sets this stage's model (any value, inherit included). Otherwise `model` is defaults.model. */
+  modelSet: boolean;
   effort: string;
   /** null means the agent gets the session's tools. */
   tools: string[] | null;

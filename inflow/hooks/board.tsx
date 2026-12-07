@@ -40,7 +40,7 @@ async function toggle($: Engine, iid: string): Promise<void> {
 
 function where(s: RunState, t: Ticket): string {
   if (t.status === 'waiting') {
-    const on = t.dependsOn.filter((d) => s.tickets[d]?.status !== 'merged').map((d) => `#${d}`);
+    const on = t.dependsOn.filter((d) => s.tickets[d]?.status !== 'merged');
     return on.length ? `waiting on ${on.join(', ')}` : 'waiting for a slot';
   }
   if (t.status === 'escalated') return `at ${t.escalation?.stage ?? 'start'}: ${t.escalation?.reason ?? ''}`;
@@ -93,7 +93,7 @@ function actionPanel($: Engine, s: RunState, v: BoardView, ui: any) {
         <Box flexDirection="column">
           <Text>
             Drop {t.ref}? Its worktree is removed and its branch kept.
-            {deps.length ? ` ${deps.map((d) => `#${d}`).join(', ')} depend${deps.length === 1 ? 's' : ''} on it.` : ''}
+            {deps.length ? ` ${deps.join(', ')} depend${deps.length === 1 ? 's' : ''} on it.` : ''}
           </Text>
           <Box flexDirection="row" gap={2}>
             {deps.length === 0 && (
@@ -136,19 +136,20 @@ export async function renderBoard($: Engine, e: any) {
   const p = rt.pending;
 
   if (!s || (s.status === 'complete' && p)) {
-    if (!p) return <Text dimColor>No workflow run. Ask for one in chat, or use /inflow run &lt;tickets&gt;.</Text>;
-    const g = p.preflight.graph;
+    if (!p) return <Text dimColor>No workflow run. Run /inflow:make to preview one.</Text>;
+    const g = p.preflight;
     return (
       <Box flexDirection="column" gap={1}>
         <Text bold>
-          Preview: {g.tickets.length} ticket(s) into {p.preflight.integration.branch}
+          Preview: plan {g.epic.id}, {g.beads.length} bead(s) into {g.integration.branch}
         </Text>
         <Box flexDirection="column">
-          {g.tickets.map((t: any) => (
-            <Text key={t.key}>
-              {t.ref} {t.title}
-              {t.dependsOn.length ? <Text dimColor> after {t.dependsOn.map((d: any) => d.ref).join(', ')}</Text> : ''}
-              {g.ready.includes(t.key) ? <Text color="cyan"> starts now</Text> : ''}
+          {g.beads.map((b: any) => (
+            <Text key={b.id}>
+              {b.id} {b.title}
+              <Text dimColor> [{b.model}]</Text>
+              {b.dependsOn.length ? <Text dimColor> after {b.dependsOn.join(', ')}</Text> : ''}
+              {g.ready.includes(b.id) ? <Text color="cyan"> starts now</Text> : ''}
             </Text>
           ))}
         </Box>
@@ -202,6 +203,12 @@ export async function renderBoard($: Engine, e: any) {
           <Text color={STATUS_COLOR[t.status]}>{t.status}</Text>
           <Text dimColor>{where(s, t)}</Text>
         </Box>
+        {t.model && (
+          <Text dimColor>
+            implement model: {t.model.current}
+            {t.model.stepUps.length ? ` (stepped up ${t.model.stepUps.map((u) => `${u.from} to ${u.to}`).join(', ')})` : ''}
+          </Text>
+        )}
         {summary && !open && <Text dimColor>last: {summary}</Text>}
         {(t.labelFailures ?? []).length > 0 && <Text color="yellow">label write failed: {(t.labelFailures ?? []).join(', ')}</Text>}
 
@@ -299,7 +306,7 @@ export async function renderBoard($: Engine, e: any) {
       )}
       {actionPanel($, s, v, { Box, Text, Button, Input, Select })}
       {rows}
-      {s.mergeQueue.length > 0 && <Text dimColor>Merge queue: {s.mergeQueue.map((i) => `#${i}`).join(' → ')}</Text>}
+      {s.mergeQueue.length > 0 && <Text dimColor>Merge queue: {s.mergeQueue.join(' → ')}</Text>}
     </Box>
   );
 }

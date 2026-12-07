@@ -13,7 +13,7 @@ gates: { test: "true" }
 start: implement
 stages:
   implement:
-    mission: Implement {{ticket.ref}} in {{worktree}}.
+    mission: Implement {{bead.id}} in {{worktree}}.
     next: verify
   verify:
     gates: [test]
@@ -143,7 +143,7 @@ test('an agent that never reports is retried once, then escalated', () => {
   m.onAgentSpawned(s, '1', 'a1');
   m.onAgentFinished(s, 'a1', 0);
   const again = m.schedule(s, 0);
-  assert.deepEqual(again, [{ kind: 'agent', iid: '1', stage: 'implement', visit: 1, nudge: true }]);
+  assert.deepEqual(again, [{ kind: 'agent', iid: '1', stage: 'implement', visit: 1, nudge: true, model: 'sonnet' }]);
   assert.equal(t.visits.implement, 1, 'a retry is not a visit');
   m.onAgentSpawned(s, '1', 'a2');
   m.onAgentFinished(s, 'a2', 0);
@@ -218,7 +218,7 @@ test('agent prompt includes mission, failure, outcomes and nudge', () => {
   t.lastFailure = '/log/x';
   t.guidance = 'Use the helper.';
   const p = agentPrompt({ s, t, stage: 'implement', visit: 2, outcomes: ['done', 'escalate'], handoffFiles: ['/h/plan.md'], nudge: true });
-  assert.match(p, /Implement #1 in \/repo\/.claude\/worktrees\/r1\/1\./);
+  assert.match(p, /Implement 1 in \/repo\/.claude\/worktrees\/r1\/1\./);
   assert.match(p, /Read this first.*\/log\/x/);
   assert.match(p, /Use the helper/);
   assert.match(p, /- \/h\/plan\.md/);

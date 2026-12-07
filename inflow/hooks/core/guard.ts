@@ -25,6 +25,7 @@ export const isInside = (path: string, dir: string) => path === dir || path.star
 export function checkEdit(path: string, ctx: GuardContext): string | null {
   if (ctx.kind === 'agent') {
     const p = normalize(path, ctx.cwd);
+    if (inBeads(p)) return BEADS_DENIED;
     const wt = normalize(ctx.worktree, '/');
     return isInside(p, wt) ? null : `Workflow agents edit only inside their worktree (${wt}). ${p} is outside it.`;
   }
@@ -162,8 +163,27 @@ function mainGit({ sub, args }: GitCall): string | null {
     : null;
 }
 
+/** Whether a path is inside a beads folder: the plan's records, which only the orchestrator writes. */
+export const inBeads = (path: string) => /(^|\/)\.beads(\/|$)/.test(path);
+
+const BEADS_DENIED =
+  'Workflow agents never run bd or change .beads/: embedded Dolt takes one writer, and the run itself keeps the plan in beads up to date.';
+
+/** Whether a shell command runs bd, bare or by path, past env assignments and wrappers. Best effort. */
+export function runsBd(command: string): boolean {
+  const segments = command.replace(/\$\(|`|\(|\)/g, ';').split(/&&|\|\||[;|\n&]/);
+  for (const seg of segments) {
+    const ws = words(seg);
+    let i = 0;
+    while (i < ws.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(ws[i]!) || SKIP_WORDS.includes(ws[i]!))) i++;
+    if (/(^|\/)bd$/.test(ws[i] ?? '')) return true;
+  }
+  return false;
+}
+
 /** A Bash command: every git call in it, and every file it writes, as far as can be told. */
 export function checkBash(command: string, ctx: GuardContext): string | null {
+  if (ctx.kind === 'agent' && runsBd(command)) return BEADS_DENIED;
   const calls = gitCalls(command);
   for (const c of calls) {
     const reason = ctx.kind === 'agent' ? agentGit(c) : mainGit(c);
@@ -174,6 +194,7 @@ export function checkBash(command: string, ctx: GuardContext): string | null {
     if (ctx.kind === 'main' && isInside(p, root)) {
       return `A workflow run is active, so the integration checkout (${root}) is read-only here: this command writes ${p}. Only the run's merges change the checkout; a stray change there stops them. Read files freely, or drop or finish the run first.`;
     }
+    if (ctx.kind === 'agent' && inBeads(p)) return BEADS_DENIED;
     if (ctx.kind === 'agent' && isInside(p, root) && !isInside(p, normalize(ctx.worktree, '/'))) {
       return `Workflow agents change files only inside their worktree (${ctx.worktree}). This command writes ${p}.`;
     }

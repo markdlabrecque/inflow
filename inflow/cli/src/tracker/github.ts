@@ -69,6 +69,16 @@ export class GitHubTracker implements Tracker {
     );
   }
 
+  updateDescription(ref: IssueRef, description: string): void {
+    cliApi('gh', this.host, `repos/${ref.project}/issues/${ref.iid}`, { method: 'PATCH', fields: [['body', description]] });
+  }
+
+  createIssue(title: string, description: string): Issue {
+    const i = cliApi('gh', this.host, `repos/${this.project}/issues`, { method: 'POST', fields: [['title', title], ['body', description]] });
+    if (!i?.number) throw new InflowError('tracker_failed', `creating an issue in ${this.project} returned no issue number`);
+    return this.getIssue({ project: this.project, iid: Number(i.number) });
+  }
+
   setLabels(ref: IssueRef, add: string[], remove: string[]): void {
     const base = `repos/${ref.project}/issues/${ref.iid}/labels`;
     if (add.length) {

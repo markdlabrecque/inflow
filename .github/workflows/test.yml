@@ -1,0 +1,48 @@
+# Tests on Linux and macOS, x64 and arm64: unit and integration, the mod tests, and the end-to-end run with
+# the real pinned bd, which each job downloads and checks against its pinned checksum.
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: inflow
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: npm test
+      - name: End to end with the real bd
+        env:
+          INFLOW_E2E_DATA: ${{ runner.temp }}/inflow-data
+        run: npm run test:e2e
+      - name: The downloaded bd carries no quarantine flag and its signature is intact
+        if: runner.os == 'macOS'
+        run: |
+          bd="$RUNNER_TEMP/inflow-data/bd/1.3.4/bd"
+          if xattr -p com.apple.quarantine "$bd" 2>/dev/null; then echo "quarantined: Gatekeeper would prompt"; exit 1; fi
+          codesign -dv "$bd" 2>&1 || true
+          if codesign -dv "$bd" >/dev/null 2>&1; then codesign --verify --strict "$bd"; fi
+          "$bd" version
+      - name: Mod tests
+        run: |
+          npm install --no-save --no-audit --no-fund @anthropic-ai/claude-code@2.1.337
+          npx claude plugin test

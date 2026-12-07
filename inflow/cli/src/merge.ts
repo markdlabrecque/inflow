@@ -2,7 +2,6 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Config } from './config.ts';
 import { InflowError } from './errors.ts';
-import type { TicketFile } from './fetch.ts';
 import { runGates, type GateRunResult } from './gates.ts';
 import {
   conflictedFiles,
@@ -16,7 +15,7 @@ import {
   resolveCommit,
   trackedChanges,
 } from './git.ts';
-import { branchName, runDir, ticketDir, worktreePath } from './paths.ts';
+import { branchName, runDir, beadDir, worktreePath } from './paths.ts';
 import { renderTemplate } from './template.ts';
 
 export type MergeResult =
@@ -61,9 +60,9 @@ async function mergeLocked(repo: string, cfg: Config, runId: string, ticket: str
   const branch = branchName(cfg, runId, ticket);
   const worktree = worktreePath(repo, cfg, runId, ticket);
   if (!existsSync(worktree)) throw new InflowError('worktree_missing', `${worktree} does not exist`);
-  const ticketFile = join(ticketDir(repo, runId, ticket), 'ticket.json');
-  if (!existsSync(ticketFile)) throw new InflowError('ticket_not_fetched', `${ticketFile} is missing; run inflow tracker fetch first`);
-  const info = JSON.parse(readFileSync(ticketFile, 'utf8')) as TicketFile;
+  const beadFile = join(beadDir(repo, runId, ticket), 'bead.json');
+  if (!existsSync(beadFile)) throw new InflowError('bead_not_fetched', `${beadFile} is missing; run inflow beads fetch first`);
+  const info = JSON.parse(readFileSync(beadFile, 'utf8')) as { id: string; title: string; ticketUrl?: string };
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     checkIntegrationCheckout(repo, integrationBranch);
@@ -97,9 +96,9 @@ async function mergeLocked(repo: string, cfg: Config, runId: string, ticket: str
 
     // 4. Merge.
     const message = renderTemplate(cfg.merge.message, {
-      'ticket.ref': info.ref,
-      'ticket.title': info.title,
-      'ticket.url': info.url,
+      'bead.id': info.id,
+      'bead.title': info.title,
+      'bead.url': info.ticketUrl ?? '',
       branch,
       integration_branch: integrationBranch,
     });

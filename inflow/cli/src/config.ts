@@ -19,10 +19,10 @@ export const BUILTIN_TARGETS = ['merge', 'escalate', 'blocked'];
 export const MODELS = ['haiku', 'sonnet', 'opus', 'inherit'];
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 export const MISSION_VARS = [
-  'ticket.ref',
-  'ticket.title',
-  'ticket.url',
-  'ticket_file',
+  'bead.id',
+  'bead.title',
+  'bead.url',
+  'bead_file',
   'handoff_dir',
   'branch',
   'worktree',
@@ -30,9 +30,12 @@ export const MISSION_VARS = [
   'visit',
   'last_failure',
 ];
-export const MESSAGE_VARS = ['ticket.ref', 'ticket.title', 'ticket.url', 'branch', 'integration_branch'];
+export const MESSAGE_VARS = ['bead.id', 'bead.title', 'bead.url', 'branch', 'integration_branch'];
 
-export const DEFAULT_MERGE_MESSAGE = 'Merge {{ticket.ref}}: {{ticket.title}}';
+export const DEFAULT_MERGE_MESSAGE = 'Merge {{bead.id}}: {{bead.title}}';
+export const DEFAULT_LABELS = { inProgress: 'inflow::in-progress', done: 'inflow::done' };
+/** The stage whose model a bead may choose. */
+export const IMPLEMENT_STAGE = 'implement';
 export const DEFAULT_RESOLVE_MISSION = [
   'The branch {{branch}} has merge conflicts with {{integration_branch}}.',
   'Resolve every conflict in {{worktree}} so that both sides keep their intent, then commit the merge.',
@@ -177,16 +180,17 @@ export function validateConfig(raw: unknown): ValidationResult {
   };
 
   // tracker
-  const t = obj(c, 'tracker', raw.tracker, true);
+  // Optional: a plan with no tickets never touches a tracker.
+  const t = obj(c, 'tracker', raw.tracker);
   keys(c, 'tracker', t, ['provider', 'labels']);
   const provider = t.provider ?? 'auto';
   if (provider !== 'auto' && provider !== 'gitlab' && provider !== 'github') {
     c.err('tracker.provider', 'must be auto, gitlab or github');
   }
-  const l = obj(c, 'tracker.labels', t.labels, true);
+  const l = obj(c, 'tracker.labels', t.labels);
   keys(c, 'tracker.labels', l, ['in_progress', 'done']);
-  const inProgress = str(c, 'tracker.labels.in_progress', l.in_progress, true) ?? '';
-  const done = str(c, 'tracker.labels.done', l.done, true) ?? '';
+  const inProgress = str(c, 'tracker.labels.in_progress', l.in_progress) ?? DEFAULT_LABELS.inProgress;
+  const done = str(c, 'tracker.labels.done', l.done) ?? DEFAULT_LABELS.done;
   if (inProgress && inProgress === done) c.err('tracker.labels', 'in_progress and done must be different labels');
 
   // worktree
@@ -297,6 +301,7 @@ export function validateConfig(raw: unknown): ValidationResult {
         ...common,
         mission,
         model: model(c, `${path}.model`, def.model) ?? defaults.model,
+        modelSet: def.model !== undefined && def.model !== null,
         effort: effort(c, `${path}.effort`, def.effort) ?? defaults.effort,
         tools: strList(c, `${path}.tools`, def.tools) ?? null,
         next: hasNext ? (str(c, `${path}.next`, def.next) ?? null) : null,
@@ -305,6 +310,9 @@ export function validateConfig(raw: unknown): ValidationResult {
     }
   }
   const stageNames = Object.keys(stages);
+  if (stageNames.length && stages[IMPLEMENT_STAGE]?.kind !== 'agent') {
+    c.warn('stages', `there is no agent stage named "${IMPLEMENT_STAGE}", so the model each bead names won't be used`);
+  }
 
   // start
   const start = str(c, 'start', raw.start, true) ?? '';
