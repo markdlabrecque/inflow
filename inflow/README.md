@@ -80,13 +80,15 @@ bead's stage, step-ups, why it waits or is blocked, and its block reason) or by 
 
 Before a run the board is the preview: the integration branch and every bead as queued. The same first line
 shows during a run (running or paused) and after it ends, and the final state stays on the board until the next
-preview replaces it.
+preview or shown plan replaces it.
 
-After `inflow plan approve`, the plan skill calls the `show_plan` tool, and the board shows the approved plan: `Integration branch: <checked-out branch>`
-(`none (detached HEAD)` on a detached HEAD), then one line per bead in the order `inflow plan show` lists them. Open beads are
-queued, in-progress ones in progress, closed and dropped ones completed. `show_plan` starts and writes nothing, and refuses when the plan is not
-approved (or changed since) or a run is running or paused; only the main conversation is offered it. A shown plan replaces a finished run, a make
-preview replaces the shown plan, and a started run shows only the run. `/inflow status` then says the plan is ready and to run `/inflow:make`.
+After `inflow plan approve`, the plan skill calls the `show_plan` tool, and the board shows the approved plan:
+`Integration branch: <checked-out branch>` (`none (detached HEAD)` on a detached HEAD), then one line per bead in the
+order `inflow plan show` lists them. Open beads are queued, in-progress ones in progress, closed and dropped ones
+completed. `show_plan` starts and writes nothing, and refuses when the plan is not approved (or changed since) or a run
+is running or paused; only the main conversation is offered it. A shown plan replaces a finished run, a make preview
+replaces the shown plan, and a started run shows only the run. While the plan is shown, `/inflow status` says the plan
+is ready and to run `/inflow:make`.
 
 ## Commands
 

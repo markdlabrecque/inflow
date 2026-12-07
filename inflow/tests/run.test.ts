@@ -62,7 +62,7 @@ const PLAN_SHOW: any = {
     ],
   },
 }
-const showPlan = ($: any) => $.tool.call({ tool: 'mcp__inflow__show_plan' })
+const showPlan = ($: any, epic?: string) => $.tool.call({ tool: 'mcp__inflow__show_plan', ...(epic ? { epic } : {}) })
 
 const settle = async () => {
   for (let i = 0; i < 40; i++) await new Promise<void>((r) => setTimeout(() => r(), 10))
@@ -70,6 +70,7 @@ const settle = async () => {
 
 type Harness = {
   inflowCalls: string[]
+  inflowArgv: string[][]
   files: Map<string, string>
   spawned: { prompt: string; cwd: string; subagentType: string; model?: string }[]
   registeredAgents: any[]
@@ -80,7 +81,7 @@ type Harness = {
 
 /** Stand-ins for everything beneath the mod. inflow answers come from `answers`, keyed by command. */
 function engine(on: any, answers: Record<string, unknown> = {}): Harness {
-  const h: Harness = { inflowCalls: [], files: new Map(), spawned: [], registeredAgents: [], notices: [] }
+  const h: Harness = { inflowCalls: [], inflowArgv: [], files: new Map(), spawned: [], registeredAgents: [], notices: [] }
   let merges = 0
   let now = Date.UTC(2026, 11, 3, 12, 0, 0)
   on('command.register', (_: unknown, e: any) => ({ value: { command: e.name } }))
@@ -128,6 +129,7 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
     const flag = args.includes('--bead') ? '--bead' : args.includes('--ticket') ? '--ticket' : null
     const id = flag ? ` ${args[args.indexOf(flag) + 1]}` : ''
     h.inflowCalls.push(`${cmd}${id}`)
+    h.inflowArgv.push(args)
     const defaults: Record<string, unknown> = {
       'make preflight': PREFLIGHT,
       'make start': { ok: true },
@@ -767,7 +769,44 @@ test('show_plan refuses an unapproved plan and shows nothing', async ($: any, on
   await ui.unmount()
 })
 
-test('show_plan refuses while a run is running or paused', async ($: any, on: any) => {
+test('show_plan passes the epic to the CLI', async ($: any, on: any) => {
+  const h = engine(on)
+  await $.session.start(start())
+  await showPlan($, 'app-e1')
+  expect(h.inflowArgv).toEqual([['plan', 'show', '--epic', 'app-e1']])
+})
+
+test('show_plan refuses while a run is paused', async ($: any, on: any) => {
+  const h = engine(on)
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(savedRun()))
+  await $.session.start(start())
+  const before = h.inflowCalls.length
+  const r = await showPlan($)
+  expect(r.result).toContain('is on the board, so the plan was not shown')
+  expect(h.inflowCalls.length).toBe(before)
+})
+
+test('a run resumed from disk after a plan was shown shows only the run when it finishes', async ($: any, on: any) => {
+  const h = engine(on)
+  await $.session.start(start())
+  await showPlan($)
+  const saved = savedRun()
+  saved.tickets['app-2'] = { ...saved.tickets['app-2'], status: 'merged', mergeCommit: 'c0' } as any
+  saved.tickets['app-1']!.dependsOn = []
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
+  const ui = await $.ui.mount(PANE('terminal'))
+  await $.command.run({ command: 'inflow', args: 'resume' })
+  await settle()
+  await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'Done.', agentId: 'ag-1' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
+  await settle()
+  expect((await rowTexts(ui)).slice(2)).toEqual(['completed    app-1 One', 'completed    app-2 Two'])
+  await ui.unmount()
+})
+
+test('show_plan refuses while a run is running', async ($: any, on: any) => {
   const h = engine(on)
   await $.session.start(start())
   await preview($)

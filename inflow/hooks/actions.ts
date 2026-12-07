@@ -120,6 +120,7 @@ export async function resume($: Engine): Promise<string> {
   if (synced.code !== 0) return `Run ${s.runId} was not resumed: its beads could not be brought in line with it: ${inflowError(synced)}`;
   const corrected: { id: string; from: string; to: string }[] = synced.out.corrected ?? [];
   rt.state = s;
+  rt.planned = null;
   await registerAgentTypes($, s.config);
   await mutate($, (st) => m.prepareResume(st));
   const fixed = corrected.length ? ['Corrected in beads to match the run:', ...corrected.map((c) => `- ${c.id}: ${c.from} to ${c.to}`)].join('\n') : '';
