@@ -1,7 +1,7 @@
 // Notice when something other than the run changes the project's beads while a run is active. A snapshot of
 // every bead is kept beside the run marker; each bead write the run makes compares it with what beads says
 // now, and reports what changed that the run did not do itself. It never blocks or undoes anything.
-import { existsSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { bdRunner } from '../bd/run.ts';
 import { activeRun, seenFile } from '../run-marker.ts';
@@ -80,28 +80,33 @@ function merge(...lists: OutsideChange[][]): OutsideChange[] {
   return [...by.values()];
 }
 
-function load(repo: string, runId: string): Snapshot | null {
+type Seen = { beads: Snapshot; stale: string[] };
+
+function load(repo: string, runId: string): Seen | null {
   try {
     const f = seenFile(repo);
     if (!existsSync(f)) return null;
     const j = JSON.parse(readFileSync(f, 'utf8'));
-    return j && j.runId === runId && j.beads && typeof j.beads === 'object' ? (j.beads as Snapshot) : null;
+    if (!(j && j.runId === runId && j.beads && typeof j.beads === 'object')) return null;
+    return { beads: j.beads as Snapshot, stale: Array.isArray(j.stale) ? j.stale.map(String) : [] };
   } catch {
     return null;
   }
 }
 
-function save(repo: string, runId: string, beads: Snapshot): void {
+/** `stale` lists beads the run wrote since `beads` was taken: their saved state is out of date, so a diff skips them. */
+function save(repo: string, runId: string, beads: Snapshot, stale: string[] = []): void {
   const f = seenFile(repo);
   mkdirSync(dirname(f), { recursive: true });
-  writeFileSync(f, JSON.stringify({ runId, beads }) + '\n');
+  writeFileSync(f, JSON.stringify({ runId, beads, stale }) + '\n');
 }
 
-export function removeSeen(repo: string): void {
+/** Save without ever throwing: the check must not fail the write. */
+function trySave(repo: string, runId: string, beads: Snapshot, stale: string[] = []): void {
   try {
-    rmSync(seenFile(repo), { force: true });
+    save(repo, runId, beads, stale);
   } catch {
-    // Nothing to remove.
+    // Best effort.
   }
 }
 
@@ -131,18 +136,27 @@ export function withOutsideCheck<T>(repo: string, touched: string[], fn: () => T
   const runId = run.runId;
 
   let bd: ReturnType<typeof bdRunner> | null = null;
-  let saved: Snapshot | null = null;
+  let seen: Seen | null = null;
   let before: Snapshot | null = null;
   let error: string | undefined;
   try {
     bd = bdRunner(repo);
-    saved = load(repo, runId);
+    seen = load(repo, runId);
     before = snapshot(bd);
   } catch (e) {
     error = (e as Error).message;
   }
-  if (!bd || !before) return { result: fn(), changedOutside: [], outsideCheckError: error };
-  const first = saved ? diffSnapshots(saved, before) : [];
+  const uniq = (...l: string[][]) => [...new Set(l.flat())];
+  if (!bd || !before) {
+    // The write goes ahead unchecked. Keep what was seen, and mark the touched beads so the next check skips them.
+    try {
+      const result = fn();
+      return { result, changedOutside: [], outsideCheckError: error };
+    } finally {
+      if (seen) trySave(repo, runId, seen.beads, uniq(seen.stale, touched));
+    }
+  }
+  const first = seen ? diffSnapshots(seen.beads, before, seen.stale) : [];
 
   let result: T;
   try {
@@ -151,23 +165,26 @@ export function withOutsideCheck<T>(repo: string, touched: string[], fn: () => T
     try {
       // Keep what was seen before, with only the run's own beads refreshed, so an outside change is still reported next time.
       const after = snapshot(bd);
-      const base: Snapshot = { ...(saved ?? before) };
+      const base: Snapshot = { ...(seen?.beads ?? before) };
       for (const id of touched) {
         if (after[id]) base[id] = after[id];
         else delete base[id];
       }
-      save(repo, runId, base);
+      save(repo, runId, base, seen?.stale ?? []);
     } catch {
-      // Best effort.
+      // The refresh failed: the touched beads are unknown until a snapshot succeeds.
+      trySave(repo, runId, seen?.beads ?? before, uniq(seen?.stale ?? [], touched));
     }
     throw e;
   }
   try {
     const after = snapshot(bd);
     const second = diffSnapshots(before, after, touched);
-    save(repo, runId, after);
+    trySave(repo, runId, after);
     return { result, changedOutside: merge(first, second) };
   } catch (e) {
+    // `before` is good, and `first` was found against it. Save it, with the run's own write marked as not yet seen.
+    trySave(repo, runId, before, touched);
     return { result, changedOutside: first, outsideCheckError: (e as Error).message };
   }
 }

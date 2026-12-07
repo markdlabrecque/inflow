@@ -31,7 +31,7 @@ bead's position in the plan file is saved with it.
 `beads claim | close | drop | detach | sync` and `make finish` print `{ ok: true, ... }`. When something other than the
 run changed the project's beads since the run's last bead write, the output also has
 `changedOutside: [{ id, change: 'added' | 'deleted' | 'changed', fields }]`, reported once. If the check itself fails,
-the write still counts and the output has `outsideCheckError` instead. The run's own writes are never reported.
+the write still counts and the output has `outsideCheckError`, next to any changes found before the write. Beads the run wrote are left out of the next check. The run's own writes are never reported.
 
 ## Data
 

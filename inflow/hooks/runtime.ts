@@ -238,7 +238,7 @@ async function stopAgent($: Engine, agentId: string): Promise<void> {
   }
 }
 
-/** Say once that something other than the run changed beads. The run goes on; a failed notice fails nothing. */
+/** The text of the notice that something other than the run changed beads. */
 export function outsideNotice(changes: { id: string; change: string; fields?: string[] }[]): string {
   return [
     "Something other than this run changed the project's beads while it was running:",
@@ -247,6 +247,7 @@ export function outsideNotice(changes: { id: string; change: string; fields?: st
   ].join('\n');
 }
 
+/** Say once that something other than the run changed beads. The run goes on; a failed notice fails nothing. */
 async function reportOutside($: Engine, r: InflowOut): Promise<void> {
   try {
     const changes = r.out?.changedOutside;
