@@ -28,7 +28,7 @@ Plan named by the person (may be empty): $ARGUMENTS
    - No `.claude/inflow.yaml`: `/inflow init`, then commit it.
    - `bd` could not be installed: the message says why; the next run retries.
    - Several approved plans: ask which, then call `preview_run` again with its id.
-3. Show the preview: the beads in dependency order with their models, what starts now, and anything left out (beads
+3. Show the preview: the checkout folder and branch, the beads in dependency order with their models, what starts now, and anything left out (beads
    dropped in an earlier run and what waits on them). Ask whether to start.
 4. Only on a clear yes, call `start_run`. The person can also press Start on the Inflow board. Either way the checks
    run again.

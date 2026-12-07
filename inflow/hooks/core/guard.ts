@@ -51,8 +51,8 @@ const resolvable = (w: string) => !!w && !/^[~$<]/.test(w) && !w.startsWith('/de
 
 /** One word of a command, quotes removed. A command substitution in it reads `$()`. */
 type Word = { text: string; quoted: boolean };
-/** A simple command: its words, and the files its redirections write. */
-type Simple = { words: Word[]; writes: string[] };
+/** A simple command: its words, and the files its redirections write. `grouped` when it follows a `{`. */
+type Simple = { words: Word[]; writes: string[]; grouped?: boolean };
 type Heredoc = { end: Word; tabs: boolean; reader: Simple; pipeline: Simple[] };
 /** Shared by the nested scans of one command. The limits keep deep nesting from hanging the guard. */
 type Scan = { out: Simple[]; depth: number; steps: number };
@@ -63,11 +63,37 @@ const MAX_STEPS = 10_000;
 const KEYWORDS = ['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!'];
 const REDIRECT = /&>>?\|?|>>?[|&]?|<<<|<<-?|<[&>]?/y;
 
-/** Where the command name is: past env assignments and the given wrapper words. */
+/** Where the command name is: past env assignments, the given wrapper words, `timeout 5`, and substitutions, which can be empty. */
 function commandIndex(ws: string[], skip: string[]): number {
   let i = 0;
-  while (i < ws.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(ws[i]!) || skip.includes(ws[i]!))) i++;
+  for (; i < ws.length; i++) {
+    if (ws[i] === 'timeout') {
+      while (ws[i + 1]?.startsWith('-')) i++;
+      i++; // the duration
+    } else if (ws[i] !== '$()' && !/^[A-Za-z_][A-Za-z0-9_]*=/.test(ws[i]!) && !skip.includes(ws[i]!)) break;
+  }
   return i;
+}
+
+const SHELL = /^(\S*\/)?(ba|z|da|k)?sh$|^\$\{?(SHELL|BASH)\}?$/;
+/** Builtins that run text they are given. */
+const RUNS_TEXT = new Set(['eval', 'source', '.', 'trap', 'alias']);
+/** Commands that only print, search or look up their arguments, so a shell's name there runs nothing. */
+const ONLY_NAMES = new Set(['echo', 'printf', 'grep', 'egrep', 'fgrep', 'rg', 'which', 'type', 'man', 'ls', 'cat', 'git']);
+/** An interpreter, and the calls with which its code starts a shell. */
+const INTERPRETER = /^(\S*\/)?(python|node|perl|ruby|php|[gmn]?awk|deno|bun)[\d.]*$/;
+const STARTS_SHELL = /\b(subprocess|child_process|popen)\b|\bsystem\s*[("'`]/i;
+
+/**
+ * Whether a command may run text found elsewhere in the line: `bash -c "..."`, `eval`, `... | sh`,
+ * a script the line just wrote. Any argument naming a shell counts, since wrappers are many.
+ */
+function mayRunText(cmd: Simple, line: string): boolean {
+  const ws = cmd.words.map((w) => w.text);
+  const i = commandIndex(ws, [...SKIP_WORDS, ...KEYWORDS]);
+  const name = ws[i] ?? '';
+  if (STARTS_SHELL.test(line) && ws.slice(i).some((w) => INTERPRETER.test(w))) return true;
+  return RUNS_TEXT.has(name) || SHELL.test(name) || (!ONLY_NAMES.has(name) && ws.slice(i).some((w) => SHELL.test(w)));
 }
 
 /** Whether a command is a shell, which runs what it reads. After a wrapper's options (`sudo -u x bash`), any word counts. */
@@ -75,7 +101,7 @@ function isShell(cmd: Simple): boolean {
   const ws = cmd.words.map((w) => w.text);
   const i = commandIndex(ws, [...SKIP_WORDS, ...KEYWORDS]);
   const names = i > 0 && ws[i]?.startsWith('-') ? ws.slice(i) : ws.slice(i, i + 1);
-  return names.some((w) => /^(\S*\/)?(ba|z|da)?sh$/.test(w));
+  return names.some((w) => SHELL.test(w));
 }
 
 /**
@@ -137,8 +163,10 @@ function scanShell(src: string, scan: Scan, textOnly = false): void {
         return '$(())';
       }
       i += 2;
+      const start = i;
       nested(() => commands(true));
-      return '$()';
+      // The current folder, or one above it in the same checkout: close enough to resolve a path.
+      return /^\s*(pwd|git rev-parse --show-toplevel)\s*\)$/.test(src.slice(start, i)) ? '.' : '$()';
     }
     if (src.startsWith('${', i)) {
       const start = i;
@@ -196,13 +224,15 @@ function scanShell(src: string, scan: Scan, textOnly = false): void {
   /** Read a heredoc's body, which starts at i. It is text, unless a shell reads it. */
   const heredoc = ({ end, tabs, reader, pipeline }: Heredoc) => {
     let body = '';
+    let continued = false; // after a backslash-newline, the next line can't be the delimiter
     for (;;) {
       if (i >= src.length) throw new Error('unclosed heredoc');
       const eol = src.indexOf('\n', i);
       const raw = src.slice(i, eol < 0 ? src.length : eol);
       const line = tabs ? raw.replace(/^\t+/, '') : raw;
       i = eol < 0 ? src.length : eol + 1;
-      if (line === end.text) break;
+      if (line === end.text && !continued) break;
+      continued = !end.quoted && /\\*$/.exec(raw)![0].length % 2 === 1;
       body += `${line}\n`;
     }
     if (!end.quoted) nested(() => scanShell(body, scan, true));
@@ -239,7 +269,10 @@ function scanShell(src: string, scan: Scan, textOnly = false): void {
       else if (!op) {
         const first = cmd.words.length === 0;
         if (!w.quoted) {
-          if (first && (w.text === '{' || w.text === '}')) return;
+          if (first && (w.text === '{' || w.text === '}')) {
+            cmd.grouped = true;
+            return;
+          }
           if (first && w.text === 'esac' && open.at(-1) === 'case') open.pop();
           if (w.text === 'case' && cmd.words.every((k) => KEYWORDS.includes(k.text))) open.push('case');
         }
@@ -263,7 +296,7 @@ function scanShell(src: string, scan: Scan, textOnly = false): void {
         endCommand();
         i++;
         for (const h of heredocs.splice(0)) heredoc(h);
-      } else if (/\s/.test(c)) {
+      } else if (c === ' ' || c === '\t') {
         endWord();
         i++;
       } else if (c === '#' && !word) {
@@ -328,16 +361,23 @@ function splitLoosely(command: string): Simple[] {
   });
 }
 
-/** The simple commands in a shell command, including those in substitutions. Best effort. */
-function simpleCommands(command: string): { words: string[]; writes: string[] }[] {
+type Command = { words: string[]; writes: string[]; grouped?: boolean };
+
+/**
+ * The simple commands in a shell command, including those in substitutions. Best effort. When the
+ * command may run text as shell, the loose split is a second reading, because it looks inside quotes
+ * and heredocs.
+ */
+function readings(command: string): Command[][] {
   const scan: Scan = { out: [], depth: 0, steps: 0 };
-  let found = scan.out;
+  let found: Simple[][];
   try {
     scanShell(command, scan);
+    found = scan.out.some((c) => mayRunText(c, command)) ? [scan.out, splitLoosely(command)] : [scan.out];
   } catch {
-    found = splitLoosely(command);
+    found = [splitLoosely(command)];
   }
-  return found.map((c) => ({ words: c.words.map((w) => w.text), writes: c.writes }));
+  return found.map((cmds) => cmds.map((c) => ({ ...c, words: c.words.map((w) => w.text) })));
 }
 
 /**
@@ -345,15 +385,24 @@ function simpleCommands(command: string): { words: string[]; writes: string[] }[
  * redirections and common file commands, not what an interpreter or build tool does.
  */
 export function shellWrites(command: string, cwd: string): string[] {
+  return [...new Set(readings(command).flatMap((cmds) => writesOf(cmds, cwd)))];
+}
+
+function writesOf(cmds: Command[], cwd: string): string[] {
   const out: string[] = [];
-  let dir = cwd;
-  for (const { words: ws, writes } of simpleCommands(command)) {
-    for (const target of writes) if (resolvable(target)) out.push(normalize(target, dir));
+  let dirs = [cwd]; // the folders the command may be in
+  const add = (path: string) => {
+    if (resolvable(path)) out.push(...dirs.map((d) => normalize(path, d)));
+  };
+  for (const { words: ws, writes, grouped } of cmds) {
+    writes.forEach(add);
     const i = commandIndex(ws, SKIP_WORDS);
     const cmd = (ws[i] ?? '').replace(/^.*\//, '');
     const args = ws.slice(i + 1);
     if (cmd === 'cd') {
-      dir = args[0] && resolvable(args[0]) ? normalize(args[0], dir) : '/unknown';
+      const next = dirs.map((d) => (args[0] && resolvable(args[0]) ? normalize(args[0], d) : '/unknown'));
+      // A group may be a function never called or one side of a pipe, so its cd may not last.
+      dirs = grouped ? [...new Set([...dirs, ...next])].slice(0, 20) : [...new Set(next)];
       continue;
     }
     let paths: string[] = [];
@@ -377,7 +426,7 @@ export function shellWrites(command: string, cwd: string): string[] {
       }
       paths = script ? files : files.slice(1);
     }
-    for (const p of paths) if (resolvable(p)) out.push(normalize(p, dir));
+    paths.forEach(add);
   }
   return out;
 }
@@ -387,7 +436,7 @@ type GitCall = { sub: string; args: string[] };
 /** Split a shell command into simple commands and pick out each git invocation. Best effort. */
 export function gitCalls(command: string): GitCall[] {
   const calls: GitCall[] = [];
-  for (const { words } of simpleCommands(command)) {
+  for (const { words } of readings(command).flat()) {
     let i = commandIndex(words, GIT_SKIP_WORDS);
     if (!/(^|\/)git$/.test(words[i] ?? '')) continue;
     i++;
@@ -450,7 +499,7 @@ const BEADS_DENIED =
 
 /** Whether a shell command runs bd, bare or by path, past env assignments and wrappers. Best effort. */
 export function runsBd(command: string): boolean {
-  return simpleCommands(command).some(({ words }) => /(^|\/)bd$/.test(words[commandIndex(words, SKIP_WORDS)] ?? ''));
+  return readings(command).flat().some(({ words }) => /(^|\/)bd$/.test(words[commandIndex(words, SKIP_WORDS)] ?? ''));
 }
 
 /** A Bash command: every git call in it, and every file it writes, as far as can be told. */

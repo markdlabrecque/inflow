@@ -163,6 +163,40 @@ test('real writes, git calls and bd calls are caught, also in substitutions', ()
   assert.deepEqual(shellWrites('cd src && echo "$(echo x > "a b.js")" > out', '/r'), ['/r/src/out', '/r/src/a b.js']);
 });
 
+test('text a shell runs is still checked', () => {
+  for (const c of ['git merge main', 'touch a.js', 'echo x > a.js', 'bd list']) {
+    const commands = [
+      `bash -c "cd src; ${c}"`,
+      `sh -c 'true\n${c}'`,
+      `timeout 5 bash -c "true && ${c}"`,
+      `$SHELL -c "true; ${c}"`,
+      `docker exec web bash -c "true; ${c}"`,
+      `eval "true; ${c}"`,
+      `trap "true; ${c}" EXIT`,
+      `x='true; ${c}'; bash -c "$x"`,
+      `bash <<< "true; ${c}"`,
+      `echo "true; ${c}" | bash`,
+      `timeout 5 bash <<EOF\n${c}\nEOF`,
+      `source /dev/stdin <<EOF\n${c}\nEOF`,
+      `(bash) <<EOF\n${c}\nEOF`,
+      `cat <<EOF | (bash)\n${c}\nEOF`,
+      `cat <<EOF |\n${c}\nEOF\nbash`,
+      `bash -c "$(cat <<'EOF'\n${c}\nEOF\n)"`,
+      `cat > /tmp/s.sh <<'EOF'\n${c}\nEOF\nbash /tmp/s.sh`,
+      `python3 - <<'EOF'\nimport os\nos.system("""\n${c}\n""")\nEOF`,
+      // Not text: substitutions that may be empty, odd blanks before a #, a backslash before a heredoc's end.
+      `$(true) ${c}`,
+      `timeout $(echo 5) ${c}`,
+      `echo a #; ${c}`,
+      `cat <<EOF\nx\\\nEOF\n'\nEOF\n${c} #'`,
+    ];
+    if (c === 'bd list') for (const command of commands) assert.equal(runsBd(command), true, command);
+    else refused(commands);
+  }
+  refused(['f() { cd /tmp; }; touch a.js', '{ cd /tmp; } | cat; touch a.js', 'echo x > "$(pwd)/a.js"', 'echo x > "$(git rev-parse --show-toplevel)/a.js"']);
+  allowed(['echo "x; git merge main" | grep -v bash', 'python3 -c "print(1) if n>3 else 0" # the system']);
+});
+
 test('malformed or deeply nested commands are still checked, and neither crash nor hang', { timeout: 20_000 }, () => {
   const levels = Array.from({ length: 40 }, (_, n) => n);
   refused([
