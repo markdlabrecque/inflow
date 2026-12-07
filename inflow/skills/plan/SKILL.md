@@ -63,7 +63,8 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
 5. **Tickets.**
    - *Ticket input with gaps.* For each such ticket, write the updated description: keep the author's text as it
      is and add the settled requirements (acceptance criteria, scope, decisions). Requirements belong in the ticket;
-     implementation detail can live only in the bead. Show the exact new text per ticket and ask permission.
+     implementation detail can live only in the bead. Show the exact new text per ticket and ask permission (through
+     a coordinator, you may ask together with graph approval: see step 9).
      - Yes: save the text to a file, then `inflow tracker update --ticket 12 --body-file /tmp/...`. It re-reads the
        ticket and refuses if someone changed it since you read it, or if your text drops any of the author's lines.
        On `ticket_changed`, read it again and re-check with the person.
@@ -92,7 +93,11 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
    reason: `haiku` for mechanical work the gates fully verify, `sonnet` for the normal case, `opus` for work that
    can't be split sensibly.
 
-8. **Write the plan file** (JSON) and run `inflow plan write --file /tmp/inflow-plan.json`:
+8. **Write the plan file** (JSON). First run `inflow plan write --dry-run --file /tmp/inflow-plan.json`: it checks the
+   plan like a real write and writes nothing. It returns `text` (what `inflow plan show` will print, new beads shown by
+   key), `pendingUpdates` (tickets with gaps whose update you haven't made through inflow yet) and `problems` (fix
+   these; nothing else can proceed). Then, once every ticket step is settled, run
+   `inflow plan write --file /tmp/inflow-plan.json`:
 
    ```json
    {
@@ -141,6 +146,12 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
    reason, ticket link, and each edge with its reason. Ask for approval. They may change models, edges or beads: edit
    the file, write again, show again. Only on a clear yes run `inflow plan approve`. Any later write clears the
    approval.
+
+   *Through a coordinator.* When you reach the person only through a coordinator, you may ask in one message for the
+   ticket updates (the exact new text per ticket in `pendingUpdates`) and for approval of the graph, using the dry
+   run's `text`. After their yes, make the updates, mark those tickets `updated`, write, and run `inflow plan show`.
+   If the written `text` differs from what they approved (apart from ids replacing keys), show it and ask again
+   before `inflow plan approve`.
 
 10. **Hand over.** Tell them the plan id, and that `/inflow:make` runs it (after `/inflow init` if the repository has
     no `.claude/inflow.yaml` yet). An unapproved plan is not done: make will refuse it.
