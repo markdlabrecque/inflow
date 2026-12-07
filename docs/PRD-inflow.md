@@ -300,6 +300,10 @@ way, and the state file is written after every transition, so it is never behind
 
 Unchanged, plus: workflow agents may not run `bd` or write under `.beads/`.
 
+The text of `bash -c "..."` is read as commands. When a shell runs text the guard can't fully read (a script file, a
+variable, piped input, `eval`), all quoted text in the line is checked as if it were commands. During a run the main
+conversation may still `git push`; agents may not.
+
 ## CLI
 
 Every command prints JSON; exit 0 means it ran, exit 1 `{ ok: false, error }`.
