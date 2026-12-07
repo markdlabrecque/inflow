@@ -5,6 +5,7 @@ import type { Config } from '../cli/src/config-types.ts';
 import * as m from './core/machine.ts';
 import { bump } from './board-state.ts';
 import { agentPrompt, agentTypeName, AGENT_SYSTEM_PROMPT, branch, handoffDir, runDir, worktree } from './core/prompt.ts';
+import type { Group } from './core/groups.ts';
 import type { RunState, Ticket, TicketStatus } from './core/state.ts';
 
 export type InflowOut = { code: number; out: any };
@@ -22,7 +23,9 @@ export const rt: {
   env?: Record<string, string> | null;
   /** A previewed run: the make preflight it came from, waiting for Start. */
   pending: { root: string; epic: string | null; preflight: any } | null;
-} = { state: null, nodeBin: null, reportTool: null, agentTypes: {}, timers: {}, chain: Promise.resolve(), beadChain: Promise.resolve(), pending: null };
+  /** An approved plan shown on the board, nothing started. */
+  planned: { epic: string; title: string; branch: string | null; beads: { id: string; title: string; group: Group }[] } | null;
+} = { state: null, nodeBin: null, reportTool: null, agentTypes: {}, timers: {}, chain: Promise.resolve(), beadChain: Promise.resolve(), pending: null, planned: null };
 
 export const runsRoot = (root: string) => `${root}/.claude/inflow-runs`;
 export const activeFile = (root: string) => `${runsRoot(root)}/active`;

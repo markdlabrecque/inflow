@@ -199,10 +199,8 @@ export function planProblems(p: Plan): string[] {
   return problems;
 }
 
-/** The plan as text for the person: beads in dependency order, each with its model, ticket and edges with reasons. */
-export function renderPlan(p: Plan): string {
-  const byId = new Map(p.beads.map((b) => [b.id, b]));
-  const byKey = new Map(p.beads.map((b) => [b.meta.key, b]));
+/** The bead ids of a plan in the order `inflow plan show` lists them. */
+export function planOrder(p: Plan): string[] {
   // Beads without a saved position come first, as given; the rest by position, then key.
   const sorted = [...p.beads.filter((b) => b.meta.order === undefined), ...p.beads.filter((b) => b.meta.order !== undefined).sort((x, y) => x.meta.order! - y.meta.order! || x.meta.key.localeCompare(y.meta.key))];
   // Blockers are visited in the same order, not the order beads returns them. A plan with no saved
@@ -214,6 +212,14 @@ export function renderPlan(p: Plan): string {
     sorted.map((b) => b.id),
     new Map(p.beads.map((b) => [b.id, blockers(b)])),
   );
+  return order;
+}
+
+/** The plan as text for the person: beads in dependency order, each with its model, ticket and edges with reasons. */
+export function renderPlan(p: Plan): string {
+  const byId = new Map(p.beads.map((b) => [b.id, b]));
+  const byKey = new Map(p.beads.map((b) => [b.meta.key, b]));
+  const order = planOrder(p);
   const lines = [`Plan ${p.epic.id}: ${p.epic.title} (${p.epic.approved ? 'approved' : 'not approved'})`, ''];
   order.forEach((id, n) => {
     const b = byId.get(id)!;
