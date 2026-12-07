@@ -84,4 +84,5 @@ test('shorten cuts with an ellipsis', () => {
   assert.equal(shorten('hello', 5), 'hello');
   assert.equal(shorten('hello', 1), '…');
   assert.equal(shorten('hello', 0), '');
+  assert.equal(shorten('one\ntwo\n\n  three', 40), 'one two three');
 });

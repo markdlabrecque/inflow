@@ -40,7 +40,8 @@ export function boardGroups(s: RunState): Record<Group, Ticket[]> {
 }
 
 /** Cut text to width characters, ending in an ellipsis when it was cut. */
-export function shorten(text: string, width: number): string {
+export function shorten(raw: string, width: number): string {
+  const text = raw.replace(/\s+/g, ' ');
   if (width <= 0) return '';
   if (text.length <= width) return text;
   if (width === 1) return '…';

@@ -651,6 +651,8 @@ test('a bead that needs a decision is listed first with its buttons, a running b
   const one = await ui.find({ key: 'x-app-1' })
   expect(two).toBeDefined()
   expect(one).toBeDefined()
+  const keys = (await ui.findAll({ type: 'Button' })).map((b: any) => b.key)
+  expect(keys.indexOf('x-app-2') >= 0 && keys.indexOf('x-app-2') < keys.indexOf('x-app-1')).toBe(true)
   expect(await ui.find({ type: 'Text', text: /^needs a decision · verify · attempt 1 · / })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /gates failed three times/ })).toBeDefined()
   for (const k of ['retry', 'guide', 'goto', 'block', 'drop']) expect(await ui.find({ key: `${k}-app-2` })).toBeDefined()
@@ -687,7 +689,7 @@ test('with 24 beads in a 40-column pane no row label is longer than the pane', a
     saved.tickets[id] = {
       ...base, iid: id, ref: id, dependsOn: [], title: `A rather long title for bead number ${i + 1} that cannot fit`,
       status: statuses[i % 4], stage: i % 4 === 0 ? 'implement' : null, step: null, visits: i % 4 === 0 ? { implement: 1 } : {},
-      mergeCommit: 'abcdef0123456789', dropped: { by: 'pane', reason: 'no longer needed because of a long reason', at: 0 },
+      mergeCommit: 'abcdef0123456789', dropped: { by: 'pane', reason: 'no longer needed\nbecause of a long\nreason that goes on and on', at: 0 },
     }
   }
   h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
@@ -699,6 +701,29 @@ test('with 24 beads in a 40-column pane no row label is longer than the pane', a
     expect(label.length > 0).toBe(true)
     expect(label.length <= 40).toBe(true)
   }
+  for (const t of await ui.findAll({ type: 'Text', text: /^dropped: / })) {
+    expect(t.text.includes('\n')).toBe(false)
+    expect(t.text.length <= 38).toBe(true)
+  }
   expect(await ui.find({ type: 'Text', text: /^Completed \(6, 6 dropped\)$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a blocked bead shows blocked and its reason, not a stage', async ($: any, on: any) => {
+  const h = engine(on)
+  const saved = slotRun()
+  const t = saved.tickets['app-2']
+  t.status = 'blocked'
+  t.stage = null
+  t.escalation = null
+  t.history = [...(t.history ?? []), { at: 0, source: 'pane', event: 'blocked', detail: 'waiting on a vendor' }]
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
+  await $.session.start(start())
+  const ui = await $.ui.mount(PANE('terminal'))
+  expect(await ui.find({ type: 'Text', text: /^needs a decision · blocked$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /^blocked: waiting on a vendor$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /starting|blocked at start/ })).toBeUndefined()
+  expect(await ui.find({ key: 'retry-app-2' })).toBeDefined()
   await ui.unmount()
 })

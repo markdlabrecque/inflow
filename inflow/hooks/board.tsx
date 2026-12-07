@@ -40,10 +40,17 @@ async function toggle($: Engine, iid: string): Promise<void> {
 }
 
 /** Line 2 of a bead's row: what it is doing, waiting for, or how it ended. */
+/** Why a bead is blocked: the detail of its last 'blocked' history entry, if any. */
+function blockReason(t: Ticket): string | undefined {
+  for (let i = t.history.length - 1; i >= 0; i--) if (t.history[i]!.event === 'blocked') return t.history[i]!.detail;
+  return undefined;
+}
+
 function detail(s: RunState, t: Ticket): string {
   if (t.status === 'waiting') return m.waitingFor(s, t);
   if (t.status === 'merged') return `merged as ${t.mergeCommit?.slice(0, 10) ?? ''}`;
   if (t.status === 'dropped') return `dropped: ${t.dropped?.reason ?? ''}; branch kept`;
+  if (t.status === 'blocked') return 'needs a decision · blocked';
   if (needsDecision(t)) return `needs a decision · ${progressLine(s, t)}`;
   return progressLine(s, t);
 }
@@ -159,9 +166,9 @@ export async function renderBoard($: Engine, e: any) {
             <Box key={b.id} flexDirection="column">
               <Text>{shorten(`${b.id} ${b.title}`, width)}</Text>
               <Box paddingLeft={2}>
-              <Text dimColor>
-                {shorten(`${g.ready.includes(b.id) ? 'starts now' : b.dependsOn.length ? `waiting on ${b.dependsOn.join(', ')}` : 'waiting for a free slot'} · ${b.model}`, width - 2)}
-              </Text>
+                <Text dimColor>
+                  {shorten(`${g.ready.includes(b.id) ? 'starts now' : b.dependsOn.length ? `waiting on ${b.dependsOn.join(', ')}` : 'waiting for a free slot'} · ${b.model}`, width - 2)}
+                </Text>
               </Box>
             </Box>
           ))}
@@ -220,14 +227,16 @@ export async function renderBoard($: Engine, e: any) {
         </Box>
         {stuck && (
           <Box paddingLeft={2}>
-            <Text color={STATUS_COLOR[t.status]}>{`${t.status} at ${t.escalation?.stage ?? t.stage ?? 'start'}: ${t.escalation?.reason ?? ''}`}</Text>
+            <Text color={STATUS_COLOR[t.status]}>{t.status === 'blocked'
+                ? `blocked${blockReason(t) ? `: ${blockReason(t)}` : ''}`
+                : `${t.status} at ${t.escalation?.stage ?? t.stage ?? 'start'}: ${t.escalation?.reason ?? ''}`}</Text>
           </Box>
         )}
         {open && t.model && (
           <Box paddingLeft={2}>
-          <Text dimColor>
-            {`implement model: ${t.model.current}${t.model.stepUps.length ? ` (stepped up ${t.model.stepUps.map((u) => `${u.from} to ${u.to}`).join(', ')})` : ''}`}
-          </Text>
+            <Text dimColor>
+              {`implement model: ${t.model.current}${t.model.stepUps.length ? ` (stepped up ${t.model.stepUps.map((u) => `${u.from} to ${u.to}`).join(', ')})` : ''}`}
+            </Text>
           </Box>
         )}
         {open && failed && (
