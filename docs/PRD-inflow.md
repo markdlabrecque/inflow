@@ -250,6 +250,10 @@ changes and an unfinished merge still stop the run at once. Gates that already p
 The prompt inflow adds to the `implement` stage lists the bead's gates and their commands (gates in gate stages and
 `merge.required_gates`, in config order, without duplicates) and asks the agent to run them and fix failures before
 reporting done. With no gates the section is left out.
+After a gate stage passes, the prompt of every later agent stage (custom missions included) names the gates that passed
+and the commit they ran on, and tells the agent not to rerun them without a specific reason; a targeted command to check
+a concern is still allowed. The note is cleared when a gate run fails and when the bead goes back to `implement` or into
+conflict resolution, so it never describes an older commit. It is kept in the run state, so it survives a resume.
 
 ### Mission variables
 

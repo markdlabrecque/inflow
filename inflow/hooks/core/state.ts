@@ -78,6 +78,8 @@ export type Ticket = {
   resolution?: { by: HistoryEntry['source']; decision: Decision['kind']; at: number } | null;
   /** Who dropped the ticket and why. */
   dropped?: { by: HistoryEntry['source']; reason: string; at: number } | null;
+  /** Gates that passed in gate stages on this commit. Cleared when a gate run fails or the bead goes back to implement or conflict resolution. Absent in older runs. */
+  gatesPassed?: { gates: string[]; commit: string } | null;
   warnings: string[];
   /** Label writes that failed after their retries, for /inflow sync-labels. Optional: older runs lack it. */
   labelFailures?: Array<'start' | 'merged' | 'dropped'>;
@@ -136,6 +138,7 @@ export function newTicket(t: {
     escalation: null,
     lastSummary: null,
     mergeCommit: null,
+    gatesPassed: null,
     warnings: [],
     history: [],
   };
