@@ -32,7 +32,9 @@ Plan named by the person (may be empty): $ARGUMENTS
    dropped in an earlier run and what waits on them). Ask whether to start.
 4. Only on a clear yes, call `start_run`. The checks run again.
 5. While it runs, beads move through their stages in the background. When the run posts an escalation, decide with
-   the `resolve` tool (retry with guidance, goto a stage, block, drop, or ask_user to ask the person). Don't edit
+   the `resolve` tool (retry with guidance, goto a stage, block, drop, or ask_user to ask the person). inflow wakes
+   the conversation when a bead escalates and when the run completes or halts; on completed or halted, post the
+   summary to the person first, then act on it. Don't edit
    files or run git commands that change the integration checkout: the guardrails refuse them, and only the run's
    merges move the branch.
 
