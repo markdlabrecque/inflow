@@ -175,6 +175,25 @@ test('make previews the approved plan; start begins the first ready bead with it
   expect(status.text).toContain('implement model: haiku')
 })
 
+test('an outside change reported by a bead write is noticed once and the bead still starts', async ($: any, on: any) => {
+  const h = engine(on, { 'beads claim': { ok: true, changedOutside: [{ id: 'app-9', change: 'changed', fields: ['title', 'notes'] }] } })
+  await $.session.start(start())
+  await preview($)
+  await startRun($)
+  await settle()
+  const notes = h.notices.filter((n) => n.includes('changed the project'))
+  expect(notes.length).toBe(1)
+  expect(notes[0]).toContain('app-9: changed title, notes')
+  expect(notes[0]).toContain('The run continues')
+  expect(h.inflowCalls).toContain('git start app-1')
+  expect(h.spawned.length).toBe(1)
+  const implement = h.registeredAgents.find((a) => a.name === 'stage-implement')
+  const text = JSON.stringify(implement)
+  expect(text).toContain('off limits, reading included')
+  expect(text).toContain('the guard refuses bd run directly')
+  expect(text).toContain('temporary repositories')
+})
+
 test('make without an approved plan says to run /inflow:plan and starts nothing', async ($: any, on: any) => {
   const h = engine(on, {
     'make preflight': { ok: false, next: 'approve', problems: ['Plan app-e1 (Blocks) is not approved. Run /inflow:plan to review and approve it.'], warnings: [] },
