@@ -43,7 +43,7 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
 1. **Orient.** `inflow plan context`. It installs inflow's pinned `bd` if needed (tell the person if this fails: the
    message says why, and the next run retries), and lists open plans with the tickets they cover, the tracker, and
    any active run. If a run is active, stop: plans can't change while a run uses them. If the input's tickets are
-   already in an open plan, you are re-planning that plan: say so, and set `"epic"` to its id in step 6.
+   already in an open plan, you are re-planning that plan: say so, and set `"epic"` to its id in step 8.
 
 2. **Read the input.**
    - Ticket references: `inflow tracker read --tickets 12,15,19`. This returns each ticket's description, comments,
