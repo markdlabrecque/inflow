@@ -176,6 +176,12 @@ warns when it can tell. Tickets are closed by inflow at the end, not by a closin
 Agents never run `git push`. With `pull_requests` on, agents outside the pull request stage may not call no-mistakes at
 all. In that stage an agent may read its status, logs and rounds, answer, and respond with `fix` or `approve`.
 
+`git checkout`, `git switch` and `git reset` are allowed in a different repository (a separate clone), for agents and for
+the main conversation. Write it as `git -C /absolute/path checkout --detach <commit>`, or `cd /absolute/path && git ...`.
+The main conversation may also leave out the folder when its session folder is in the clone; an agent may not. The guard
+asks git which repository the folder is, and still refuses the run's checkout, its worktrees, anything inside them or
+linked to them, and any folder it cannot read (a variable, `~`, a missing folder). Every other git command is judged as before.
+
 ## Implementer model
 
 Each bead names a model (`haiku`, `sonnet` or `opus`) for the `implement` stage. `stages.implement.model` in
