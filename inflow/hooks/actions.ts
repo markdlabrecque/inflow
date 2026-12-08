@@ -7,16 +7,16 @@ import type { Group } from './core/groups.ts';
 import { type Decision, type RunState } from './core/state.ts';
 import { bump, openBoard } from './board-state.ts';
 import { personLines } from './core/summary.ts';
-import { activeFile, beadWrite, board, loadActive, mutate, registerAgentTypes, retryKeptWorktrees, rt, saveWithRetry, inflow, inflowError } from './runtime.ts';
+import { activeFile, beadWrite, board, loadActive, mutate, registerAgentTypes, retryKeptWorktrees, rt, saveFailureReply, saveWithRetry, inflow, inflowError } from './runtime.ts';
 
 /** Apply a decision from a command or the resolve tool: the one resolver. */
 export async function decide($: Engine, iid: string, d: Decision, source: 'command' | 'main'): Promise<string> {
   if (!rt.state || rt.state.status === 'complete') return 'No workflow run is active in this session.';
   const id = iid.replace(/^#/, '');
-  const out = await mutate($, (st, now) => m.resolve(st, id, d, now, source));
+  const out = await mutate($, (st, now) => m.resolve(st, id, d, now, source), { held: true });
   if (!out) return 'No workflow run is active in this session.';
   if (out.ok && d.kind === 'ask_user') await $.ui.toast(`Inflow: ${id} needs your decision`);
-  return out.message;
+  return [out.message, saveFailureReply(rt.state)].filter(Boolean).join('\n\n');
 }
 
 /** The make preflight, with the epic the person named, if any. */
@@ -79,8 +79,8 @@ export async function startRun($: Engine): Promise<string> {
   rt.state = s;
   rt.pending = null;
   rt.planned = null;
-  await mutate($, () => undefined);
-  return `Started run ${runId} on plan ${pf.epic.id} (${pf.epic.title}).\n\n${board(s)}`;
+  await mutate($, () => undefined, { held: true });
+  return `${saveFailureReply(s) || `Started run ${runId} on plan ${pf.epic.id} (${pf.epic.title}).`}\n\n${board(s)}`;
 }
 
 /** Put an approved plan on the board. Starts nothing and writes nothing. */
@@ -138,7 +138,10 @@ export async function resume($: Engine): Promise<string> {
   if (rt.state) {
     // Reconcile reads state.json from disk: save what the run knows first.
     const failed = await saveWithRetry($, rt.state);
-    if (failed) return `Run ${s.runId} was not resumed: its state could not be saved (${failed}). Fix that, then run /inflow resume again.`;
+    if (failed) {
+      rt.saveNotice = null; // This reply tells it.
+      return `Run ${s.runId} was not resumed: its state could not be saved (${failed}). Fix that, then run /inflow resume again.`;
+    }
   }
   const r = await inflow($, s.integration.root, ['git', 'reconcile', '--run-id', s.runId]);
   if (r.code !== 0) return `Could not check the run against git: ${inflowError(r)}`;
@@ -150,10 +153,10 @@ export async function resume($: Engine): Promise<string> {
   rt.state = s;
   rt.planned = null;
   await registerAgentTypes($, s.config);
-  await mutate($, (st) => m.prepareResume(st, rt.busy));
-  await retryKeptWorktrees($);
+  await mutate($, (st) => m.prepareResume(st, rt.busy), { held: true });
+  await retryKeptWorktrees($, { held: true });
   const fixed = corrected.length ? ['Corrected in beads to match the run:', ...corrected.map((c) => `- ${c.id}: ${c.from} to ${c.to}`)].join('\n') : '';
-  const head = rt.state.status === 'paused' && rt.saveFailureTold ? `Run ${s.runId} is still paused: its state could not be saved.` : `Resumed run ${s.runId}.`;
+  const head = saveFailureReply(s) || (s.status === 'paused' ? `Run ${s.runId} is still paused: its state could not be saved. Run /inflow resume again.` : `Resumed run ${s.runId}.`);
   return [head, fixed, board(s), needsDecision(s)].filter(Boolean).join('\n\n');
 }
 
@@ -168,8 +171,9 @@ export async function cancelPreview($: Engine): Promise<string> {
 /** A person stops an active ticket; it escalates with "stopped by person". */
 export async function stopTicket($: Engine, iid: string, source: 'command'): Promise<string> {
   if (!rt.state || rt.state.status === 'complete') return 'No workflow run is active in this session.';
-  const out = await mutate($, (st, now) => m.stopByPerson(st, iid, now, source));
-  return out?.message ?? 'No workflow run is active in this session.';
+  const out = await mutate($, (st, now) => m.stopByPerson(st, iid, now, source), { held: true });
+  if (!out) return 'No workflow run is active in this session.';
+  return [out.message, saveFailureReply(rt.state)].filter(Boolean).join('\n\n');
 }
 
 /** Retry the label writes that failed. */
@@ -193,7 +197,7 @@ export async function syncLabels($: Engine): Promise<string> {
       const t = st.tickets[x.iid]!;
       t.labelFailures = (t.labelFailures ?? []).filter((e) => e !== x.event);
     }
-  });
+  }, { held: true });
   const done = fixed.length ? `Wrote ${fixed.length} label change(s).` : '';
-  return [done, ...(still.length ? ['Still failing:', ...still.map((x) => `- ${x}`)] : [])].filter(Boolean).join('\n');
+  return [done, ...(still.length ? ['Still failing:', ...still.map((x) => `- ${x}`)] : []), saveFailureReply(s)].filter(Boolean).join('\n');
 }

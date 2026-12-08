@@ -20,8 +20,10 @@ export const rt: {
   chain: Promise<unknown>;
   /** Steps whose work is running in this session now. A resume leaves them alone. */
   busy: Set<object>;
-  /** The person has been told about the save failure that is still going on. */
-  saveFailureTold?: boolean;
+  /** Why the last save failed; null once a save works again. */
+  saveError?: string | null;
+  /** The message about a save failure, while the person has not got it yet. */
+  saveNotice?: string | null;
   /** Bead writes, one at a time. */
   beadChain: Promise<unknown>;
   /** The plugin environment for CLI calls; undefined until first asked. */
@@ -103,9 +105,9 @@ export async function saveWithRetry($: Engine, s: RunState): Promise<string | nu
   for (let i = 0; ; i++) {
     try {
       await save($, s);
-      return null;
+      return (rt.saveError = null);
     } catch (e) {
-      if (i >= waits.length) return (e as Error).message || String(e);
+      if (i >= waits.length) return (rt.saveError = (e as Error).message || String(e));
       await $.clock.sleep(waits[i]!);
     }
   }
@@ -207,11 +209,43 @@ export async function wake($: Engine, text: string): Promise<void> {
   }
 }
 
+const saveFailureText = (s: RunState, reason: string) =>
+  `Inflow run ${s.runId} is paused: its state could not be saved (${reason}). Work already running keeps going, nothing new starts. Fix the problem, then run /inflow resume.`;
+
+/**
+ * Send the waiting message about a save failure, if there is one. A refused prompt keeps the message for the
+ * next turn.complete. Never awaited, like wake.
+ */
+export async function sendSaveNotice($: Engine): Promise<void> {
+  const text = rt.saveNotice;
+  if (!text) return;
+  // Taken before the first await, so two callers never both send it.
+  rt.saveNotice = null;
+  if (rt.state?.status !== 'paused') return; // Resumed meanwhile.
+  try {
+    const r = await $.prompt.submit({ text });
+    if (r && r.drop === undefined) return;
+  } catch {
+    // Refused.
+  }
+  rt.saveNotice ??= text;
+  $.ui.toast(text);
+}
+
+/** For the reply to a command or tool: the save failure going on now, or ''. The reply is then the message. */
+export function saveFailureReply(s: RunState): string {
+  if (!rt.saveError) return '';
+  rt.saveNotice = null;
+  return saveFailureText(s, rt.saveError);
+}
+
 /**
  * Change the state through the machine, save it, then start whatever the schedule says.
  * Every change goes through this queue, so changes never interleave.
+ * held: the caller is a command or tool hook, where the engine refuses a prompt. A save failure is then told by
+ * the caller's reply (saveFailureReply), or else at the next turn.complete.
  */
-export function mutate<T>($: Engine, fn: (s: RunState, now: number) => T): Promise<T | undefined> {
+export function mutate<T>($: Engine, fn: (s: RunState, now: number) => T, opts: { held?: boolean } = {}): Promise<T | undefined> {
   const work = rt.chain.then(async () => {
     const s = rt.state;
     if (!s) return undefined;
@@ -221,20 +255,22 @@ export function mutate<T>($: Engine, fn: (s: RunState, now: number) => T): Promi
     const wasHalted = m.isHalted(s);
     const value = fn(s, now);
     const actions = m.schedule(s, now);
+    const alreadyFailing = !!rt.saveError;
     const failed = await saveWithRetry($, s);
     if (failed) {
       // Nothing was saved, so the launched work is taken back and nothing new starts until /inflow resume.
-      const told = rt.saveFailureTold;
-      rt.saveFailureTold = true;
       m.undoLaunch(s, actions);
       s.status = 'paused';
       s.completedAt = null;
       await bump($);
       $.ui.status(statusLine(s));
-      if (!told) void wake($, `Inflow paused run ${s.runId}: its state could not be saved (${failed}). Work already running keeps going, nothing new starts. Fix the problem, then run /inflow resume.`);
+      // One message until a save works again.
+      if (!alreadyFailing) {
+        rt.saveNotice = saveFailureText(s, failed);
+        if (!opts.held) void sendSaveNotice($);
+      }
       return value;
     }
-    rt.saveFailureTold = false;
     await bump($);
     $.ui.status(s.status === 'complete' ? undefined : statusLine(s));
     // A run that halts gets one prompt with the summary, which covers any escalation of this change.
@@ -291,8 +327,8 @@ function kept(s: RunState, iid: string, r: InflowOut, keepBranch: boolean): NonN
 }
 
 type CleanupPass = { runId: string; cleared: string[]; failed: Record<string, string>; warnings: Record<string, string> };
-/** wait: give GitHub and no-mistakes up to a minute per bead to show the pull request as merged. */
-type CleanupOptions = { only?: string; except?: string; wait?: boolean };
+/** wait: give GitHub and no-mistakes up to a minute per bead to show the pull request as merged. held: as for mutate. */
+type CleanupOptions = { only?: string; except?: string; wait?: boolean; held?: boolean };
 
 /**
  * Try every kept worktree again with "inflow git cleanup" (never --force). A merged bead with a pull request must be
@@ -364,7 +400,7 @@ export async function retryKeptWorktrees($: Engine, opts: CleanupOptions = {}): 
     if (!pass.cleared.length && !Object.keys(pass.failed).length) return;
     await mutate($, (st) => {
       applyPass(st, pass);
-    });
+    }, opts);
   } catch {
     // Kept worktrees stay kept.
   }

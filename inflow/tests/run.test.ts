@@ -90,6 +90,10 @@ type Harness = {
   delays?: Record<string, number>
   /** How many writes of a state.json fail before they work again. */
   failSaves?: number
+  /** Writing the active file fails. */
+  failActive?: boolean
+  /** Calls that cannot be spawned, keyed like inflowCalls. */
+  failSpawns?: string[]
 }
 
 /** Stand-ins for everything beneath the mod. inflow answers come from `answers`, keyed by command. */
@@ -139,6 +143,7 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
       h.failSaves!--
       throw new Error('disk full')
     }
+    if (h.failActive && String(e.path).endsWith('/active')) throw new Error('disk full')
     h.files.set(e.path, e.text)
     return { value: undefined }
   })
@@ -165,6 +170,7 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
     const id = flag ? ` ${args[args.indexOf(flag) + 1]}` : ''
     h.inflowCalls.push(`${cmd}${id}`)
     h.inflowArgv.push(args)
+    if (h.failSpawns?.includes(`${cmd}${id}`)) throw new Error('spawn failed')
     const wait = h.delays?.[`${cmd}${id}`]
     if (wait) await new Promise<void>((r) => setTimeout(() => r(), wait))
     const defaults: Record<string, unknown> = {
@@ -1503,14 +1509,24 @@ test('with the setting off the run never calls pr finish and still says nothing 
 
 const statePath = '/repo/.claude/inflow-runs/r1/state.json'
 const diskState = (h: Harness) => JSON.parse(h.files.get(statePath)!)
-const resumed = async ($: any, on: any, setup?: (h: Harness) => void) => {
-  const h = engine(on)
-  setup?.(h)
+/** A session that starts with a saved run, which it loads as paused. */
+const loaded = async ($: any, on: any, saved: any = savedRun(), answers = {}) => {
+  const h = engine(on, answers)
   h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
-  h.files.set(statePath, JSON.stringify(savedRun()))
+  h.files.set(statePath, JSON.stringify(saved))
   await $.session.start(start())
+  return h
+}
+const resumed = async ($: any, on: any, saved?: any, answers?: any) => {
+  const h = await loaded($, on, saved, answers)
   await $.command.run({ command: 'inflow', args: 'resume' })
   return h
+}
+/** The saved run with app-2 merged already, so app-1 is the last bead. */
+const onlyApp1Left = () => {
+  const saved = savedRun()
+  saved.tickets['app-2'] = { ...saved.tickets['app-2'], status: 'merged', mergeCommit: 'c0' } as any
+  return saved
 }
 const report = ($: any) => $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'Done.', agentId: 'ag-1' })
 const endTurn = ($: any) => $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
@@ -1569,7 +1585,8 @@ test('a gate still running when the run pauses is not started again by a resume,
   await endTurn($)
   await settle()
   h.failSaves = 1000
-  await $.command.run({ command: 'inflow', args: 'drop app-2' })
+  const dropped = await $.command.run({ command: 'inflow', args: 'drop app-2' })
+  expect(dropped.text).toContain('could not be saved')
   expect(diskState(h).status).toBe('running')
   h.failSaves = 0
   // Typed while the gate is still running.
@@ -1592,4 +1609,104 @@ test('if the first save of a new run fails nothing is started and the marker is 
   expect(h.inflowArgv.find((a) => a[0] === 'make' && a[1] === 'finish')).not.toContain('--epic')
   expect(h.inflowCalls).not.toContain('beads fetch app-1')
   expect(h.files.has('/repo/.claude/inflow-runs/active')).toBe(false)
+})
+
+for (const recovers of [false, true]) {
+  test(`a save that fails during an agent's report is told once, when its turn ends (saves ${recovers ? 'work again' : 'still fail'})`, async ($: any, on: any) => {
+    const h = await resumed($, on)
+    h.failSaves = 1000
+    await report($)
+    await settle()
+    expect(h.prompts).toEqual([])
+    if (recovers) h.failSaves = 0
+    await endTurn($)
+    await settle()
+    expect(h.prompts.length).toBe(1)
+    expect(h.prompts[0]).toContain('could not be saved')
+    expect(h.prompts[0]).toContain('/inflow resume')
+    expect(h.notices).toEqual([])
+    await endTurn($)
+    await settle()
+    expect(h.prompts.length).toBe(1)
+    expect(h.inflowCalls).not.toContain('git gate app-1')
+  })
+}
+
+test('a save failure reported by an agent is not told after a resume', async ($: any, on: any) => {
+  const h = await resumed($, on)
+  h.failSaves = 3
+  await report($)
+  expect(h.failSaves).toBe(0)
+  expect((await $.command.run({ command: 'inflow', args: 'resume' })).text).toContain('Resumed run r1')
+  await endTurn($)
+  await settle()
+  expect(h.prompts.some((p) => p.includes('could not be saved'))).toBe(false)
+  expect(diskState(h).tickets['app-1'].status).toBe('merged')
+})
+
+test('a refused save-failure prompt is tried again at the next turn end', async ($: any, on: any) => {
+  const answers: Record<string, unknown> = { 'prompt.submit': 'drop' }
+  const h = await resumed($, on, undefined, answers)
+  h.failSaves = 1000
+  await report($)
+  await endTurn($)
+  await settle()
+  expect(h.prompts.length).toBe(1)
+  delete answers['prompt.submit']
+  await endTurn($)
+  await settle()
+  expect(h.prompts.length).toBe(2)
+  await endTurn($)
+  await settle()
+  expect(h.prompts.length).toBe(2)
+})
+
+test('a command whose change cannot be saved says so in its reply, also in a run loaded as paused', async ($: any, on: any) => {
+  const h = await loaded($, on)
+  h.failSaves = 1000
+  const r = await $.command.run({ command: 'inflow', args: 'drop app-2' })
+  expect(r.text).toContain('could not be saved')
+  expect(r.text).toContain('/inflow resume')
+  // The reply was the message: a second failing change sends nothing more.
+  await report($)
+  await endTurn($)
+  await settle()
+  expect(h.prompts).toEqual([])
+  expect(h.notices).toEqual([])
+})
+
+test('a make finish that cannot be started after the last bead finished is one warning', async ($: any, on: any) => {
+  const h = await resumed($, on, onlyApp1Left())
+  h.failSpawns = ['make finish']
+  await report($)
+  await endTurn($)
+  await settle()
+  const s = diskState(h)
+  expect(s.status).toBe('complete')
+  expect(s.tickets['app-1'].status).toBe('merged')
+  expect(s.tickets['app-1'].keptWorktree ?? null).toBe(null)
+  expect(s.tickets['app-1'].warnings.length).toBe(1)
+})
+
+test('a cleanup that cannot be started leaves the bead merged, with its worktree kept and one warning', async ($: any, on: any) => {
+  const h = await resumed($, on)
+  h.failSpawns = ['git cleanup app-1']
+  await report($)
+  await endTurn($)
+  await settle()
+  const t = diskState(h).tickets['app-1']
+  expect(t.status).toBe('merged')
+  expect(t.keptWorktree.path).toContain('app-1')
+  expect(t.warnings.length).toBe(1)
+})
+
+test('if the active file of a new run cannot be written nothing is started and the marker is cleared', async ($: any, on: any) => {
+  const h = engine(on)
+  await $.session.start(start())
+  await preview($)
+  h.failActive = true
+  const r = await startRun($)
+  expect(r.result).toContain('Nothing was started')
+  expect(h.inflowCalls).toContain('make finish')
+  expect(h.inflowCalls).not.toContain('beads fetch app-1')
 })

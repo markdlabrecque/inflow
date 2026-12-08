@@ -5,7 +5,7 @@ import { handoffDir, REPORT_TOOL, worktree } from './core/prompt.ts';
 import { isOtherRepo } from './core/other-repo.ts';
 import { repoRoot } from './core/root.ts';
 import { newTicket, type Decision, type RunState } from './core/state.ts';
-import { activeFile, board, loadActive, mutate, pluginEnv, registerAgentTypes, rt, save, statusLine, inflow, inflowError } from './runtime.ts';
+import { activeFile, board, loadActive, mutate, pluginEnv, registerAgentTypes, rt, save, sendSaveNotice, statusLine, inflow, inflowError } from './runtime.ts';
 import { cancelPreview, decide, preflightRun, refusal, resume, showPlan, startRun, stopTicket, syncLabels } from './actions.ts';
 import { renderBoard } from './board.tsx';
 import { bump, openBoard, resetBoardNote } from './board-state.ts';
@@ -410,7 +410,7 @@ export const register: Register = (on) => {
     const visit = step.kind === 'agent' || step.kind === 'resolve' ? step.visit : 0;
     const dir = handoffDir(s, t.iid);
     const file = `${dir}/${stage}-${visit}.md`;
-    const error = await mutate($, (st) => m.recordReport(st, agentId, { outcome, summary, file }));
+    const error = await mutate($, (st) => m.recordReport(st, agentId, { outcome, summary, file }), { held: true });
     if (error) return { result: `Error: ${error}. Call the tool again with a valid outcome.`, isError: true };
     await $.fs.write(file, `# ${t.ref} ${stage}, visit ${visit}: ${outcome}\n\n${summary.trim()}\n`);
     return { result: `Recorded outcome "${outcome}". End your turn now.` };
@@ -423,6 +423,8 @@ export const register: Register = (on) => {
 
   on('turn.complete', async ($, e, next) => {
     const result = await next(e);
+    // A save failure nobody could be told about from a tool call.
+    void sendSaveNotice($);
     const agentId = e.agentId;
     if (agentId && rt.state) {
       rt.timers[agentId]?.cancel();
