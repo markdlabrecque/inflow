@@ -71,15 +71,62 @@ export function haltedText(s: RunState): string {
   ].join('\n');
 }
 
-export function completeText(s: RunState, epicNote: string): string {
+/**
+ * What "inflow pr finish" did on GitHub. Only given when pull_requests is on. failed: notDone says what was not done,
+ * file holds the title and text to use by hand (null when the command could not run at all).
+ */
+export type FinishOutcome =
+  | { status: 'nothing' }
+  | { status: 'pull_request'; branch: string; url: string; created: boolean; closes: string[] }
+  | { status: 'closed'; branch: string; closed: string[]; alreadyClosed: string[] }
+  | { status: 'failed'; branch: string | null; notDone: string; file: string | null; closed?: string[] };
+
+/** The first line of the completion message, and the lines about GitHub that follow the beads. */
+function githubLines(s: RunState, f: FinishOutcome | null | undefined): { head: string; after: string[] } {
+  const local = `${s.integration.branch} has been updated locally and nothing was pushed.`;
+  if (!f) return { head: local, after: [] };
+  switch (f.status) {
+    case 'nothing':
+      return { head: 'No bead merged, so nothing was pushed, opened or closed.', after: [] };
+    case 'pull_request':
+      return {
+        head: `${f.branch} has been pushed to origin.`,
+        after: [
+          `Final pull request: ${f.url} (${f.created ? 'opened' : "this run's section was added to the one already open"}). A person merges it.`,
+          ...(f.closes.length ? [`It closes: ${f.closes.join(', ')}.`] : ['It closes no ticket.']),
+        ],
+      };
+    case 'closed':
+      return {
+        head: `${f.branch} has been pushed to origin. No pull request was opened because it is the default branch.`,
+        after: [
+          f.closed.length || f.alreadyClosed.length ? `Closed tickets: ${f.closed.join(', ') || 'none'}, each with a comment linking its pull requests.` : 'No ticket has all its beads merged, so none was closed.',
+          ...(f.alreadyClosed.length ? [`Already closed, left alone: ${f.alreadyClosed.join(', ')}.`] : []),
+        ],
+      };
+    case 'failed':
+      return {
+        head: f.branch ? `${f.branch} has been updated locally.` : local,
+        after: [
+          `Not done after three tries: ${f.notDone}`,
+          ...(f.closed?.length ? [`Closed before the failure: ${f.closed.join(', ')}.`] : []),
+          f.file ? `The title and text to use are in ${f.file}` : 'The command could not run, so no text was saved.',
+        ],
+      };
+  }
+}
+
+export function completeText(s: RunState, epicNote: string, finish?: FinishOutcome | null): string {
   const ts = ordered(s);
   const merged = ts.filter((t) => t.status === 'merged');
   const dropped = ts.filter((t) => t.status === 'dropped');
   const warnings = [...merged.flatMap((t) => t.warnings.map((w) => `${t.ref}: ${w}`)), ...keptLines(ts)];
+  const gh = githubLines(s, finish);
   return [
-    `Workflow run ${s.runId} is complete. ${s.integration.branch} has been updated locally and nothing was pushed.`,
+    `Workflow run ${s.runId} is complete. ${gh.head}`,
     ...merged.map((t) => `- merged ${t.ref} ${t.title} as ${t.mergeCommit?.slice(0, 10)}`),
     ...dropped.map((t) => `- dropped ${t.ref} ${t.title}; its branch ${branch(s, t.iid)} was kept`),
+    ...gh.after,
     ...(warnings.length ? ['Warnings:', ...warnings.map((w) => `- ${w}`)] : []),
     ...(epicNote ? [epicNote] : []),
     ...(dropped.length ? ['Dropped beads stay open in the plan, so whatever depends on them stays blocked. Run /inflow:plan to re-plan them.'] : []),

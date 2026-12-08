@@ -35,6 +35,15 @@ export interface PullRequestHost {
   writeComment(number: number, body: string, existingId: number | null): number;
   /** Close an open pull request with a comment. Its branch stays. */
   closePullRequest(number: number, comment: string): void;
+  /** Open a pull request from head into base. */
+  openPullRequest(o: { title: string; body: string; head: string; base: string }): { number: number; url: string };
+  /** Replace the pull request's description. */
+  updateDescription(number: number, body: string): void;
+  /**
+   * Comment on an issue of project (owner/repo) and close it. An issue that is already closed is left alone, and the
+   * same comment is never posted twice. Returns what was done.
+   */
+  commentAndCloseIssue(project: string, number: number, comment: string): 'closed' | 'already_closed';
   /** Delete a branch on the host. Harmless when it is already gone. */
   deleteBranch(branch: string): void;
 }

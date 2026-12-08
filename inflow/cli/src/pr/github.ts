@@ -117,6 +117,27 @@ export class GitHubPullRequestHost implements PullRequestHost {
     if (r.code !== 0) throw new InflowError('pr_close_failed', `gh pr close ${number} failed: ${(r.stderr || r.stdout).trim()}`);
   }
 
+  openPullRequest(o: { title: string; body: string; head: string; base: string }): { number: number; url: string } {
+    const fields: [string, string][] = [['title', o.title], ['body', o.body], ['head', o.head], ['base', o.base]];
+    const made = cliApi('gh', this.host, `repos/${this.project}/pulls`, { method: 'POST', fields });
+    if (!made?.number) throw new InflowError('pr_open_failed', `GitHub did not return the pull request from ${o.head}`);
+    return { number: Number(made.number), url: String(made.html_url ?? made.url) };
+  }
+
+  updateDescription(number: number, body: string): void {
+    cliApi('gh', this.host, `repos/${this.project}/pulls/${number}`, { method: 'PATCH', fields: [['body', body]] });
+  }
+
+  commentAndCloseIssue(project: string, number: number, comment: string): 'closed' | 'already_closed' {
+    const issue = cliApi('gh', this.host, `repos/${project}/issues/${number}`);
+    if (issue?.state === 'closed') return 'already_closed';
+    // A try that failed after the comment must not post it again.
+    const posted = cliApiAll('gh', this.host, `repos/${project}/issues/${number}/comments`).some((c) => String(c.body ?? '') === comment);
+    if (!posted) cliApi('gh', this.host, `repos/${project}/issues/${number}/comments`, { method: 'POST', fields: [['body', comment]] });
+    cliApi('gh', this.host, `repos/${project}/issues/${number}`, { method: 'PATCH', fields: [['state', 'closed']] });
+    return 'closed';
+  }
+
   deleteBranch(branch: string): void {
     const path = `repos/${this.project}/git/refs/heads/${branch.split('/').map(encodeURIComponent).join('/')}`;
     try {
