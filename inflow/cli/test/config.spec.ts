@@ -170,3 +170,34 @@ test('on_gate_fail is required when gates guard the merge', () => {
 test('worktree root must stay inside the repository', () => {
   assert.ok(withChange('start: implement', 'worktree: { root: ../outside }\nstart: implement').some((e) => e.startsWith('worktree.root')));
 });
+
+test('pull_requests defaults: off, 30m, replaces review when it is an agent stage', () => {
+  const c = validate(INFLOW_YAML).config!;
+  assert.deepEqual(c.pullRequests, { enabled: false, replaces: 'review', ciTimeoutMs: 30 * 60_000 });
+  const none = validate(INFLOW_YAML.replace(/review/g, 'check')).config!;
+  assert.equal(none.pullRequests.replaces, null);
+});
+
+test('pull_requests accepts enabled, replaces and ci_timeout', () => {
+  const c = validate(`${INFLOW_YAML}pull_requests: { enabled: true, replaces: review, ci_timeout: 45m }\n`).config!;
+  assert.deepEqual(c.pullRequests, { enabled: true, replaces: 'review', ciTimeoutMs: 45 * 60_000 });
+});
+
+test('pull_requests.replaces must be an agent stage other than start or implement', () => {
+  const errs = (replaces: string) => paths(`${INFLOW_YAML}pull_requests: { replaces: ${replaces} }\n`).filter((e) => e.startsWith('pull_requests'));
+  assert.equal(errs('review').length, 0);
+  assert.equal(errs('verify').length, 1);
+  assert.equal(errs('nowhere').length, 1);
+  assert.equal(errs('implement').length, 1);
+  assert.equal(errs('merge').length, 1);
+  assert.equal(paths(`${INFLOW_YAML.replace('start: implement', 'start: review')}pull_requests: { replaces: review }\n`).filter((e) => e.startsWith('pull_requests')).length, 1);
+  assert.ok(paths(`${INFLOW_YAML}pull_requests: { enabled: maybe }\n`).some((e) => e.startsWith('pull_requests.enabled')));
+  assert.ok(paths(`${INFLOW_YAML}pull_requests: { nope: 1 }\n`).includes('pull_requests.nope: unknown key'));
+});
+
+test('a stage named pull_request is refused only while pull_requests is enabled', () => {
+  const withStage = (on: boolean) =>
+    paths(`${INFLOW_YAML.replace('  review:\n', '  pull_request:\n    mission: x\n    outcomes: { ok: merge }\n  review:\n')}pull_requests: { enabled: ${on} }\n`);
+  assert.deepEqual(withStage(false), []);
+  assert.ok(withStage(true).some((e) => e.startsWith('stages.pull_request')));
+});

@@ -12,6 +12,7 @@ import { applyLabelEvent, LABEL_EVENTS, type LabelEvent } from '../src/labels.ts
 import { claimBead, closeBead, detachBead, dropBead, fetchBead, finishRun, outsideFields, runBeadIds, startRun, syncBeads } from '../src/make/beads.ts';
 import { withOutsideCheck } from '../src/make/outside.ts';
 import { makePreflight } from '../src/make/preflight.ts';
+import { syncIntegration } from '../src/pr/remote.ts';
 import { mergeTicket } from '../src/merge.ts';
 import { checkBead } from '../src/paths.ts';
 import { planApprove, planContext, planShow } from '../src/plan/commands.ts';
@@ -43,6 +44,7 @@ const USAGE = `inflow: deterministic steps for /inflow:plan and /inflow:make. Ev
   inflow tracker label --ticket group/repo#12 --event start|merged|dropped
 
   inflow make preflight [--epic ID]
+  inflow make sync   --integration-branch BRANCH    pull_requests only: push or fast-forward it to match origin
   inflow make start  --run-id ID --epic ID
   inflow make finish --run-id ID [--epic ID]
 
@@ -221,6 +223,13 @@ async function main(argv: string[]): Promise<{ code: number; out: unknown; raw?:
     case 'make preflight': {
       const r = await makePreflight(repo, { epic: values.epic });
       return { code: r.ok ? 0 : 1, out: r };
+    }
+
+    case 'make sync': {
+      const cfg = requireConfig(repo);
+      if (!cfg.pullRequests.enabled) throw new InflowError('pr_disabled', 'pull_requests is not enabled in .claude/inflow.yaml, so there is nothing to sync');
+      const r = syncIntegration(repo, need(values, 'integration-branch'));
+      return { code: 0, out: { ok: true, ...r } };
     }
 
     case 'make start':

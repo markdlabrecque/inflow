@@ -17,6 +17,7 @@ const CONFIG = {
     verify: { kind: 'gate', name: 'verify', gates: ['test'], outcomes: { pass: 'merge', fail: 'implement' }, timeoutMs: 1_800_000, maxVisits: 3, onExhausted: 'escalate' },
   },
   merge: { requiredGates: ['test'], onGateFail: 'implement', message: 'Merge {{bead.id}}' },
+  pullRequests: { enabled: false, replaces: null, ciTimeoutMs: 1_800_000 },
   resolveConflicts: { model: 'sonnet', effort: 'high', mission: 'Resolve', timeoutMs: 1_800_000, maxVisits: 2 },
 }
 
@@ -1023,4 +1024,55 @@ test('after completion /inflow status returns text and does not open the board',
   const r = await $.command.run({ command: 'inflow', args: 'status' })
   expect(r.text).toContain('Run r1 into main, complete')
   expect(h.opened).toBe(openedBefore)
+})
+
+const PR_PREFLIGHT = (sync: { action: string; commits: number }, finalPr: boolean, branchWarning: string | null = null) => ({
+  ...PREFLIGHT,
+  pullRequests: { project: 'owner/app', defaultBranch: finalPr ? 'trunk' : 'main', finalPr, sync, branchWarning },
+})
+
+test('the preview says what starting does to the integration branch, the pull requests, and branch rules', async ($: any, on: any) => {
+  engine(on, { 'make preflight': PR_PREFLIGHT({ action: 'push', commits: 2 }, true, 'GitHub may refuse a direct push to main: the branch is protected.') })
+  await $.session.start(start())
+  const text = (await preview($)).result
+  expect(text).toContain('Starting pushes 2 commits on main to origin.')
+  expect(text).toContain("Each bead's branch is pushed with a pull request into main.")
+  expect(text).toContain('A final pull request from main into trunk follows.')
+  expect(text).toContain("The beads' text")
+  expect(text).toContain('Warning: GitHub may refuse a direct push to main')
+})
+
+test('the preview says there is no final pull request when the integration branch is the default', async ($: any, on: any) => {
+  engine(on, { 'make preflight': PR_PREFLIGHT({ action: 'nothing', commits: 0 }, false) })
+  await $.session.start(start())
+  const text = (await preview($)).result
+  expect(text).toContain('Starting does nothing to main')
+  expect(text).toContain('so there is no final pull request')
+  expect(text).not.toContain('Warning:')
+})
+
+test('the preview with pull requests off says nothing about them', async ($: any, on: any) => {
+  engine(on)
+  await $.session.start(start())
+  expect((await preview($)).result).not.toContain('pull request')
+})
+
+test('start_run preflights, syncs, preflights again, and only then starts', async ($: any, on: any) => {
+  const h = engine(on, { 'make preflight': PR_PREFLIGHT({ action: 'fast_forward', commits: 1 }, false), 'make sync': { ok: true, state: 'behind' } })
+  await $.session.start(start())
+  await preview($)
+  const started = await startRun($)
+  expect(started.result).toContain('Started run')
+  expect(h.inflowCalls.slice(0, 5)).toEqual(['make preflight', 'make preflight', 'make sync', 'make preflight', 'make start'])
+  expect(h.inflowArgv.find((a) => a[1] === 'sync')).toEqual(['make', 'sync', '--integration-branch', 'main'])
+  await settle()
+})
+
+test('start_run starts nothing when the sync fails', async ($: any, on: any) => {
+  const h = engine(on, { 'make preflight': PR_PREFLIGHT({ action: 'push', commits: 1 }, false) })  // no answer for make sync: the stand-in fails it
+  await $.session.start(start())
+  await preview($)
+  const started = await startRun($)
+  expect(started.result).toContain('Nothing was started')
+  expect(h.inflowCalls).not.toContain('make start')
 })

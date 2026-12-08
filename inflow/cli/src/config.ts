@@ -36,6 +36,8 @@ export const DEFAULT_MERGE_MESSAGE = 'Merge {{bead.id}}: {{bead.title}}';
 export const DEFAULT_LABELS = { inProgress: 'inflow::in-progress', done: 'inflow::done' };
 /** The stage whose model a bead may choose. */
 export const IMPLEMENT_STAGE = 'implement';
+/** A stage name held back for the pull request step while pull_requests is enabled. */
+export const PULL_REQUEST_STAGE = 'pull_request';
 export const DEFAULT_RESOLVE_MISSION = [
   'The branch {{branch}} has merge conflicts with {{integration_branch}}.',
   'Resolve every conflict in {{worktree}} so that both sides keep their intent, then commit the merge.',
@@ -56,6 +58,7 @@ const TOP_KEYS = [
   'stages',
   'merge',
   'resolve_conflicts',
+  'pull_requests',
 ];
 const AGENT_KEYS = ['mission', 'model', 'effort', 'tools', 'timeout', 'max_visits', 'on_exhausted', 'next', 'outcomes'];
 const GATE_STAGE_KEYS = ['gates', 'outcomes', 'max_visits', 'on_exhausted', 'timeout'];
@@ -345,6 +348,33 @@ export function validateConfig(raw: unknown): ValidationResult {
     maxVisits: posInt(c, 'resolve_conflicts.max_visits', r.max_visits) ?? defaults.maxVisits,
   };
 
+  // pull_requests
+  const pr = obj(c, 'pull_requests', raw.pull_requests);
+  keys(c, 'pull_requests', pr, ['enabled', 'replaces', 'ci_timeout']);
+  let prEnabled = false;
+  if (pr.enabled !== undefined && pr.enabled !== null) {
+    if (typeof pr.enabled !== 'boolean') c.err('pull_requests.enabled', 'must be true or false');
+    else prEnabled = pr.enabled;
+  }
+  let prReplaces = str(c, 'pull_requests.replaces', pr.replaces) ?? null;
+  if (prReplaces !== null) {
+    if (stages[prReplaces]?.kind !== 'agent') {
+      c.err('pull_requests.replaces', `must name one of your agent stages, not "${prReplaces}"`);
+    } else if (prReplaces === start || prReplaces === IMPLEMENT_STAGE) {
+      c.err('pull_requests.replaces', `cannot be the start stage or "${IMPLEMENT_STAGE}"`);
+    }
+  } else if (pr.replaces === undefined && stages.review?.kind === 'agent' && start !== 'review') {
+    prReplaces = 'review';
+  }
+  if (prEnabled && stages[PULL_REQUEST_STAGE]) {
+    c.err(`stages.${PULL_REQUEST_STAGE}`, `"${PULL_REQUEST_STAGE}" is reserved while pull_requests is enabled`);
+  }
+  const pullRequests = {
+    enabled: prEnabled,
+    replaces: prReplaces,
+    ciTimeoutMs: duration(c, 'pull_requests.ci_timeout', pr.ci_timeout) ?? 30 * 60_000,
+  };
+
   // routing targets
   const validTarget = (target: string) => stageNames.includes(target) || BUILTIN_TARGETS.includes(target);
   const targetsOf = (stage: Stage): string[] => {
@@ -412,6 +442,7 @@ export function validateConfig(raw: unknown): ValidationResult {
     start,
     stages,
     merge: { requiredGates, onGateFail, message },
+    pullRequests,
     resolveConflicts,
   };
   return { config: c.errors.length ? null : config, errors: c.errors, warnings: c.warnings };

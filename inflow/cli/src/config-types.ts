@@ -50,5 +50,6 @@ export type Config = {
   start: string;
   stages: Record<string, Stage>;
   merge: { requiredGates: string[]; onGateFail: string | null; message: string };
+  pullRequests: { enabled: boolean; replaces: string | null; ciTimeoutMs: number };
   resolveConflicts: { model: string; effort: string; mission: string; timeoutMs: number; maxVisits: number };
 };

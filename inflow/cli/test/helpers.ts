@@ -117,3 +117,94 @@ export function runInflow(args: string[], opts: { cwd: string; env?: NodeJS.Proc
   }
   return { code: r.status, stdout: r.stdout, stderr: r.stderr, json };
 }
+
+export type GhStandIn = {
+  /** `gh auth status` succeeds. Default true. */
+  signedIn?: boolean;
+  /** The default branch repos/{project} reports. Default main. */
+  defaultBranch?: string;
+  /** permissions.push on repos/{project}. Default true. */
+  canPush?: boolean;
+  /** The answer for branches/{branch}; null answers 404. Default { protected: false }. */
+  branch?: { protected: boolean } | null;
+  /** The answer for rules/branches/{branch}; null makes the call fail. Default []. */
+  rules?: { type: string }[] | null;
+};
+
+/**
+ * A folder holding a stand-in `gh` for tests: it answers the read calls inflow makes from canned data,
+ * logs every call to calls.log in the folder, and refuses any write. Put the folder first on PATH.
+ */
+export function standInGh(opts: GhStandIn = {}): string {
+  const dir = tmp('inflow-gh-');
+  const repo = { default_branch: opts.defaultBranch ?? 'main', permissions: { push: opts.canPush ?? true } };
+  const branch = opts.branch === undefined ? { protected: false } : opts.branch;
+  const rules = opts.rules === undefined ? [] : opts.rules;
+  const data = join(dir, 'data');
+  mkdirSync(data);
+  writeFileSync(join(data, 'repo.json'), JSON.stringify(repo));
+  if (branch) writeFileSync(join(data, 'branch.json'), JSON.stringify(branch));
+  if (rules) writeFileSync(join(data, 'rules.json'), JSON.stringify(rules));
+  const script = `#!/bin/sh
+echo "$*" >> "${dir}/calls.log"
+case "$1 $2" in
+  "auth status") ${opts.signedIn === false ? 'echo "not logged in" >&2; exit 1' : 'exit 0'} ;;
+esac
+if [ "$1" = api ]; then
+  for a in "$@"; do
+    case "$a" in -X|--method) echo "gh stand-in refuses writes" >&2; exit 1 ;; esac
+  done
+  for a in "$@"; do path="$a"; done
+  case "$path" in
+    repos/*/rules/branches/*) f="${data}/rules.json"; [ -f "$f" ] || { echo "HTTP 500" >&2; exit 1; }; cat "$f" ;;
+    repos/*/branches/*) f="${data}/branch.json"; [ -f "$f" ] || { echo "HTTP 404: Not Found" >&2; exit 1; }; cat "$f" ;;
+    repos/*/*) cat "${data}/repo.json" ;;
+    *) echo "unexpected $path" >&2; exit 1 ;;
+  esac
+  exit 0
+fi
+echo "gh stand-in: unexpected $*" >&2
+exit 1
+`;
+  writeFileSync(join(dir, 'gh'), script, { mode: 0o755 });
+  return dir;
+}
+
+/**
+ * A folder holding a stand-in `no-mistakes`. `axi` exits with axiExit (default 0). Every call is logged to
+ * calls.log in the folder. Put the folder first on PATH.
+ */
+export function standInNoMistakes(opts: { axiExit?: number } = {}): string {
+  const dir = tmp('inflow-nm-');
+  const script = `#!/bin/sh
+echo "$*" >> "${dir}/calls.log"
+if [ "$1" = axi ]; then exit ${opts.axiExit ?? 0}; fi
+exit 0
+`;
+  writeFileSync(join(dir, 'no-mistakes'), script, { mode: 0o755 });
+  return dir;
+}
+
+/** Run fn with the folders put first on PATH, then restore it. */
+export function withPath<T>(dirs: string[], fn: () => T): T {
+  const before = process.env.PATH;
+  process.env.PATH = [...dirs, before ?? ''].join(':');
+  try {
+    return fn();
+  } finally {
+    process.env.PATH = before;
+  }
+}
+
+/**
+ * A repository with a bare repository as its origin, reachable as git@github.com:owner/app.git through
+ * url.insteadOf, so inflow sees a GitHub remote while every git call stays local.
+ */
+export function makeRepoWithOrigin(): { repo: string; bare: string } {
+  const repo = makeRepo();
+  const bare = tmp('inflow-origin-');
+  sh(bare, 'init', '-q', '--bare', '-b', 'main');
+  sh(repo, 'config', `url.${bare}.insteadOf`, 'git@github.com:owner/app.git');
+  sh(repo, 'remote', 'add', 'origin', 'git@github.com:owner/app.git');
+  return { repo, bare };
+}
