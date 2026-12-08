@@ -18,6 +18,8 @@ export const rt: {
   agentTypes: Record<string, string>;
   timers: Record<string, Timer>;
   chain: Promise<unknown>;
+  /** Steps whose work is running in this session now. A resume leaves them alone. */
+  busy: Set<object>;
   /** Bead writes, one at a time. */
   beadChain: Promise<unknown>;
   /** The plugin environment for CLI calls; undefined until first asked. */
@@ -28,7 +30,7 @@ export const rt: {
   cliChain?: Promise<unknown>;
   /** An approved plan shown on the board, nothing started. */
   planned: { epic: string; title: string; branch: string | null; beads: { id: string; title: string; group: Group }[] } | null;
-} = { state: null, nodeBin: null, reportTool: null, agentTypes: {}, timers: {}, chain: Promise.resolve(), beadChain: Promise.resolve(), pending: null, planned: null };
+} = { state: null, nodeBin: null, reportTool: null, agentTypes: {}, timers: {}, chain: Promise.resolve(), busy: new Set(), beadChain: Promise.resolve(), pending: null, planned: null };
 
 export const runsRoot = (root: string) => `${root}/.claude/inflow-runs`;
 export const activeFile = (root: string) => `${runsRoot(root)}/active`;
@@ -38,12 +40,12 @@ export const stateFile = (s: RunState) => `${runDir(s)}/state.json`;
 async function nodeBin($: Engine): Promise<string> {
   if (rt.nodeBin) return rt.nodeBin;
   try {
-    const r = await $.process.run(['node', '--version'], { timeoutMs: 10_000 });
+    const r = await $.process.run(['node', '--version'], { cwd: '/', timeoutMs: 10_000 });
     if (r.exitCode === 0) return (rt.nodeBin = 'node');
   } catch {
     // Not on PATH.
   }
-  const r = await $.process.run(['/bin/zsh', '-lic', 'command -v node'], { timeoutMs: 20_000 });
+  const r = await $.process.run(['/bin/zsh', '-lic', 'command -v node'], { cwd: '/', timeoutMs: 20_000 });
   const found = r.stdout.trim().split('\n').pop() ?? '';
   if (r.exitCode !== 0 || !found.startsWith('/')) throw new Error('inflow: cannot find node (22.18 or later) on PATH');
   return (rt.nodeBin = found);
@@ -71,7 +73,7 @@ export async function pluginEnv($: Engine): Promise<Record<string, string> | nul
 export async function inflow($: Engine, root: string, args: string[]): Promise<InflowOut> {
   const node = await nodeBin($);
   const env = await pluginEnv($);
-  const stream = $.process.spawn({ argv: [node, `${$.plugin.root}/cli/bin/inflow.ts`, ...args, '--repo', root], ...(env ? { env } : {}) });
+  const stream = $.process.spawn({ argv: [node, `${$.plugin.root}/cli/bin/inflow.ts`, ...args, '--repo', root], cwd: root, ...(env ? { env } : {}) });
   let stdout = '';
   let stderr = '';
   for await (const chunk of stream) {
@@ -88,13 +90,23 @@ export async function inflow($: Engine, root: string, args: string[]): Promise<I
 
 export const inflowError = (r: InflowOut) => r.out?.error?.message ?? `inflow exited with ${r.code}`;
 
-export async function mkdirs($: Engine, dir: string) {
-  await $.process.run(['mkdir', '-p', dir], { timeoutMs: 10_000 });
+/** $.fs.write creates the folders it needs. */
+export async function save($: Engine, s: RunState) {
+  await $.fs.write(stateFile(s), JSON.stringify(s, null, 2) + '\n');
 }
 
-export async function save($: Engine, s: RunState) {
-  await mkdirs($, runDir(s));
-  await $.fs.write(stateFile(s), JSON.stringify(s, null, 2) + '\n');
+/** Save, trying 3 times with waits of 1s and 3s. Null when it worked, else the last error's message. */
+export async function saveWithRetry($: Engine, s: RunState): Promise<string | null> {
+  const waits = [1000, 3000];
+  for (let i = 0; ; i++) {
+    try {
+      await save($, s);
+      return null;
+    } catch (e) {
+      if (i >= waits.length) return (e as Error).message || String(e);
+      await $.clock.sleep(waits[i]!);
+    }
+  }
 }
 
 export async function loadActive($: Engine, root: string): Promise<RunState | null> {
@@ -153,6 +165,7 @@ export function board(s: RunState): string {
       const reason = blockReason(t);
       where = `${t.status}${reason ? ` (${reason})` : ''} until you retry, send it to a stage or drop it`;
     }
+    else if (s.status === 'paused' && t.step && !t.step.launched) where = `${t.stage ?? t.step.kind}, not started (run paused)`;
     else if (t.stage) where = `${t.status} in ${t.stage}${t.visits[t.stage] ? ` (visit ${t.visits[t.stage]})` : ''}`;
     else where = t.status;
     lines.push(`- ${t.ref} ${t.title}: ${where}`);
@@ -206,7 +219,18 @@ export function mutate<T>($: Engine, fn: (s: RunState, now: number) => T): Promi
     const wasHalted = m.isHalted(s);
     const value = fn(s, now);
     const actions = m.schedule(s, now);
-    await save($, s);
+    const failed = await saveWithRetry($, s);
+    if (failed) {
+      // Nothing was saved, so the launched work is taken back and nothing new starts until /inflow resume.
+      const wasPaused = s.status === 'paused';
+      m.undoLaunch(s, actions);
+      s.status = 'paused';
+      s.completedAt = null;
+      await bump($);
+      $.ui.status(statusLine(s));
+      if (!wasPaused) void wake($, `Inflow paused run ${s.runId}: its state could not be saved (${failed}). Work already running keeps going, nothing new starts. Fix the problem, then run /inflow resume.`);
+      return value;
+    }
     await bump($);
     $.ui.status(s.status === 'complete' ? undefined : statusLine(s));
     // A run that halts gets one prompt with the summary, which covers any escalation of this change.
@@ -405,6 +429,8 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
   const root = s.integration.root;
   if (a.kind === 'stop') return stopAgent($, a.agentId);
   const run = ['--run-id', s.runId, '--bead', a.iid];
+  const step = s.tickets[a.iid]?.step;
+  if (step) rt.busy.add(step);
   try {
     switch (a.kind) {
       case 'start': {
@@ -456,7 +482,7 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
         }
         let head: string | null = null;
         try {
-          const r = await $.process.run(['git', '-C', worktree(s, a.iid), 'rev-parse', 'HEAD'], { timeoutMs: 10_000 });
+          const r = await $.process.run(['git', '-C', worktree(s, a.iid), 'rev-parse', 'HEAD'], { cwd: '/', timeoutMs: 10_000 });
           if (r.exitCode === 0) head = String(r.stdout ?? '').trim() || null;
         } catch {
           // HEAD unreadable: the passed-gates note is left out.
@@ -607,8 +633,17 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
     }
   } catch (e) {
     const message = (e as Error).message;
-    if (a.kind === 'drop') await mutate($, (st, now) => m.onDropped(st, a.iid, [message], now));
+    if (a.kind === 'finish') {
+      // Merged already: the error is a warning, and the worktree stays for a later cleanup try.
+      await mutate($, (st, now) => {
+        const t = st.tickets[a.iid]!;
+        t.keptWorktree = { path: worktree(st, a.iid), reason: message, keepBranch: false };
+        m.onFinished(st, a.iid, [message], now);
+      });
+    } else if (a.kind === 'drop') await mutate($, (st, now) => m.onDropped(st, a.iid, [message], now));
     else if (a.kind === 'pr') await mutate($, (st, now) => m.onPrFinished(st, a.iid, a.visit, { status: 'failed', reason: message, url: null }, now));
     else await mutate($, (st, now) => m.onStepError(st, a.iid, message, now));
+  } finally {
+    if (step) rt.busy.delete(step);
   }
 }

@@ -7,7 +7,7 @@ import type { Group } from './core/groups.ts';
 import { type Decision, type RunState } from './core/state.ts';
 import { bump, openBoard } from './board-state.ts';
 import { personLines } from './core/summary.ts';
-import { activeFile, beadWrite, board, loadActive, mutate, registerAgentTypes, retryKeptWorktrees, rt, save, inflow, inflowError } from './runtime.ts';
+import { activeFile, beadWrite, board, loadActive, mutate, registerAgentTypes, retryKeptWorktrees, rt, saveWithRetry, inflow, inflowError } from './runtime.ts';
 
 /** Apply a decision from a command or the resolve tool: the one resolver. */
 export async function decide($: Engine, iid: string, d: Decision, source: 'command' | 'main'): Promise<string> {
@@ -64,7 +64,12 @@ export async function startRun($: Engine): Promise<string> {
   const marked = await beadWrite($, p.root, ['make', 'start', '--run-id', runId, '--epic', pf.epic.id]);
   if (marked.code !== 0) return `Nothing was started: ${inflowError(marked)}`;
   await registerAgentTypes($, s.config);
-  await save($, s);
+  const failed = await saveWithRetry($, s);
+  if (failed) {
+    // Nothing was started; take the marker off the repository again.
+    const cleared = await beadWrite($, p.root, ['make', 'finish', '--run-id', runId]);
+    return `Nothing was started: the run's state could not be saved (${failed}).${cleared.code !== 0 ? ` The repository may still be marked as having an active run: ${inflowError(cleared)}` : ''}`;
+  }
   await $.fs.write(activeFile(p.root), `${runId}\n`);
   rt.state = s;
   rt.pending = null;
@@ -125,6 +130,11 @@ export async function resume($: Engine): Promise<string> {
   const s = rt.state ?? (await loadActive($, root));
   if (!s) return 'No run to resume in this repository.';
   if (s.status === 'complete') return `Run ${s.runId} is already complete.`;
+  if (rt.state) {
+    // Reconcile reads state.json from disk: save what the run knows first.
+    const failed = await saveWithRetry($, rt.state);
+    if (failed) return `Run ${s.runId} was not resumed: its state could not be saved (${failed}). Fix that, then run /inflow resume again.`;
+  }
   const r = await inflow($, s.integration.root, ['git', 'reconcile', '--run-id', s.runId]);
   if (r.code !== 0) return `Could not check the run against git: ${inflowError(r)}`;
   if (!r.out.consistent) return [`Run ${s.runId} doesn't match git, so it was not resumed:`, ...r.out.problems.map((x: string) => `- ${x}`)].join('\n');
@@ -135,7 +145,7 @@ export async function resume($: Engine): Promise<string> {
   rt.state = s;
   rt.planned = null;
   await registerAgentTypes($, s.config);
-  await mutate($, (st) => m.prepareResume(st));
+  await mutate($, (st) => m.prepareResume(st, rt.busy));
   await retryKeptWorktrees($);
   const fixed = corrected.length ? ['Corrected in beads to match the run:', ...corrected.map((c) => `- ${c.id}: ${c.from} to ${c.to}`)].join('\n') : '';
   return [`Resumed run ${s.runId}.`, fixed, board(s), needsDecision(s)].filter(Boolean).join('\n\n');

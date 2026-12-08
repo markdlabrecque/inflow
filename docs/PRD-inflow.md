@@ -397,7 +397,20 @@ with its work in context, so nothing is redone. If it still ends without reporti
 Run state is the authority. On `/inflow resume` the run is reconciled against git as before; then `inflow beads sync`
 sets each bead's status in beads to match the run (claimed for active, escalated and merging; closed for merged; open
 and labelled for dropped), and reports what it corrected. A crash between a merge and the bead's close is repaired this
-way, and the state file is written after every transition, so it is never behind git. With pull requests on, the
+way, and the state file is written after every transition, so it is never behind git.
+
+**A failed save pauses the run.** A save that fails is tried 3 times (waits of 1 and 3 seconds). If all fail, the run is
+paused: the person gets one message with the reason and "/inflow resume", nothing new is started, a bead that was about
+to start waits again, and a bead between steps shows as "not started, run paused". Work already running keeps going and
+its result is used; `/inflow resume` does not start it a second time, also when typed while the run is running. In the
+same session `/inflow resume` saves first and says why if that still fails. In a new session it continues when the failed
+save was the one right after a merge with pull requests off: the merge is found on the integration branch and not made
+twice. A bead that has merged is never escalated by a later error; the error becomes a warning and its worktree is kept
+for a later cleanup. If the first save of a new run fails, nothing is started and the repository is not left marked as
+having an active run. Every process the plugin starts has its own working folder, so deleting the session's folder does
+not stop a run.
+
+With pull requests on, the
 pull request step and the merge are relaunched: `pr drive` rejoins the no-mistakes run the bead already has, a merge that
 was made but not pushed is pushed, and worktrees kept while waiting for a pull request to show as merged are retried.
 

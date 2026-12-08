@@ -98,6 +98,11 @@ async function mergeLocked(repo: string, cfg: Config, runId: string, ticket: str
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     checkIntegrationCheckout(repo, integrationBranch);
+    if (!host) {
+      // A merge an earlier call made and the session died before saving it: return it, don't make it twice.
+      const made = mergeOfBranch(repo, integrationBranch, branch);
+      if (made) return made;
+    }
     if (host && readyHead) {
       const made = findMerge(repo, integrationBranch, readyHead);
       if (made) {
@@ -187,6 +192,15 @@ async function mergeLocked(repo: string, cfg: Config, runId: string, ticket: str
     return { status: 'merged', commit, tree, integrationHead, gates: gates.results };
   }
   throw new InflowError('integration_moving', `${integrationBranch} kept moving during ${MAX_ATTEMPTS} merge attempts`);
+}
+
+/** The integration head, when it is already the merge of this branch's tip (second parent, same tree). */
+function mergeOfBranch(repo: string, integrationBranch: string, branch: string): MergeResult | null {
+  const rev = (r: string) => gitRaw(repo, ['rev-parse', '--verify', '--quiet', r]).stdout.trim();
+  const head = rev(`refs/heads/${integrationBranch}`);
+  const tip = rev(`refs/heads/${branch}`);
+  if (!head || !tip || rev(`${head}^2`) !== tip || rev(`${head}^3`) || rev(`${head}^{tree}`) !== rev(`${tip}^{tree}`)) return null;
+  return { status: 'merged', commit: head, tree: rev(`${head}^{tree}`), integrationHead: rev(`${head}^1`), gates: [] };
 }
 
 /** Push a merge an earlier call made, when origin lacks it. Null when the remote had moved, so the merge was undone. */

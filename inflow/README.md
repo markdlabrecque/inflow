@@ -173,6 +173,8 @@ warns when it can tell. Tickets are closed by inflow at the end, not by a closin
 ### Resuming and guardrails
 
 `/inflow resume` rejoins each bead's no-mistakes run and continues; a crash between a merge and its cleanup is repaired.
+
+If the run's state cannot be saved (3 tries), the run pauses: you get one message with the reason, nothing new starts, and work already running keeps going. Fix the cause and run `/inflow resume`: in the same session it saves first and says why if it still cannot; in a new session it continues from the last saved state, and a merge already made (pull requests off) is not made twice. A bead that has merged is never escalated by a later error.
 Agents never run `git push`. With `pull_requests` on, agents outside the pull request stage may not call no-mistakes at
 all. In that stage an agent may read its status, logs and rounds, answer, and respond with `fix` or `approve`.
 

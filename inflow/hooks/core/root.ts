@@ -3,7 +3,7 @@
 /** The engine calls this needs. Deliberately not session.repo(): for a linked worktree it answers the main checkout. */
 export type RootEngine = {
   session: { root: () => Promise<string> };
-  process: { run: (argv: string[], opts: { timeoutMs: number }) => Promise<{ exitCode: number | null; stdout: string }> };
+  process: { run: (argv: string[], opts: { cwd?: string; timeoutMs: number }) => Promise<{ exitCode: number | null; stdout: string }> };
 };
 
 /**
@@ -13,7 +13,7 @@ export type RootEngine = {
 export async function repoRoot($: RootEngine): Promise<string> {
   const dir = await $.session.root();
   try {
-    const r = await $.process.run(['git', '-C', dir, 'rev-parse', '--show-toplevel'], { timeoutMs: 10_000 });
+    const r = await $.process.run(['git', '-C', dir, 'rev-parse', '--show-toplevel'], { cwd: '/', timeoutMs: 10_000 });
     const top = r.stdout.replace(/\r?\n$/, '');
     if (r.exitCode === 0 && top) return top;
   } catch {

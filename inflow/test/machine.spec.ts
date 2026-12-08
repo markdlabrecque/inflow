@@ -256,6 +256,56 @@ test('resume relaunches process steps but not running agents', () => {
   assert.deepEqual(kinds(m.schedule(s, 0)), ['gates:1:verify']);
 });
 
+test('resume leaves steps whose work is still running in this session alone', () => {
+  const s = run({ '1': [], '2': [] });
+  m.goTo(s, s.tickets['1']!, 'verify', 0, 'agent');
+  m.goTo(s, s.tickets['2']!, 'verify', 0, 'agent');
+  assert.equal(m.schedule(s, 0).length, 2);
+  s.status = 'paused';
+  m.prepareResume(s, new Set([s.tickets['1']!.step!]));
+  assert.deepEqual(kinds(m.schedule(s, 0)), ['gates:2:verify']);
+});
+
+test('undoLaunch puts a started bead back to waiting and unlaunches every other step', () => {
+  const s = run({ '1': [], '2': [] });
+  const first = m.schedule(s, 0);
+  assert.deepEqual(kinds(first), ['start:1', 'start:2']);
+  m.undoLaunch(s, first);
+  for (const t of Object.values(s.tickets)) {
+    assert.equal(t.status, 'waiting');
+    assert.equal(t.step, null);
+    assert.deepEqual(t.history, []);
+  }
+  const again = m.schedule(s, 0);
+  m.onStarted(s, '1', { status: 'started' }, 0);
+  const next = m.schedule(s, 0);
+  m.undoLaunch(s, next);
+  assert.equal(s.tickets['1']!.step?.kind, 'agent');
+  assert.equal((s.tickets['1']!.step as { launched: boolean }).launched, false);
+  assert.deepEqual(kinds(m.schedule(s, 0)), ['agent:1:implement']);
+  assert.equal(again.length, 2);
+});
+
+test('undoLaunch puts reminders and stops back on their queues', () => {
+  const s = run({ '1': [] });
+  s.remindQueue = [];
+  s.stopQueue = [];
+  m.undoLaunch(s, [{ kind: 'remind', iid: '1', stage: null, agentId: 'a1', outcomes: [] }, { kind: 'stop', agentId: 'a2' }]);
+  assert.deepEqual(s.remindQueue, ['a1']);
+  assert.deepEqual(s.stopQueue, ['a2']);
+});
+
+test('an error after a merge is a warning: the bead is not escalated', () => {
+  const s = run({ '1': [] });
+  s.tickets['1']!.mergeCommit = 'abc';
+  m.onStepError(s, '1', 'disk full', 0);
+  assert.notEqual(s.tickets['1']!.status, 'escalated');
+  assert.deepEqual(s.tickets['1']!.warnings, ['disk full']);
+  const other = run({ '1': [] });
+  m.onStepError(other, '1', 'boom', 0);
+  assert.equal(other.tickets['1']!.status, 'escalated');
+});
+
 test('a stage after a passed gate stage is told which gates passed and on which commit', () => {
   const s = run({ '1': [] });
   m.schedule(s, 0);

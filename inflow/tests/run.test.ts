@@ -88,6 +88,8 @@ type Harness = {
   git?: (argv: string[]) => string | undefined
   /** Milliseconds a call waits before it answers, keyed like inflowCalls (`git cleanup app-1`). */
   delays?: Record<string, number>
+  /** How many writes of a state.json fail before they work again. */
+  failSaves?: number
 }
 
 /** Stand-ins for everything beneath the mod. inflow answers come from `answers`, keyed by command. */
@@ -131,7 +133,12 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
     return { value: answers['ui.open'] ?? { isPlaced: true } }
   })
   on('fs.exists', (_: unknown, e: any) => ({ value: h.files.has(e.path ?? e) }))
+  on('clock.sleep', () => ({ value: undefined }))
   on('fs.write', (_: unknown, e: any) => {
+    if (String(e.path).endsWith('state.json') && (h.failSaves ?? 0) > 0) {
+      h.failSaves!--
+      throw new Error('disk full')
+    }
     h.files.set(e.path, e.text)
     return { value: undefined }
   })
@@ -146,11 +153,13 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
     h.spawned.push({ prompt: e.prompt, cwd: e.cwd, subagentType: e.subagentType ?? e.subagent_type, model: e.model })
     return { model: 'opus' }
   })
-  on('process.run', (_: unknown, e: any) => ({ value: { exitCode: 0, stdout: h.git?.(e.argv) ?? (e.argv.includes('rev-parse') && e.argv.includes('HEAD') && h.head !== undefined ? `${h.head}\n` : e.argv[0] === 'git' ? '/repo\n' : 'v24\n'), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_: unknown, e: any) => (expect(e.init.cwd).toBe('/'), { value: { exitCode: 0, stdout: h.git?.(e.argv) ?? (e.argv.includes('rev-parse') && e.argv.includes('HEAD') && h.head !== undefined ? `${h.head}\n` : e.argv[0] === 'git' ? '/repo\n' : 'v24\n'), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   on('process.spawn', async function* (_: unknown, e: any) {
     const argv: string[] = e.argv
     const args = argv.slice(2, argv.indexOf('--repo'))
     expect(argv[argv.indexOf('--repo') + 1]).toBe('/repo')
+    // Not the session's folder, which can be deleted.
+    expect(e.cwd).toBe('/repo')
     const cmd = ['check', 'init'].includes(args[0]!) ? args[0]! : `${args[0]} ${args[1]}`
     const flag = args.includes('--bead') ? '--bead' : args.includes('--ticket') ? '--ticket' : null
     const id = flag ? ` ${args[args.indexOf(flag) + 1]}` : ''
@@ -1490,4 +1499,97 @@ test('with the setting off the run never calls pr finish and still says nothing 
   await settle()
   expect(h.inflowCalls).not.toContain('pr finish')
   expect(h.prompts[0]).toContain('nothing was pushed')
+})
+
+const statePath = '/repo/.claude/inflow-runs/r1/state.json'
+const diskState = (h: Harness) => JSON.parse(h.files.get(statePath)!)
+const resumed = async ($: any, on: any, setup?: (h: Harness) => void) => {
+  const h = engine(on)
+  setup?.(h)
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set(statePath, JSON.stringify(savedRun()))
+  await $.session.start(start())
+  await $.command.run({ command: 'inflow', args: 'resume' })
+  return h
+}
+const report = ($: any) => $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'Done.', agentId: 'ag-1' })
+const endTurn = ($: any) => $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
+
+test('a save that fails once is tried again and the run goes on', async ($: any, on: any) => {
+  const h = await resumed($, on)
+  h.failSaves = 1
+  await report($)
+  await endTurn($)
+  await settle()
+  expect(h.failSaves).toBe(0)
+  expect(diskState(h).tickets['app-1'].status).toBe('merged')
+  expect(h.prompts.some((p) => p.includes('paused'))).toBe(false)
+})
+
+test('a save that keeps failing after a merge pauses the run once, starts nothing, and resume in the same session finishes without a second merge', async ($: any, on: any) => {
+  const h = await resumed($, on)
+  h.delays = { 'git merge app-1': 150 }
+  await report($)
+  await endTurn($)
+  await new Promise<void>((r) => setTimeout(() => r(), 60))
+  h.failSaves = 1000
+  await settle()
+  await new Promise<void>((r) => setTimeout(() => r(), 200))
+  await settle()
+  expect(h.inflowCalls).toContain('git merge app-1')
+  expect(h.inflowCalls).not.toContain('beads close app-1')
+  expect(h.inflowCalls).not.toContain('beads fetch app-2')
+  expect(h.prompts.length).toBe(1)
+  expect(h.prompts[0]).toContain('could not be saved')
+  expect(h.prompts[0]).toContain('/inflow resume')
+  const status = (await $.command.run({ command: 'inflow', args: 'status' })).text
+  expect(status).toContain('paused')
+  expect(status).toContain('not started (run paused)')
+  expect(status).toContain('app-2 Two: waiting')
+
+  // Still failing: the resume says why and starts nothing.
+  const refused = await $.command.run({ command: 'inflow', args: 'resume' })
+  expect(refused.text).toContain('could not be saved')
+  expect(h.inflowCalls).not.toContain('beads close app-1')
+
+  h.failSaves = 0
+  const ok = await $.command.run({ command: 'inflow', args: 'resume' })
+  expect(ok.text).toContain('Resumed run r1')
+  await settle()
+  expect(h.inflowCalls.filter((c) => c === 'git merge app-1').length).toBe(1)
+  expect(h.inflowCalls).toContain('beads close app-1')
+  expect(h.inflowCalls).toContain('git start app-2')
+  expect(diskState(h).tickets['app-1'].status).toBe('merged')
+})
+
+test('a gate still running when the run pauses is not started again by a resume, and its result is used', async ($: any, on: any) => {
+  const h = await resumed($, on)
+  h.delays = { 'git gate app-1': 200 }
+  await report($)
+  await endTurn($)
+  await settle()
+  h.failSaves = 1000
+  await $.command.run({ command: 'inflow', args: 'drop app-2' })
+  expect(diskState(h).status).toBe('running')
+  h.failSaves = 0
+  // Typed while the gate is still running.
+  const r = await $.command.run({ command: 'inflow', args: 'resume' })
+  expect(r.text).toContain('Resumed run r1')
+  await new Promise<void>((r) => setTimeout(() => r(), 400))
+  await settle()
+  expect(h.inflowCalls.filter((c) => c === 'git gate app-1').length).toBe(1)
+  expect(diskState(h).tickets['app-1'].status).toBe('merged')
+})
+
+test('if the first save of a new run fails nothing is started and the marker is cleared', async ($: any, on: any) => {
+  const h = engine(on)
+  await $.session.start(start())
+  await preview($)
+  h.failSaves = 1000
+  const r = await startRun($)
+  expect(r.result).toContain('Nothing was started')
+  expect(h.inflowCalls).toContain('make finish')
+  expect(h.inflowArgv.find((a) => a[0] === 'make' && a[1] === 'finish')).not.toContain('--epic')
+  expect(h.inflowCalls).not.toContain('beads fetch app-1')
+  expect(h.files.has('/repo/.claude/inflow-runs/active')).toBe(false)
 })
