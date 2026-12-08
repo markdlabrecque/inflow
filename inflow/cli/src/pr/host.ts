@@ -15,6 +15,8 @@ export type PullRequest = {
   checks: PullRequestCheck[];
 };
 
+export type PullRequestComment = { id: number; body: string };
+
 export interface PullRequestHost {
   readonly provider: 'github';
   readonly host: string;
@@ -25,6 +27,12 @@ export interface PullRequestHost {
   branchWarning(branch: string): string | null;
   /** The pull request from branch into base: the open one, else the newest closed or merged one, else null. */
   findPullRequest(branch: string, base: string): PullRequest | null;
+  /** The pull request's description. */
+  readDescription(number: number): string;
+  /** Every comment on the pull request. */
+  listComments(number: number): PullRequestComment[];
+  /** Add a comment, or replace the body of the one with existingId. Returns the comment's id. */
+  writeComment(number: number, body: string, existingId: number | null): number;
   /** Close an open pull request with a comment. Its branch stays. */
   closePullRequest(number: number, comment: string): void;
   /** Delete a branch on the host. Harmless when it is already gone. */

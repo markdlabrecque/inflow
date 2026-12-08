@@ -1,7 +1,7 @@
 import { exec } from '../exec.ts';
 import { InflowError } from '../errors.ts';
-import { cliApi } from '../tracker/cli-api.ts';
-import type { PullRequest, PullRequestCheck, PullRequestHost, RepoInfo } from './host.ts';
+import { cliApi, cliApiAll } from '../tracker/cli-api.ts';
+import type { PullRequest, PullRequestCheck, PullRequestComment, PullRequestHost, RepoInfo } from './host.ts';
 
 const RULE_WARNING_TYPES = ['pull_request', 'required_status_checks', 'update'];
 
@@ -93,6 +93,22 @@ export class GitHubPullRequestHost implements PullRequestHost {
       mergeable: p.mergeable === 'CONFLICTING' ? 'conflict' : p.mergeable === 'MERGEABLE' ? 'yes' : 'unknown',
       checks: readChecks(p.statusCheckRollup ?? []),
     };
+  }
+
+  readDescription(number: number): string {
+    return String(cliApi('gh', this.host, `repos/${this.project}/pulls/${number}`)?.body ?? '');
+  }
+
+  listComments(number: number): PullRequestComment[] {
+    return cliApiAll('gh', this.host, `repos/${this.project}/issues/${number}/comments`).map((c) => ({ id: Number(c.id), body: String(c.body ?? '') }));
+  }
+
+  writeComment(number: number, body: string, existingId: number | null): number {
+    const fields: [string, string][] = [['body', body]];
+    const made = existingId
+      ? cliApi('gh', this.host, `repos/${this.project}/issues/comments/${existingId}`, { method: 'PATCH', fields })
+      : cliApi('gh', this.host, `repos/${this.project}/issues/${number}/comments`, { method: 'POST', fields });
+    return Number(made?.id ?? existingId);
   }
 
   closePullRequest(number: number, comment: string): void {

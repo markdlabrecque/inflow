@@ -88,11 +88,36 @@ esac
     `#!/bin/sh
 echo "$*" >> "${bin}/gh.log"
 if [ "$1 $4 $5" = "api -X DELETE" ]; then exec git -C "${bare}" update-ref -d "refs/\${6#repos/owner/app/git/refs/}"; fi
+if [ "$1" = api ]; then exec node "${bin}/api.cjs" "$@"; fi
 if [ "$1 $2" = "pr close" ] && [ ! -f "${bin}/refuse-close" ]; then exit 0; fi
 [ "$1 $2" = "pr list" ] || { echo "gh stand-in refuses $*" >&2; exit 1; }
 if [ -f "${bin}/live" ]; then cat "${bin}/prs-$(cat "${bin}/n")"; else cat "${bin}/prs-before"; fi
 `,
     { mode: 0o755 },
+  );
+  // "gh api" for the pull request's description and comments, kept in files: description.txt, comments.json, api.log.
+  writeFileSync(
+    join(bin, 'api.cjs'),
+    `const fs = require('fs');
+const [, , , , , ...rest] = process.argv;
+const d = ${JSON.stringify(bin)};
+let method = 'GET';
+if (rest[0] === '-X') { method = rest[1]; rest.splice(0, 2); }
+const path = rest.shift();
+const fields = {};
+for (let i = 0; i < rest.length; i += 2) { const [k, ...v] = rest[i + 1].split('='); fields[k] = v.join('='); }
+fs.appendFileSync(d + '/api.log', method + ' ' + path + '\\n');
+if (fs.existsSync(d + '/api-fails')) { console.error('HTTP 500'); process.exit(1); }
+const file = d + '/comments.json';
+const comments = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : [];
+const save = () => fs.writeFileSync(file, JSON.stringify(comments));
+let m;
+if (method === 'GET' && /pulls\\/7$/.test(path)) console.log(JSON.stringify({ body: fs.existsSync(d + '/description.txt') ? fs.readFileSync(d + '/description.txt', 'utf8') : '' }));
+else if (method === 'GET' && /issues\\/7\\/comments/.test(path)) console.log(/page=1$/.test(path) ? JSON.stringify(comments) : '[]');
+else if (method === 'POST' && /issues\\/7\\/comments$/.test(path)) { const c = { id: comments.length + 100, body: fields.body }; comments.push(c); save(); console.log(JSON.stringify(c)); }
+else if (method === 'PATCH' && (m = /issues\\/comments\\/(\\d+)$/.exec(path))) { const c = comments.find((x) => x.id === Number(m[1])); c.body = fields.body; save(); console.log(JSON.stringify(c)); }
+else { console.error('gh api stand-in refuses ' + method + ' ' + path); process.exit(1); }
+`,
   );
   process.env.PATH = `${bin}:${process.env.PATH}`;
 
