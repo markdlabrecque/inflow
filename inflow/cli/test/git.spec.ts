@@ -252,6 +252,19 @@ test('cleanup keeps a worktree with an untracked file, never forces, and says wh
   assert.deepEqual([r.worktreeRemoved, r.branchDeleted], [true, true]);
 });
 
+test('cleanup names the files a teardown left behind and never suggests --force', async () => {
+  const { repo, cfg, start, merge } = await setup();
+  const a = await start('1');
+  commitFile(a.worktree, 'a.txt', 'a\n');
+  await merge('1');
+  const withTeardown = { ...cfg, worktree: { ...cfg.worktree, teardown: 'echo left > late.txt' } };
+  await assert.rejects(
+    cleanupTicket({ repo, cfg: withTeardown, runId: RUN, ticket: '1', integrationBranch: 'main', keepBranch: false, force: false }),
+    (e: any) => e.kind === 'worktree_dirty' && /late\.txt/.test(e.message) && !/--force/.test(e.message) && e.details.path === a.worktree && e.details.files.some((f: string) => /late\.txt/.test(f)),
+  );
+  assert.ok(existsSync(join(a.worktree, 'late.txt')));
+});
+
 test('cleanup keeps a worktree with a modified tracked file', async () => {
   const { repo, cfg, start, merge } = await setup();
   const a = await start('1');

@@ -91,7 +91,16 @@ export async function cleanupTicket(opts: {
   if (existsSync(worktree)) {
     const r = gitRaw(repo, ['worktree', 'remove', ...(opts.force ? ['--force'] : []), worktree]);
     if (r.code !== 0) {
-      throw new InflowError('worktree_dirty', `could not remove ${worktree}: ${r.stderr.trim()}. Pass --force to discard its changes.`);
+      // Teardown may have left files behind: name them like the first check does.
+      const left = opts.force ? [] : allChanges(worktree);
+      if (left.length) {
+        throw new InflowError(
+          'worktree_dirty',
+          `${worktree} has changes git does not ignore, so it was kept: ${left.join('; ')}`,
+          { path: worktree, files: left },
+        );
+      }
+      throw new InflowError('worktree_dirty', `could not remove ${worktree}: ${r.stderr.trim()}`, { path: worktree, files: [] });
     }
     worktreeRemoved = true;
   }

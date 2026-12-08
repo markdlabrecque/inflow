@@ -24,8 +24,8 @@ export const rt: {
   env?: Record<string, string> | null;
   /** A previewed run: the make preflight it came from, waiting for Start. */
   pending: { root: string; epic: string | null; preflight: any } | null;
-  /** The kept-worktree retry in progress, so two calls never overlap. */
-  retrying?: Promise<void> | null;
+  /** Kept-worktree cleanup calls, one at a time. Holds only CLI calls, never the state queue. */
+  cliChain?: Promise<unknown>;
   /** An approved plan shown on the board, nothing started. */
   planned: { epic: string; title: string; branch: string | null; beads: { id: string; title: string; group: Group }[] } | null;
 } = { state: null, nodeBin: null, reportTool: null, agentTypes: {}, timers: {}, chain: Promise.resolve(), beadChain: Promise.resolve(), pending: null, planned: null };
@@ -236,7 +236,13 @@ async function finishRun($: Engine, s: RunState) {
     // Already gone.
   }
   // Last try before the message. This runs inside the state queue, so it saves directly instead of calling mutate.
-  await retryKeptWorktrees($, { inQueue: true });
+  // It waits only for cleanup calls already running (they never need the queue), then makes its own pass.
+  try {
+    const pass = await cleanupPass($, s);
+    if (applyPass(s, pass)) await save($, s);
+  } catch {
+    // Never holds up the run.
+  }
   const finished = await beadWrite($, s.integration.root, ['make', 'finish', '--run-id', s.runId, ...(s.epic ? ['--epic', s.epic.id] : [])]);
   const epicNote = finished.code !== 0 ? `Could not finish the run in beads: ${inflowError(finished)}` : finished.out?.epicClosed ? `Plan ${s.epic?.id} is closed: every bead merged.` : '';
   void wake($, completeText(s, epicNote));
@@ -248,40 +254,66 @@ function kept(s: RunState, iid: string, r: InflowOut, keepBranch: boolean): NonN
   return { path: worktree(s, iid), reason: inflowError(r), keepBranch };
 }
 
+type CleanupPass = { runId: string; cleared: string[]; failed: Record<string, string> };
+
 /**
- * Try every kept worktree again with "inflow git cleanup" (never --force), and clear those that succeed.
- * Never fails and never holds up the run. A second call while one runs shares it. `inQueue` is for callers
- * already inside the state queue, which must not wait on it.
+ * Try every kept worktree again with "inflow git cleanup" (never --force). Only CLI calls: it never touches
+ * the state queue, and passes run one at a time, so a caller inside the queue can wait for it safely.
  */
-export function retryKeptWorktrees($: Engine, opts: { inQueue?: boolean; except?: string } = {}): Promise<void> {
-  if (rt.retrying) return rt.retrying;
-  const p = (async () => {
-    const s = rt.state;
-    if (!s) return;
-    const todo = Object.values(s.tickets).filter((t) => t.keptWorktree && t.iid !== opts.except);
-    const cleared: string[] = [];
+function cleanupPass($: Engine, s: RunState, except?: string): Promise<CleanupPass> {
+  const run = async (): Promise<CleanupPass> => {
+    const pass: CleanupPass = { runId: s.runId, cleared: [], failed: {} };
+    const todo = Object.values(s.tickets).filter((t) => t.keptWorktree && t.iid !== except);
     for (const t of todo) {
       const args = ['git', 'cleanup', '--run-id', s.runId, '--bead', t.iid, '--integration-branch', s.integration.branch, ...(t.keptWorktree!.keepBranch ? ['--keep-branch'] : [])];
       const r = await inflow($, s.integration.root, args);
-      if (r.code === 0) cleared.push(t.iid);
+      if (r.code === 0) pass.cleared.push(t.iid);
+      else pass.failed[t.iid] = inflowError(r);
     }
-    if (!cleared.length) return;
-    const clear = (st: RunState) => {
-      for (const iid of cleared) if (st.tickets[iid]) st.tickets[iid]!.keptWorktree = null;
-    };
-    if (opts.inQueue) {
-      clear(s);
-      await save($, s);
-    } else {
-      await mutate($, (st) => clear(st));
-    }
-  })()
-    .catch(() => undefined)
-    .finally(() => {
-      rt.retrying = null;
-    });
-  rt.retrying = p;
+    return pass;
+  };
+  const p = (rt.cliChain ?? Promise.resolve()).then(run, run);
+  rt.cliChain = p.catch(() => undefined);
   return p;
+}
+
+/** Record a pass on the state: clear what succeeded, store the newest reason for what did not. True when anything changed. */
+function applyPass(st: RunState, pass: CleanupPass): boolean {
+  if (st.runId !== pass.runId) return false;
+  let changed = false;
+  for (const iid of pass.cleared) {
+    const t = st.tickets[iid];
+    if (t?.keptWorktree) {
+      t.keptWorktree = null;
+      changed = true;
+    }
+  }
+  for (const [iid, reason] of Object.entries(pass.failed)) {
+    const k = st.tickets[iid]?.keptWorktree;
+    if (k && k.reason !== reason) {
+      k.reason = reason;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/**
+ * Try every kept worktree again and record the result through mutate. Never fails and never holds up the run.
+ * Not for callers inside the state queue (finishRun does its own pass).
+ */
+export async function retryKeptWorktrees($: Engine, opts: { except?: string } = {}): Promise<void> {
+  try {
+    const s = rt.state;
+    if (!s) return;
+    const pass = await cleanupPass($, s, opts.except);
+    if (!pass.cleared.length && !Object.keys(pass.failed).length) return;
+    await mutate($, (st) => {
+      applyPass(st, pass);
+    });
+  } catch {
+    // Kept worktrees stay kept.
+  }
 }
 
 /** Carry out one action from the schedule and feed its result back through mutate. */

@@ -84,6 +84,8 @@ type Harness = {
   opened: number
   /** What `git rev-parse HEAD` answers in a worktree; undefined keeps the default answer. */
   head?: string
+  /** Milliseconds a call waits before it answers, keyed like inflowCalls (`git cleanup app-1`). */
+  delays?: Record<string, number>
 }
 
 /** Stand-ins for everything beneath the mod. inflow answers come from `answers`, keyed by command. */
@@ -152,6 +154,8 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
     const id = flag ? ` ${args[args.indexOf(flag) + 1]}` : ''
     h.inflowCalls.push(`${cmd}${id}`)
     h.inflowArgv.push(args)
+    const wait = h.delays?.[`${cmd}${id}`]
+    if (wait) await new Promise<void>((r) => setTimeout(() => r(), wait))
     const defaults: Record<string, unknown> = {
       'make preflight': PREFLIGHT,
       'make start': { ok: true },
@@ -1151,4 +1155,35 @@ test('a resume tries kept worktrees again, clears the ones that are removed, and
   expect(state.tickets['app-1'].keptWorktree).toBeNull()
   expect(state.tickets['app-2'].keptWorktree.path).toBe('/repo/.claude/worktrees/r1/app-2')
   expect((await $.command.run({ command: 'inflow', args: 'status' })).text).toContain('worktree kept at /repo/.claude/worktrees/r1/app-2')
+})
+
+test('a slow retry of a kept worktree does not hold up the completion of the run', async ($: any, on: any) => {
+  const h = engine(on)
+  const saved: any = savedRun()
+  saved.tickets['app-1'] = { ...saved.tickets['app-1'], status: 'merged', step: null, stage: null, mergeCommit: 'c1', keptWorktree: { path: '/repo/.claude/worktrees/r1/app-1', reason: 'dirty', keepBranch: false } }
+  saved.tickets['app-2'] = { ...saved.tickets['app-2'], status: 'merging', step: { kind: 'finishing', launched: false }, stage: null, mergeCommit: 'c2' }
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
+  h.delays = { 'git cleanup app-1': 100 }
+  await $.session.start(start())
+  await $.command.run({ command: 'inflow', args: 'resume' })
+  for (let i = 0; i < 3; i++) await settle()
+  expect(h.inflowCalls).toContain('make finish')
+  const state = JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!)
+  expect(state.status).toBe('complete')
+  expect(state.tickets['app-1'].keptWorktree).toBeNull()
+})
+
+test('a failed retry stores the new reason', async ($: any, on: any) => {
+  const h = engine(on, { 'git cleanup': { ok: false, error: { kind: 'worktree_dirty', message: 'now it is other.txt' } } })
+  const saved: any = savedRun()
+  saved.tickets['app-1'] = { ...saved.tickets['app-1'], status: 'merged', step: null, stage: null, mergeCommit: 'c1', keptWorktree: { path: '/repo/.claude/worktrees/r1/app-1', reason: 'old.txt', keepBranch: false } }
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
+  await $.session.start(start())
+  await $.command.run({ command: 'inflow', args: 'resume' })
+  await settle()
+  const state = JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!)
+  expect(state.tickets['app-1'].keptWorktree.reason).toContain('other.txt')
+  expect((await $.command.run({ command: 'inflow', args: 'status' })).text).toContain('other.txt')
 })
