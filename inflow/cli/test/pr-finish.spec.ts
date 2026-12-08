@@ -31,14 +31,18 @@ if (method !== 'GET') {
   if (left > 0) { fs.writeFileSync(d + '/fails', String(left - 1)); console.error('HTTP 502'); process.exit(1); }
 }
 const prs = read('prs.json', []);
+const lose = method === 'POST' && /\\/pulls$/.test(path) && fs.existsSync(d + '/lose-answer');
 const issues = read('issues.json', {});
 const comments = read('comments.json', {});
 let m;
 if (method === 'GET' && (m = /^repos\\/[^/]+\\/[^/]+\\/pulls\\/(\\d+)$/.exec(path))) console.log(JSON.stringify({ body: prs.find((p) => p.number === Number(m[1])).body }));
 else if (method === 'POST' && /^repos\\/[^/]+\\/[^/]+\\/pulls$/.test(path)) {
   const n = 20 + prs.length;
+  if (prs.length && fs.existsSync(d + '/lose-answer')) { console.error('HTTP 422 already exists'); process.exit(1); }
   const p = { number: n, url: 'https://github.com/owner/app/pull/' + n, html_url: 'https://github.com/owner/app/pull/' + n, state: 'OPEN', headRefOid: 'x', mergeable: 'MERGEABLE', isCrossRepository: false, statusCheckRollup: [], body: fields.body, title: fields.title, head: fields.head, base: fields.base };
-  prs.push(p); write('prs.json', prs); console.log(JSON.stringify(p));
+  prs.push(p); write('prs.json', prs);
+  if (lose) { console.error('HTTP 502'); process.exit(1); }
+  console.log(JSON.stringify(p));
 } else if (method === 'PATCH' && (m = /^repos\\/[^/]+\\/[^/]+\\/pulls\\/(\\d+)$/.exec(path))) { prs.find((p) => p.number === Number(m[1])).body = fields.body; write('prs.json', prs); console.log('{}'); }
 else if (method === 'GET' && (m = /^repos\\/([^/]+\\/[^/]+)\\/issues\\/(\\d+)\\/comments/.exec(path))) console.log(/page=1$/.test(path) ? JSON.stringify(comments[m[1] + '#' + m[2]] || []) : '[]');
 else if (method === 'POST' && (m = /^repos\\/([^/]+\\/[^/]+)\\/issues\\/(\\d+)\\/comments$/.exec(path))) { const k = m[1] + '#' + m[2]; (comments[k] = comments[k] || []).push({ id: 1, body: fields.body }); write('comments.json', comments); console.log('{"id":1}'); }
@@ -92,6 +96,7 @@ function setup(opts: { branch?: string; beads: Record<string, Bead>; elsewhere?:
     issues: () => data('issues.json', {}) as Record<string, string>,
     comments: () => data('comments.json', {}) as Record<string, { body: string }[]>,
     log: () => (existsSync(join(d, 'log')) ? readFileSync(join(d, 'log'), 'utf8').trim().split('\n') : []),
+    loseAnswer: () => writeFileSync(join(d, 'lose-answer'), ''),
     fail: (n: number) => writeFileSync(join(d, 'fails'), String(n)),
     file: join(dir, 'final-pr.md'),
   };
@@ -247,4 +252,52 @@ test('the command prints the result and tells it by the exit code only when it c
   assert.equal(r.code, 0, r.stdout);
   assert.deepEqual([r.json.ok, r.json.status, r.json.url], [true, 'pull_request', 'https://github.com/owner/app/pull/20']);
   assert.equal(runInflow(['pr', 'finish', '--run-id', 'nope'], { cwd: s.repo }).code, 1);
+});
+
+test('a create whose answer was lost is found again and used', () => {
+  const s = setup({ beads: { 'app-1': { ticket: 'owner/app#12', pr: URL1 } } });
+  s.loseAnswer();
+  const r = s.run() as any;
+  assert.equal(r.status, 'pull_request');
+  assert.equal(r.created, false);
+  assert.equal(s.prs().length, 1);
+});
+
+test('titles and reasons cannot close other tickets or notify people', () => {
+  const s = setup({
+    beads: {
+      'app-1': { ticket: 'owner/app#13', pr: URL1 },
+      'app-2': { ticket: 'owner/app#13', status: 'dropped', reason: 'see owner/app#14 and https://github.com/owner/app/issues/15 cc @bob' },
+    },
+  });
+  const state = JSON.parse(readFileSync(join(s.repo, '.claude/inflow-runs/r1/state.json'), 'utf8'));
+  state.tickets['app-1'].title = 'Fix #13: thing @alice';
+  writeFileSync(join(s.repo, '.claude/inflow-runs/r1/state.json'), JSON.stringify(state));
+  s.run();
+  const body = s.prs()[0].body as string;
+  assert.doesNotMatch(body, /#13|#14|@bob|@alice|https:\/\/github.com\/owner\/app\/issues/);
+  assert.doesNotMatch(body, /Closes/);
+  const done = setup({ beads: { 'app-1': { ticket: 'owner/app#13', pr: URL1 } } });
+  done.run();
+  assert.match(done.prs()[0].body, /\nCloses owner\/app#13\n/);
+});
+
+test('the description is appended to without trimming what is there', () => {
+  const sec = renderSection(RUN, 'P', [], [], []);
+  assert.equal(withSection('Text  \n', RUN, sec), `Text  \n\n${sec}\n`);
+});
+
+test('with gh missing the result is failed, with the file, and says nothing was retried', () => {
+  const s = setup({ beads: { 'app-1': { ticket: 'owner/app#12', pr: URL1 } } });
+  const path = process.env.PATH;
+  process.env.PATH = '/nonexistent';
+  try {
+    const r = s.run() as any;
+    assert.equal(r.status, 'failed');
+    assert.equal(r.retried, false);
+    assert.equal(r.file, s.file);
+    assert.ok(existsSync(s.file));
+  } finally {
+    process.env.PATH = path;
+  }
 });

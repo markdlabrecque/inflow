@@ -26,8 +26,11 @@ export type FinishResult =
   | { status: 'nothing' }
   | { status: 'pull_request'; branch: string; number: number; url: string; created: boolean; changed: boolean; closes: string[]; file: string }
   | { status: 'closed'; branch: string; closed: string[]; alreadyClosed: string[]; file: string }
-  /** notDone: what was not done. file: the title and text to use by hand. closed: tickets that were closed before the failure. */
-  | { status: 'failed'; branch: string; notDone: string; file: string; closed: string[] };
+  /**
+   * notDone: what was not done. file: the title and text to use by hand. closed: tickets that were closed before the failure.
+   * pushed: the integration branch is level with origin (or origin is ahead). retried: false when the command could not run, so nothing was tried three times.
+   */
+  | { status: 'failed'; branch: string; notDone: string; file: string; closed: string[]; pushed: boolean; retried: boolean };
 
 type Bead = { id: string; title: string; url: string | null };
 
@@ -35,6 +38,16 @@ const startMarker = (runId: string) => `<!-- inflow-run:${runId} -->`;
 const endMarker = (runId: string) => `<!-- /inflow-run:${runId} -->`;
 
 const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
+
+/**
+ * Free text for the description or a comment: no "#12", "owner/repo#12" or issue link that GitHub could read as a reference
+ * (a closing keyword before one would close that ticket), and no "@name" that would notify someone. A zero-width space breaks each.
+ */
+export const plain = (text: string): string =>
+  oneLine(text)
+    .replace(/https?:\/\//gi, (m) => `${m}\u200b`)
+    .replace(/#(?=\d)/g, '#\u200b')
+    .replace(/@/g, '@\u200b');
 
 /** The ticket keys whose beads in this run all merged and that have no open bead elsewhere: the same rule as the done label. */
 export function finishedTickets(s: Pick<State, 'tickets' | 'trackerTickets'>): string[] {
@@ -49,11 +62,11 @@ export function finishedTickets(s: Pick<State, 'tickets' | 'trackerTickets'>): s
 export function renderSection(runId: string, planTitle: string, merged: Bead[], dropped: (Bead & { reason: string })[], closes: string[]): string {
   return [
     startMarker(runId),
-    `## inflow run ${runId}: ${planTitle}`,
+    `## inflow run ${runId}: ${plain(planTitle)}`,
     '',
     '### Merged beads',
-    ...(merged.length ? merged.map((b) => `- ${b.id} ${b.title}: ${b.url ?? 'no pull request'}`) : ['- None']),
-    ...(dropped.length ? ['', '### Dropped beads', ...dropped.map((b) => `- ${b.id} ${b.title}: ${b.reason}`)] : []),
+    ...(merged.length ? merged.map((b) => `- ${b.id} ${plain(b.title)}: ${b.url ?? 'no pull request'}`) : ['- None']),
+    ...(dropped.length ? ['', '### Dropped beads', ...dropped.map((b) => `- ${b.id} ${plain(b.title)}: ${plain(b.reason)}`)] : []),
     ...(closes.length ? ['', ...closes.map((k) => `Closes ${k}`)] : []),
     endMarker(runId),
   ].join('\n');
@@ -64,7 +77,8 @@ export function withSection(description: string, runId: string, section: string)
   const end = description.indexOf(endMarker(runId));
   const start = end < 0 ? -1 : description.lastIndexOf(startMarker(runId), end);
   if (start >= 0) return description.slice(0, start) + section + description.slice(end + endMarker(runId).length);
-  return description.trim() ? `${description.replace(/\s+$/, '')}\n\n${section}\n` : `${section}\n`;
+  if (!description.trim()) return `${section}\n`;
+  return `${description}${description.endsWith('\n\n') ? '' : description.endsWith('\n') ? '\n' : '\n\n'}${section}\n`;
 }
 
 function tryThree<T>(fn: () => T): T {
@@ -74,8 +88,8 @@ function tryThree<T>(fn: () => T): T {
     try {
       return fn();
     } catch (e) {
-      if (e instanceof InflowError && e.kind === 'missing_command') throw e;
       last = e;
+      if (e instanceof InflowError && e.kind === 'missing_command') break;
       if (attempt < 3) sleepSync(delay * attempt);
     }
   }
@@ -83,6 +97,7 @@ function tryThree<T>(fn: () => T): T {
 }
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const couldNotRun = (e: unknown) => e instanceof InflowError && e.kind === 'missing_command';
 
 function parseKey(key: string): { project: string; number: number } | null {
   const m = /^(.+)#(\d+)$/.exec(key);
@@ -102,8 +117,6 @@ export function finishRun(opts: { repo: string; cfg: Config; runId: string; host
   if (!merged.length) return { status: 'nothing' };
   const dropped = beads.filter((t) => t.status === 'dropped').map((t) => ({ id: t.iid, title: t.title, url: null, reason: oneLine(t.dropped?.reason ?? '') || 'no reason given' }));
   const branch = s.integration.branch;
-  const host = opts.host ?? makePullRequestHost(repo, cfg);
-  const defaultBranch = s.pullRequests?.defaultBranch || host.repoInfo().defaultBranch;
   const tickets = finishedTickets(s);
   const file = join(dir, 'final-pr.md');
   const save = (text: string) => {
@@ -111,6 +124,28 @@ export function finishRun(opts: { repo: string; cfg: Config; runId: string; host
     writeFileSync(file, text);
   };
   const planTitle = s.epic?.title ?? `Run ${runId}`;
+  const section = renderSection(runId, planTitle, merged, dropped, tickets);
+  const level = () => {
+    try {
+      const c = compareIntegration(repo, branch);
+      return c.state === 'same' || c.state === 'behind';
+    } catch {
+      return false;
+    }
+  };
+  const fail = (notDone: string, e: unknown, closed: string[] = []): FinishResult => ({ status: 'failed', branch, notDone, file, closed, pushed: level(), retried: !couldNotRun(e) });
+
+  // Saved before anything that can fail, so the text to use by hand is there whatever happens next.
+  let host: PullRequestHost;
+  let defaultBranch: string;
+  try {
+    if (s.pullRequests?.defaultBranch === s.integration.branch) save(`Close the tickets of inflow run ${runId}\n`);
+    else save(`${plain(planTitle)}\n\n${section}\n`);
+    host = opts.host ?? makePullRequestHost(repo, cfg);
+    defaultBranch = s.pullRequests?.defaultBranch || host.repoInfo().defaultBranch;
+  } catch (e) {
+    return fail(`the final step could not start: ${message(e)}`, e);
+  }
 
   /** Push the integration branch when origin lacks commits; origin having more is fine. */
   const pushed = () => {
@@ -120,40 +155,41 @@ export function finishRun(opts: { repo: string; cfg: Config; runId: string; host
   };
 
   if (branch !== defaultBranch) {
-    const section = renderSection(runId, planTitle, merged, dropped, tickets);
-    const title = planTitle;
+    const title = plain(planTitle);
     save(`${title}\n\n${section}\n`);
     try {
       tryThree(pushed);
-      const open = tryThree(() => host.findPullRequest(branch, defaultBranch));
-      if (open?.state === 'open') {
-        const before = tryThree(() => host.readDescription(open.number));
-        const after = withSection(before, runId, section);
-        if (after !== before) tryThree(() => host.updateDescription(open.number, after));
-        return { status: 'pull_request', branch, number: open.number, url: open.url, created: false, changed: after !== before, closes: tickets, file };
-      }
-      const made = tryThree(() => host.openPullRequest({ title, body: `${section}\n`, head: branch, base: defaultBranch }));
-      return { status: 'pull_request', branch, number: made.number, url: made.url, created: true, changed: true, closes: tickets, file };
+      // Looked up again inside each try: a create whose answer was lost may have worked.
+      return tryThree((): FinishResult => {
+        const open = host.findPullRequest(branch, defaultBranch);
+        if (open?.state === 'open') {
+          const before = host.readDescription(open.number);
+          const after = withSection(before, runId, section);
+          if (after !== before) host.updateDescription(open.number, after);
+          return { status: 'pull_request', branch, number: open.number, url: open.url, created: false, changed: after !== before, closes: tickets, file };
+        }
+        const made = host.openPullRequest({ title, body: `${section}\n`, head: branch, base: defaultBranch });
+        return { status: 'pull_request', branch, number: made.number, url: made.url, created: true, changed: true, closes: tickets, file };
+      });
     } catch (e) {
-      if (e instanceof InflowError && e.kind === 'missing_command') throw e;
-      return { status: 'failed', branch, notDone: `the final pull request from ${branch} to ${defaultBranch} was not opened or updated: ${message(e)}`, file, closed: [] };
+      return fail(`the final pull request from ${branch} to ${defaultBranch} was not opened or updated: ${message(e)}`, e);
     }
   }
 
   // The integration branch is the default branch: no pull request. Each finished ticket gets one comment and is closed.
   const comments = tickets.map((key) => {
-    const links = Object.values(s.tickets).filter((t) => t.ticket === key && t.status === 'merged').map((t) => `- ${t.iid} ${t.title}: ${prUrl(t.iid, t) ?? 'no pull request'}`);
+    const links = Object.values(s.tickets).filter((t) => t.ticket === key && t.status === 'merged').map((t) => `- ${t.iid} ${plain(t.title)}: ${prUrl(t.iid, t) ?? 'no pull request'}`);
     return { key, text: `Every bead of this ticket was merged into ${branch} by inflow run ${runId}.\n\n${links.join('\n')}` };
   });
   save(`Close the tickets of inflow run ${runId}\n\n${comments.length ? comments.map((c) => `## ${c.key}\n\n${c.text}\n`).join('\n') : 'No ticket has all its beads merged.\n'}`);
   const closed: string[] = [];
   const already: string[] = [];
   const failed: string[] = [];
+  let unrun: unknown = null;
   try {
     tryThree(pushed);
   } catch (e) {
-    if (e instanceof InflowError && e.kind === 'missing_command') throw e;
-    return { status: 'failed', branch, notDone: `${branch} could not be pushed, so no ticket was closed: ${message(e)}`, file, closed };
+    return fail(`${branch} could not be pushed, so no ticket was closed: ${message(e)}`, e);
   }
   for (const c of comments) {
     const ref = parseKey(c.key);
@@ -164,10 +200,10 @@ export function finishRun(opts: { repo: string; cfg: Config; runId: string; host
     try {
       (tryThree(() => host.commentAndCloseIssue(ref.project, ref.number, c.text)) === 'closed' ? closed : already).push(c.key);
     } catch (e) {
-      if (e instanceof InflowError && e.kind === 'missing_command') throw e;
+      if (couldNotRun(e)) unrun = e;
       failed.push(`${c.key} (${message(e)})`);
     }
   }
-  if (failed.length) return { status: 'failed', branch, notDone: `these tickets were not commented on and closed: ${failed.join('; ')}`, file, closed };
+  if (failed.length) return fail(`these tickets were not commented on and closed: ${failed.join('; ')}`, unrun, closed);
   return { status: 'closed', branch, closed, alreadyClosed: already, file };
 }

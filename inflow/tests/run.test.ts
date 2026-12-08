@@ -1388,6 +1388,8 @@ test('with pull requests on, a pr finish that cannot run still ends the run with
   const text = h.prompts.find((n) => n.includes('is complete'))!
   expect(text).toContain('inflow pr finish could not run: gh is not signed in')
   expect(text).toContain('no text was saved')
+  expect(text).not.toContain('nothing was pushed')
+  expect(text).toContain('main has been pushed to origin.')
 })
 
 test('with the setting off the run never calls pr finish and still says nothing was pushed', async ($: any, on: any) => {

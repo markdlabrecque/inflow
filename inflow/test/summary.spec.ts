@@ -176,7 +176,7 @@ test('completeText with pull requests on names the pushed branch and the final p
   assert.match(closed, /main has been pushed to origin\. No pull request was opened/);
   assert.match(closed, /Closed tickets: o\/r#1/);
   assert.match(closed, /Already closed, left alone: o\/r#2/);
-  assert.match(completeText(s, '', { status: 'nothing' }), /No bead merged, so nothing was pushed, opened or closed\./);
+  assert.match(completeText(s, '', { status: 'nothing' }), /No bead merged, so no pull request was opened and no ticket was closed\./);
 });
 
 test('completeText says what was not done and where the text is when the final step failed', () => {
@@ -186,7 +186,15 @@ test('completeText says what was not done and where the text is when the final s
   assert.match(failed, /Not done after three tries: the final pull request was not opened: HTTP 502/);
   assert.match(failed, /The title and text to use are in \/repo\/\.claude\/inflow-runs\/r1\/final-pr\.md/);
   assert.match(failed, /Closed before the failure: o\/r#1/);
-  assert.match(completeText(s, '', { status: 'failed', branch: null, notDone: 'could not run', file: null }), /no text was saved/);
+  assert.match(failed, /main has been updated locally, and origin does not have all of it yet\./);
+  assert.doesNotMatch(failed, /nothing was pushed/);
+  const pushed = completeText(s, '', { status: 'failed', branch: 'feat', notDone: 'x', file: '/f', closed: [], pushed: true, retried: true });
+  assert.match(pushed, /main has been pushed to origin\./);
+  const unrun = completeText(s, '', { status: 'failed', branch: null, notDone: 'could not run', file: null });
+  assert.match(unrun, /no text was saved/);
+  assert.match(unrun, /main has been pushed to origin\./);
+  assert.doesNotMatch(unrun, /nothing was pushed|after three tries/);
+  assert.match(completeText(s, '', { status: 'failed', branch: 'feat', notDone: 'gh is missing', file: '/f', closed: [], pushed: true, retried: false }), /Not done: gh is missing/);
 });
 
 test('completeText without the setting still says nothing was pushed', () => {
