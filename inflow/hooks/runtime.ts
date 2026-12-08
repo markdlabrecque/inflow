@@ -20,6 +20,8 @@ export const rt: {
   chain: Promise<unknown>;
   /** Steps whose work is running in this session now. A resume leaves them alone. */
   busy: Set<object>;
+  /** The person has been told about the save failure that is still going on. */
+  saveFailureTold?: boolean;
   /** Bead writes, one at a time. */
   beadChain: Promise<unknown>;
   /** The plugin environment for CLI calls; undefined until first asked. */
@@ -222,15 +224,17 @@ export function mutate<T>($: Engine, fn: (s: RunState, now: number) => T): Promi
     const failed = await saveWithRetry($, s);
     if (failed) {
       // Nothing was saved, so the launched work is taken back and nothing new starts until /inflow resume.
-      const wasPaused = s.status === 'paused';
+      const told = rt.saveFailureTold;
+      rt.saveFailureTold = true;
       m.undoLaunch(s, actions);
       s.status = 'paused';
       s.completedAt = null;
       await bump($);
       $.ui.status(statusLine(s));
-      if (!wasPaused) void wake($, `Inflow paused run ${s.runId}: its state could not be saved (${failed}). Work already running keeps going, nothing new starts. Fix the problem, then run /inflow resume.`);
+      if (!told) void wake($, `Inflow paused run ${s.runId}: its state could not be saved (${failed}). Work already running keeps going, nothing new starts. Fix the problem, then run /inflow resume.`);
       return value;
     }
+    rt.saveFailureTold = false;
     await bump($);
     $.ui.status(s.status === 'complete' ? undefined : statusLine(s));
     // A run that halts gets one prompt with the summary, which covers any escalation of this change.
@@ -637,6 +641,10 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
       // Merged already: the error is a warning, and the worktree stays for a later cleanup try.
       await mutate($, (st, now) => {
         const t = st.tickets[a.iid]!;
+        if (t.step?.kind !== 'finishing') {
+          t.warnings.push(message);
+          return;
+        }
         t.keptWorktree = { path: worktree(st, a.iid), reason: message, keepBranch: false };
         m.onFinished(st, a.iid, [message], now);
       });

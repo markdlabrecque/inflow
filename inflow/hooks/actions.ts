@@ -70,7 +70,12 @@ export async function startRun($: Engine): Promise<string> {
     const cleared = await beadWrite($, p.root, ['make', 'finish', '--run-id', runId]);
     return `Nothing was started: the run's state could not be saved (${failed}).${cleared.code !== 0 ? ` The repository may still be marked as having an active run: ${inflowError(cleared)}` : ''}`;
   }
-  await $.fs.write(activeFile(p.root), `${runId}\n`);
+  try {
+    await $.fs.write(activeFile(p.root), `${runId}\n`);
+  } catch (e) {
+    const cleared = await beadWrite($, p.root, ['make', 'finish', '--run-id', runId]);
+    return `Nothing was started: the active-run file could not be written (${(e as Error).message}).${cleared.code !== 0 ? ` The repository may still be marked as having an active run: ${inflowError(cleared)}` : ''}`;
+  }
   rt.state = s;
   rt.pending = null;
   rt.planned = null;
@@ -148,7 +153,8 @@ export async function resume($: Engine): Promise<string> {
   await mutate($, (st) => m.prepareResume(st, rt.busy));
   await retryKeptWorktrees($);
   const fixed = corrected.length ? ['Corrected in beads to match the run:', ...corrected.map((c) => `- ${c.id}: ${c.from} to ${c.to}`)].join('\n') : '';
-  return [`Resumed run ${s.runId}.`, fixed, board(s), needsDecision(s)].filter(Boolean).join('\n\n');
+  const head = rt.state.status === 'paused' && rt.saveFailureTold ? `Run ${s.runId} is still paused: its state could not be saved.` : `Resumed run ${s.runId}.`;
+  return [head, fixed, board(s), needsDecision(s)].filter(Boolean).join('\n\n');
 }
 
 /** Discard the previewed run. Nothing was written to git or the tracker yet. */
