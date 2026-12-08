@@ -6,7 +6,10 @@ A Claude Code plugin in two phases:
   [beads](https://github.com/gastownhall/beads) task graph: one bead per mergeable piece of work, with investigated
   dependencies and the reason for each.
 - **`/inflow:make`** runs that graph through the stages in the project's `.claude/inflow.yaml`, each bead in its own
-  branch and worktree, and merges each into the session's branch once its gates pass. Nothing is pushed.
+  branch and worktree, and merges each into the session's branch once its gates pass. By default nothing is pushed.
+  With `pull_requests` turned on in `.claude/inflow.yaml`, each bead also goes through no-mistakes and a GitHub pull
+  request, and the run ends with one final pull request; see
+  [inflow/README.md](inflow/README.md#pull-requests).
 
 Make refuses to start without an approved plan, and says to run `/inflow:plan`.
 

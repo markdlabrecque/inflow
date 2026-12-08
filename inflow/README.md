@@ -10,7 +10,8 @@ A Claude Code plugin in two phases, each a skill:
   changing nothing, if any is missing. Otherwise it previews the run; you tell the main conversation to start.
   Each bead gets its own branch and worktree cut from the session's branch, runs through the stages in
   `.claude/inflow.yaml` (subagents with their own mission, model and tools, or shell gates), and merges back with
-  `--no-ff` once its gates pass on the exact content being merged. Nothing is pushed.
+  `--no-ff` once its gates pass on the exact content being merged. By default nothing is pushed; the
+  `pull_requests` setting (see [Pull requests](#pull-requests)) changes that.
 
 The design is in [docs/PRD-inflow.md](../docs/PRD-inflow.md). An example workflow file is in
 [examples/inflow.yaml](examples/inflow.yaml).
@@ -27,6 +28,9 @@ claude plugin install inflow@inflow
 - macOS or Linux, x64 or arm64. Other platforms get a "not supported" message.
 - Node 22.18 or later, for the `inflow` CLI.
 - `glab` or `gh`, signed in, only when plans come from tracker tickets.
+- For `pull_requests` only: a GitHub repository, `gh` signed in with permission to push, and
+  no-mistakes installed and set up in the repository with
+  `no-mistakes init`. See [Pull requests](#pull-requests).
 - `bd` comes with the plugin: at the first session start inflow downloads beads 1.3.4 for your OS and
   architecture (48 to 54 MB) from the official GitHub release into `${CLAUDE_PLUGIN_DATA}/bd/1.3.4/`, checks it
   against the SHA-256 pinned in `cli/src/bd/pins.ts`, and always uses that copy. It never installs anything
@@ -58,6 +62,113 @@ another `bd`, inflow stops and asks you before touching it.
 
 During a run only the orchestrator writes beads: a bead is claimed when it starts and closed when it merges. A
 dropped bead goes back to open with the `inflow:dropped` label, so whatever depends on it stays blocked.
+
+## Pull requests
+
+Off by default: with no `pull_requests` setting, inflow never pushes, and a run only updates the session's branch
+locally. The rest of this section describes what changes when it is on.
+
+### Turning it on
+
+Uncomment and edit the block at the end of `.claude/inflow.yaml` (`/inflow init` and `examples/inflow.yaml` both
+carry it commented out):
+
+```yaml
+pull_requests:
+  enabled: true
+  replaces: review      # the agent stage no-mistakes stands in for; default review, when the file has one
+  ci_timeout: 30m       # how long to wait for CI on a pull request's current head; default 30m
+```
+
+It needs:
+
+- A GitHub repository whose `origin` is on github.com. GitLab is not supported yet.
+- `gh` signed in, with permission to push to the repository.
+- `no-mistakes` on your PATH, and `no-mistakes init` run once in the repository. The preview refuses to start the run,
+  and says what is missing, if any of this is not so.
+- A repository with no CI needs `no_ci: true` in its no-mistakes configuration. Without it, beads escalate because
+  no checks ever show up.
+
+`replaces` must name one of your agent stages, and not the start stage or `implement`. The name `pull_request` is
+reserved while the setting is on. Beads still run `implement` and the gates in `verify` first.
+
+### What happens
+
+1. **Starting.** The preview tells you what starting does to the session's branch: nothing if it matches origin,
+   otherwise it pushes the new commits (or the whole branch if origin lacks it), or fast-forwards it. If origin and
+   the local branch have each gained different commits, the run does not start. The preview also says whether a final
+   pull request follows, and warns when GitHub's branch rules may refuse a direct push.
+2. **Each bead.** When a bead reaches the stage named by `replaces`, inflow starts no-mistakes in the bead's worktree
+   (or rejoins the run it already has). no-mistakes pushes the bead's branch and opens a pull request into the
+   session's branch, then runs its steps (review, test, pull request, CI) on it.
+3. **Findings.** When no-mistakes stops for a decision, an agent answers the ones it can: fix, or leave. Findings
+   marked ask-user are different: the agent reports them as a question, the main conversation asks you, and the answer
+   is passed on. A bead whose ask-user findings were approved or declined without a fix does not merge unless you
+   decided each of them; otherwise it escalates. The agent never uses `no-mistakes --yes`.
+4. **CI.** inflow waits for the checks on the pull request's current head. `ci_timeout` counts from when that head
+   was first seen, and starts again when the head changes. When it runs out the bead escalates. A single wait never
+   lasts more than 3 hours.
+5. **Merge.** When the pull request is ready, inflow merges the exact commit no-mistakes reported, with `--no-ff`,
+   runs the gates on it as usual and pushes the session's branch (never by force). If the pull request changed
+   meanwhile, the bead goes back to waiting for a ready pull request. If the push is refused, the local merge is
+   undone and the bead escalates.
+6. **Completed.** A bead counts as completed when its merge is on origin, GitHub shows its pull request as merged and
+   the no-mistakes run has ended. Only then is its worktree removed, its branch on GitHub deleted and the commits
+   inflow kept for it under `refs/inflow/<run>/<bead>/` dropped. Until then the worktree stays, and `/inflow status`
+   shows why. Beads that depend on it can start once the merge is pushed, without waiting for this.
+
+### What is published
+
+Everything below goes to GitHub, so the repository's readers can see it:
+
+- The beads' text: each bead's title, scope and acceptance criteria are given to no-mistakes and appear in its pull
+  request. A closing keyword in that text ("fixes #12") is turned into "see", and the bead's ticket link is put in as a
+  plain line, so a bead pull request never closes a ticket.
+- One inflow comment on each pull request: the gates and where they passed, the no-mistakes rounds, the findings that
+  needed a decision and who decided them, and the exceptions approved. After the merge it also names the merge commit
+  and the gates that passed on it. inflow never edits the pull request's description, because no-mistakes rewrites it.
+- The test evidence and findings no-mistakes itself writes into the pull request.
+
+### Visual beads
+
+A bead that `/inflow:plan` marked `screenshot` or `video` changes how something looks. no-mistakes is told to put
+one in the pull request. Before the merge inflow looks for an image or video in the description, or in a comment by
+someone other than inflow, and the bead escalates with a message saying what is missing until there is one. A video bead
+needs a video; a screenshot bead accepts an image or a video.
+
+### What stays on your machine
+
+no-mistakes keeps its own run records, logs and evidence in its own data folder, and inflow does not delete them. Commits
+that a no-mistakes rebase replaced are kept under `refs/inflow/<run>/<bead>/` in the
+repository until the bead completes. A dropped bead keeps its branch, here and on GitHub, and its open pull request is
+closed with the reason as a comment. The beads database and `.claude/inflow-runs/` never leave the machine.
+
+### The final pull request
+
+When the run completes, inflow pushes the session's branch if origin lacks anything, then:
+
+- On a branch other than the default, opens one pull request into the default branch, titled with the plan, or adds
+  this run's section to the one already open and changes nothing else in its description. The section links each
+  merged bead's pull request, lists dropped beads with the reason, and has a `Closes` line for each ticket whose beads
+  all merged. A person merges it.
+- On the default branch there is nothing to open. inflow comments on each finished ticket, linking its pull
+  requests, and closes it.
+- With no bead merged, it does nothing.
+
+Each GitHub step is tried three times. If one still fails, the run's summary says what was not done and where the title
+and text were saved to use by hand.
+
+### On the default branch
+
+With the integration branch the default branch, the preview says there is no final pull request. The bead pull
+requests merge into the default branch itself, so a protected default branch can refuse the pushes: the preview
+warns when it can tell. Tickets are closed by inflow at the end, not by a closing keyword.
+
+### Resuming and guardrails
+
+`/inflow resume` rejoins each bead's no-mistakes run and continues; a crash between a merge and its cleanup is repaired.
+Agents may not run `git push`. Only the run pushes, and agents may call no-mistakes only to read its status and logs
+and, in the pull request stage, to answer findings with `fix` or `approve`.
 
 ## Implementer model
 
@@ -128,7 +239,9 @@ no install step.
 - `hooks/register.ts`: the mod: `/inflow` controls, the `preview_run`/`show_plan`/`start_run`/`resolve`/`report` tools, guardrails.
 - `hooks/runtime.ts`: calls `inflow`, spawns agents, saves `state.json`, serializes bead writes, posts notices.
 - `hooks/core/`: the run's state machine, model routing and prompts, pure and tested with Node.
-- `cli/`: the deterministic CLI, `inflow`: bd install, plans, tickets, make preflight, beads, worktrees, gates, merging.
+- `cli/`: the deterministic CLI, `inflow`: bd install, plans, tickets, make preflight, beads, worktrees, gates, merging,
+  and with `pull_requests` on, `inflow pr drive | adopt | complete | evidence | finish | drop` and
+  `inflow git merge --pull-request` (see [cli/README.md](cli/README.md)).
 
 ## Tests
 

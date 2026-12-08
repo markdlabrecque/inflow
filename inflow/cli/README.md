@@ -5,7 +5,8 @@ and bead writes for `/inflow:make`, worktrees, gates and the gated `--no-ff` mer
 you can also run it by hand. The design is in [docs/PRD-inflow.md](../../docs/PRD-inflow.md).
 
 Requires Node 22.18 or later (it runs the TypeScript directly), git, and `glab` or `gh` signed in when tickets are
-involved. Commands that need `bd` read `CLAUDE_PLUGIN_DATA`, the plugin's data folder, which Claude Code provides.
+involved. With `pull_requests` on in `inflow.yaml`, the commands under "Pull requests" also need `gh` signed in
+and `no-mistakes`; without it nothing here pushes. Commands that need `bd` read `CLAUDE_PLUGIN_DATA`, the plugin's data folder, which Claude Code provides.
 
 ```bash
 npm install   # from the inflow folder, one level up

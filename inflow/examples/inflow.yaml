@@ -55,3 +55,11 @@ stages:
 
 merge:
   on_gate_fail: implement
+
+# Optional: send each bead through no-mistakes and a GitHub pull request, and open one final pull request when the
+# run completes. Off unless enabled. Needs GitHub, gh signed in, and "no-mistakes init" run in this repository.
+# See "Pull requests" in the inflow README before turning it on.
+# pull_requests:
+#   enabled: true
+#   replaces: review         # the agent stage that no-mistakes stands in for (default: review, when there is one)
+#   ci_timeout: 30m          # how long to wait for CI on a pull request's current head
