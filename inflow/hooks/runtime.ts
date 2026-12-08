@@ -24,6 +24,8 @@ export const rt: {
   env?: Record<string, string> | null;
   /** A previewed run: the make preflight it came from, waiting for Start. */
   pending: { root: string; epic: string | null; preflight: any } | null;
+  /** Kept-worktree cleanup calls, one at a time. Holds only CLI calls, never the state queue. */
+  cliChain?: Promise<unknown>;
   /** An approved plan shown on the board, nothing started. */
   planned: { epic: string; title: string; branch: string | null; beads: { id: string; title: string; group: Group }[] } | null;
 } = { state: null, nodeBin: null, reportTool: null, agentTypes: {}, timers: {}, chain: Promise.resolve(), beadChain: Promise.resolve(), pending: null, planned: null };
@@ -158,6 +160,7 @@ export function board(s: RunState): string {
       lines.push(`  implement model: ${t.model.current}${ups ? ` (stepped up ${ups})` : ''}`);
     }
     for (const w of t.warnings) lines.push(`  warning: ${w}`);
+    if (t.keptWorktree) lines.push(`  worktree kept at ${t.keptWorktree.path}: ${t.keptWorktree.reason}`);
   }
   return lines.join('\n');
 }
@@ -232,9 +235,85 @@ async function finishRun($: Engine, s: RunState) {
   } catch {
     // Already gone.
   }
+  // Last try before the message. This runs inside the state queue, so it saves directly instead of calling mutate.
+  // It waits only for cleanup calls already running (they never need the queue), then makes its own pass.
+  try {
+    const pass = await cleanupPass($, s);
+    if (applyPass(s, pass)) await save($, s);
+  } catch {
+    // Never holds up the run.
+  }
   const finished = await beadWrite($, s.integration.root, ['make', 'finish', '--run-id', s.runId, ...(s.epic ? ['--epic', s.epic.id] : [])]);
   const epicNote = finished.code !== 0 ? `Could not finish the run in beads: ${inflowError(finished)}` : finished.out?.epicClosed ? `Plan ${s.epic?.id} is closed: every bead merged.` : '';
   void wake($, completeText(s, epicNote));
+}
+
+/** Why a cleanup failed, kept with the bead until a later try removes the worktree. */
+function kept(s: RunState, iid: string, r: InflowOut, keepBranch: boolean): NonNullable<Ticket['keptWorktree']> {
+  // The CLI's message names the path and the files in the way.
+  return { path: worktree(s, iid), reason: inflowError(r), keepBranch };
+}
+
+type CleanupPass = { runId: string; cleared: string[]; failed: Record<string, string> };
+
+/**
+ * Try every kept worktree again with "inflow git cleanup" (never --force). Only CLI calls: it never touches
+ * the state queue, and passes run one at a time, so a caller inside the queue can wait for it safely.
+ */
+function cleanupPass($: Engine, s: RunState, except?: string): Promise<CleanupPass> {
+  const run = async (): Promise<CleanupPass> => {
+    const pass: CleanupPass = { runId: s.runId, cleared: [], failed: {} };
+    const todo = Object.values(s.tickets).filter((t) => t.keptWorktree && t.iid !== except);
+    for (const t of todo) {
+      const args = ['git', 'cleanup', '--run-id', s.runId, '--bead', t.iid, '--integration-branch', s.integration.branch, ...(t.keptWorktree!.keepBranch ? ['--keep-branch'] : [])];
+      const r = await inflow($, s.integration.root, args);
+      if (r.code === 0) pass.cleared.push(t.iid);
+      else pass.failed[t.iid] = inflowError(r);
+    }
+    return pass;
+  };
+  const p = (rt.cliChain ?? Promise.resolve()).then(run, run);
+  rt.cliChain = p.catch(() => undefined);
+  return p;
+}
+
+/** Record a pass on the state: clear what succeeded, store the newest reason for what did not. True when anything changed. */
+function applyPass(st: RunState, pass: CleanupPass): boolean {
+  if (st.runId !== pass.runId) return false;
+  let changed = false;
+  for (const iid of pass.cleared) {
+    const t = st.tickets[iid];
+    if (t?.keptWorktree) {
+      t.keptWorktree = null;
+      changed = true;
+    }
+  }
+  for (const [iid, reason] of Object.entries(pass.failed)) {
+    const k = st.tickets[iid]?.keptWorktree;
+    if (k && k.reason !== reason) {
+      k.reason = reason;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/**
+ * Try every kept worktree again and record the result through mutate. Never fails and never holds up the run.
+ * Not for callers inside the state queue (finishRun does its own pass).
+ */
+export async function retryKeptWorktrees($: Engine, opts: { except?: string } = {}): Promise<void> {
+  try {
+    const s = rt.state;
+    if (!s) return;
+    const pass = await cleanupPass($, s, opts.except);
+    if (!pass.cleared.length && !Object.keys(pass.failed).length) return;
+    await mutate($, (st) => {
+      applyPass(st, pass);
+    });
+  } catch {
+    // Kept worktrees stay kept.
+  }
 }
 
 /** Carry out one action from the schedule and feed its result back through mutate. */
@@ -388,11 +467,13 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
           if (doneFailed) warnings.push(`done label not written on ${a.label}: ${inflowError(label)}`);
         }
         const clean = await inflow($, root, ['git', 'cleanup', ...run, '--integration-branch', s.integration.branch]);
-        if (clean.code !== 0) warnings.push(`cleanup failed: ${inflowError(clean)}`);
         await mutate($, (st, now) => {
           if (doneFailed) (st.tickets[a.iid]!.labelFailures ??= []).push('merged');
+          if (clean.code !== 0) st.tickets[a.iid]!.keptWorktree = kept(st, a.iid, clean, false);
           m.onFinished(st, a.iid, warnings, now);
         });
+        // A merge may have freed what kept an earlier worktree.
+        await retryKeptWorktrees($, { except: a.iid });
         return;
       }
 
@@ -414,13 +495,15 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
             failedDrop = true;
           }
         }
+        let keptNow: Ticket['keptWorktree'] = null;
         if (await $.fs.exists(worktree(s, a.iid))) {
           // No --force: a worktree with uncommitted changes stays, so nothing is lost.
           const clean = await inflow($, root, ['git', 'cleanup', ...run, '--integration-branch', s.integration.branch, '--keep-branch']);
-          if (clean.code !== 0) warnings.push(`worktree kept: ${inflowError(clean)}`);
+          if (clean.code !== 0) keptNow = kept(s, a.iid, clean, true);
         }
         await mutate($, (st, now) => {
           if (failedDrop) (st.tickets[a.iid]!.labelFailures ??= []).push('dropped');
+          if (keptNow) st.tickets[a.iid]!.keptWorktree = keptNow;
           m.onDropped(st, a.iid, warnings, now);
         });
         return;
