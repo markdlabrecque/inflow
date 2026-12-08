@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { requireConfig } from '../src/config.ts';
@@ -271,11 +272,11 @@ test('titles and reasons cannot close other tickets or notify people', () => {
     },
   });
   const state = JSON.parse(readFileSync(join(s.repo, '.claude/inflow-runs/r1/state.json'), 'utf8'));
-  state.tickets['app-1'].title = 'Fix #13: thing @alice';
+  state.tickets['app-1'].title = 'Fix #13, closes GH-13, fixes gh-14: thing @alice';
   writeFileSync(join(s.repo, '.claude/inflow-runs/r1/state.json'), JSON.stringify(state));
   s.run();
   const body = s.prs()[0].body as string;
-  assert.doesNotMatch(body, /#13|#14|@bob|@alice|https:\/\/github.com\/owner\/app\/issues/);
+  assert.doesNotMatch(body, /#13|#14|gh-\d|@bob|@alice|https:\/\/github.com\/owner\/app\/issues/i);
   assert.doesNotMatch(body, /Closes/);
   const done = setup({ beads: { 'app-1': { ticket: 'owner/app#13', pr: URL1 } } });
   done.run();
@@ -287,17 +288,48 @@ test('the description is appended to without trimming what is there', () => {
   assert.equal(withSection('Text  \n', RUN, sec), `Text  \n\n${sec}\n`);
 });
 
-test('with gh missing the result is failed, with the file, and says nothing was retried', () => {
+test('with gh missing the result is failed, with the file, the branch pushed, and nothing retried', () => {
   const s = setup({ beads: { 'app-1': { ticket: 'owner/app#12', pr: URL1 } } });
   const path = process.env.PATH;
-  process.env.PATH = '/nonexistent';
+  // A PATH with git, and what the stand-in ssh needs to reach origin, but no gh.
+  const bin = tmp('inflow-finish-bin-');
+  for (const c of ['git', 'git-upload-pack', 'sh', 'sed']) symlinkSync(execFileSync('sh', ['-c', `command -v ${c}`], { encoding: 'utf8' }).trim(), join(bin, c));
+  process.env.PATH = bin;
   try {
     const r = s.run() as any;
-    assert.equal(r.status, 'failed');
-    assert.equal(r.retried, false);
-    assert.equal(r.file, s.file);
-    assert.ok(existsSync(s.file));
+    assert.deepEqual([r.status, r.retried, r.pushed, r.file], ['failed', false, true, s.file]);
+    assert.match(r.notDone, /gh/);
+    assert.match(readFileSync(s.file, 'utf8'), /Closes owner\/app#12/);
   } finally {
     process.env.PATH = path;
   }
+});
+
+for (const branch of ['int', 'main']) {
+  test(`with origin unreachable it does not claim origin lacks commits (${branch})`, () => {
+    const s = setup({ branch, beads: { 'app-1': { ticket: 'owner/app#12', pr: URL1 } } });
+    renameSync(s.bare, `${s.bare}-gone`);
+    const r = s.run() as any;
+    assert.deepEqual([r.status, r.pushed, r.retried], ['failed', null, true]);
+    if (branch === 'main') assert.match(r.notDone, /^main could not be checked against or pushed to origin, so no ticket was closed/);
+    assert.deepEqual([s.prs(), s.issues()], [[], {}]);
+  });
+}
+
+test('a push origin refuses is reported as origin lacking commits', () => {
+  const s = setup({ beads: { 'app-1': { pr: URL1 } } });
+  sh(s.repo, 'checkout', '-q', 'int');
+  sh(s.repo, 'commit', '-q', '--allow-empty', '-m', 'more');
+  writeFileSync(join(s.bare, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const r = s.run() as any;
+  assert.deepEqual([r.status, r.pushed], ['failed', false]);
+});
+
+test('on the default branch the file has the comments even when the step could not start', () => {
+  const s = setup({ branch: 'main', beads: { 'app-1': { ticket: 'owner/app#12', pr: URL1 } } });
+  sh(s.repo, 'remote', 'remove', 'origin');
+  const r = s.run() as any;
+  assert.equal(r.status, 'failed');
+  assert.match(r.notDone, /could not start/);
+  assert.match(readFileSync(r.file, 'utf8'), new RegExp(`## owner/app#12[\\s\\S]*${URL1}`));
 });

@@ -73,14 +73,14 @@ export function haltedText(s: RunState): string {
 
 /**
  * What "inflow pr finish" did on GitHub. Only given when pull_requests is on. failed: notDone says what was not done,
- * file holds the title and text to use by hand (null when the command could not run at all). pushed: the integration
- * branch is level with origin. retried: false when a command could not run, so nothing was tried three times.
+ * file holds the title and text to use by hand (null when the command could not run at all). pushed: origin has
+ * all of the integration branch; null when origin could not be checked. retried: false when a command could not run, so nothing was tried three times.
  */
 export type FinishOutcome =
   | { status: 'nothing' }
   | { status: 'pull_request'; branch: string; url: string; created: boolean; closes: string[] }
   | { status: 'closed'; branch: string; closed: string[]; alreadyClosed: string[] }
-  | { status: 'failed'; branch: string | null; notDone: string; file: string | null; closed?: string[]; pushed?: boolean; retried?: boolean };
+  | { status: 'failed'; branch: string | null; notDone: string; file: string | null; closed?: string[]; pushed?: boolean | null; retried?: boolean };
 
 /** The first line of the completion message, and the lines about GitHub that follow the beads. */
 function githubLines(s: RunState, f: FinishOutcome | null | undefined): { head: string; after: string[] } {
@@ -108,7 +108,12 @@ function githubLines(s: RunState, f: FinishOutcome | null | undefined): { head: 
     case 'failed':
       return {
         // With the setting on, every bead merge was pushed when it was made, so "nothing was pushed" is never true here.
-        head: f.branch === null || f.pushed ? `${s.integration.branch} has been pushed to origin.` : `${s.integration.branch} has been updated locally, and origin does not have all of it yet.`,
+        head:
+          f.branch === null || f.pushed
+            ? `${s.integration.branch} has been pushed to origin.`
+            : f.pushed === null
+              ? `${s.integration.branch} was pushed to origin after each merge; origin could not be checked now.`
+              : `${s.integration.branch} has been updated locally, and origin does not have all of it yet.`,
         after: [
           f.retried === false || f.file === null ? `Not done: ${f.notDone}` : `Not done after three tries: ${f.notDone}`,
           ...(f.closed?.length ? [`Closed before the failure: ${f.closed.join(', ')}.`] : []),

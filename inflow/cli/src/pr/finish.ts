@@ -28,9 +28,9 @@ export type FinishResult =
   | { status: 'closed'; branch: string; closed: string[]; alreadyClosed: string[]; file: string }
   /**
    * notDone: what was not done. file: the title and text to use by hand. closed: tickets that were closed before the failure.
-   * pushed: the integration branch is level with origin (or origin is ahead). retried: false when the command could not run, so nothing was tried three times.
+   * pushed: origin has all of the integration branch; null when origin could not be checked. retried: false when the command could not run, so nothing was tried three times.
    */
-  | { status: 'failed'; branch: string; notDone: string; file: string; closed: string[]; pushed: boolean; retried: boolean };
+  | { status: 'failed'; branch: string; notDone: string; file: string; closed: string[]; pushed: boolean | null; retried: boolean };
 
 type Bead = { id: string; title: string; url: string | null };
 
@@ -40,13 +40,14 @@ const endMarker = (runId: string) => `<!-- /inflow-run:${runId} -->`;
 const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
 
 /**
- * Free text for the description or a comment: no "#12", "owner/repo#12" or issue link that GitHub could read as a reference
+ * Free text for the description or a comment: no "#12", "GH-12", "owner/repo#12" or issue link that GitHub could read as a reference
  * (a closing keyword before one would close that ticket), and no "@name" that would notify someone. A zero-width space breaks each.
  */
 export const plain = (text: string): string =>
   oneLine(text)
     .replace(/https?:\/\//gi, (m) => `${m}\u200b`)
     .replace(/#(?=\d)/g, '#\u200b')
+    .replace(/\bgh-(?=\d)/gi, (m) => `${m}\u200b`)
     .replace(/@/g, '@\u200b');
 
 /** The ticket keys whose beads in this run all merged and that have no open bead elsewhere: the same rule as the done label. */
@@ -125,27 +126,35 @@ export function finishRun(opts: { repo: string; cfg: Config; runId: string; host
   };
   const planTitle = s.epic?.title ?? `Run ${runId}`;
   const section = renderSection(runId, planTitle, merged, dropped, tickets);
-  const level = () => {
+  const comments = tickets.map((key) => {
+    const links = Object.values(s.tickets).filter((t) => t.ticket === key && t.status === 'merged').map((t) => `- ${t.iid} ${plain(t.title)}: ${prUrl(t.iid, t) ?? 'no pull request'}`);
+    return { key, text: `Every bead of this ticket was merged into ${branch} by inflow run ${runId}.\n\n${links.join('\n')}` };
+  });
+  const closeText = `Close the tickets of inflow run ${runId}\n\n${comments.length ? comments.map((c) => `## ${c.key}\n\n${c.text}\n`).join('\n') : 'No ticket has all its beads merged.\n'}`;
+  const title = plain(planTitle);
+  const saveFor = (base: string | undefined) => save(base === branch ? closeText : `${title}\n\n${section}\n`);
+  /** Whether origin has all of the integration branch; null when that could not be checked. */
+  const level = (): boolean | null => {
     try {
       const c = compareIntegration(repo, branch);
       return c.state === 'same' || c.state === 'behind';
     } catch {
-      return false;
+      return null;
     }
   };
   const fail = (notDone: string, e: unknown, closed: string[] = []): FinishResult => ({ status: 'failed', branch, notDone, file, closed, pushed: level(), retried: !couldNotRun(e) });
 
   // Saved before anything that can fail, so the text to use by hand is there whatever happens next.
+  saveFor(s.pullRequests?.defaultBranch);
   let host: PullRequestHost;
   let defaultBranch: string;
   try {
-    if (s.pullRequests?.defaultBranch === s.integration.branch) save(`Close the tickets of inflow run ${runId}\n`);
-    else save(`${plain(planTitle)}\n\n${section}\n`);
-    host = opts.host ?? makePullRequestHost(repo, cfg);
-    defaultBranch = s.pullRequests?.defaultBranch || host.repoInfo().defaultBranch;
+    host = opts.host ?? tryThree(() => makePullRequestHost(repo, cfg));
+    defaultBranch = s.pullRequests?.defaultBranch || tryThree(() => host.repoInfo().defaultBranch);
   } catch (e) {
     return fail(`the final step could not start: ${message(e)}`, e);
   }
+  saveFor(defaultBranch);
 
   /** Push the integration branch when origin lacks commits; origin having more is fine. */
   const pushed = () => {
@@ -155,8 +164,6 @@ export function finishRun(opts: { repo: string; cfg: Config; runId: string; host
   };
 
   if (branch !== defaultBranch) {
-    const title = plain(planTitle);
-    save(`${title}\n\n${section}\n`);
     try {
       tryThree(pushed);
       // Looked up again inside each try: a create whose answer was lost may have worked.
@@ -177,11 +184,6 @@ export function finishRun(opts: { repo: string; cfg: Config; runId: string; host
   }
 
   // The integration branch is the default branch: no pull request. Each finished ticket gets one comment and is closed.
-  const comments = tickets.map((key) => {
-    const links = Object.values(s.tickets).filter((t) => t.ticket === key && t.status === 'merged').map((t) => `- ${t.iid} ${plain(t.title)}: ${prUrl(t.iid, t) ?? 'no pull request'}`);
-    return { key, text: `Every bead of this ticket was merged into ${branch} by inflow run ${runId}.\n\n${links.join('\n')}` };
-  });
-  save(`Close the tickets of inflow run ${runId}\n\n${comments.length ? comments.map((c) => `## ${c.key}\n\n${c.text}\n`).join('\n') : 'No ticket has all its beads merged.\n'}`);
   const closed: string[] = [];
   const already: string[] = [];
   const failed: string[] = [];
@@ -189,7 +191,7 @@ export function finishRun(opts: { repo: string; cfg: Config; runId: string; host
   try {
     tryThree(pushed);
   } catch (e) {
-    return fail(`${branch} could not be pushed, so no ticket was closed: ${message(e)}`, e);
+    return fail(`${branch} could not be checked against or pushed to origin, so no ticket was closed: ${message(e)}`, e);
   }
   for (const c of comments) {
     const ref = parseKey(c.key);

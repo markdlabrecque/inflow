@@ -190,6 +190,9 @@ test('completeText says what was not done and where the text is when the final s
   assert.doesNotMatch(failed, /nothing was pushed/);
   const pushed = completeText(s, '', { status: 'failed', branch: 'feat', notDone: 'x', file: '/f', closed: [], pushed: true, retried: true });
   assert.match(pushed, /main has been pushed to origin\./);
+  const unchecked = completeText(s, '', { status: 'failed', branch: 'main', notDone: 'x', file: '/f', closed: [], pushed: null, retried: true });
+  assert.match(unchecked, /main was pushed to origin after each merge; origin could not be checked now\./);
+  assert.doesNotMatch(unchecked, /does not have all|nothing was pushed/);
   const unrun = completeText(s, '', { status: 'failed', branch: null, notDone: 'could not run', file: null });
   assert.match(unrun, /no text was saved/);
   assert.match(unrun, /main has been pushed to origin\./);

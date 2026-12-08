@@ -64,8 +64,8 @@ final pull request, titled with the plan, or adds the run's marked section to th
 its description (`pull_request`). The section links each merged bead's pull request, lists dropped beads with the
 reason and has a `Closes` line for each ticket whose beads all merged. On the default branch it comments on each
 finished ticket, linking its pull requests, and closes it (`closed`). Each GitHub step is tried three times. It prints
-`failed` (`notDone`, `file` holding the title and text to use by hand, `pushed`, `retried`) and exits 0; it exits 1 only
-when it cannot run.
+`failed` (`notDone`, `file` holding the title and text to use by hand, `retried`, and `pushed`, which is null when
+origin could not be checked) and exits 0; it exits 1 only when it cannot run.
 
 `inflow pr evidence --run-id ID --bead ID [--merge-commit SHA]` writes the bead's one inflow comment on its pull request,
 or updates it: the gates, the no-mistakes rounds, the findings that needed a decision, and the exceptions approved. With
