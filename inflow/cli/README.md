@@ -58,6 +58,15 @@ no-mistakes run has ended. It then deletes the bead's branch on GitHub (`branchK
 `refs/inflow/<run>/<bead>/`. After 60 seconds, or at once with `--no-wait`, it prints `waiting` with the `reason`
 and removes nothing.
 
+`inflow pr finish --run-id ID` runs when the run completes. It prints `nothing` when no bead merged, and otherwise pushes
+the integration branch if origin lacks commits (never by force). On another branch than the default it opens the one
+final pull request, titled with the plan, or adds the run's marked section to the open one and changes nothing else in
+its description (`pull_request`). The section links each merged bead's pull request, lists dropped beads with the
+reason and has a `Closes` line for each ticket whose beads all merged. On the default branch it comments on each
+finished ticket, linking its pull requests, and closes it (`closed`). Each GitHub step is tried three times. It prints
+`failed` (`notDone`, `file` holding the title and text to use by hand, `retried`, and `pushed`, which is null when
+origin could not be checked) and exits 0; it exits 1 only when it cannot run.
+
 `inflow pr evidence --run-id ID --bead ID [--merge-commit SHA]` writes the bead's one inflow comment on its pull request,
 or updates it: the gates, the no-mistakes rounds, the findings that needed a decision, and the exceptions approved. With
 `--merge-commit` it adds the merge commit and the gates that passed on it, and leaves the rest of the comment as it was. Before the merge it prints `media_missing`

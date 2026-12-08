@@ -1352,3 +1352,58 @@ test('dropping a bead with a pull request calls pr drop before the worktree is r
   expect(h.inflowArgv.find((a) => a[1] === 'cleanup')).toContain('--keep-branch')
   expect(stateOf(h).tickets['app-1'].warnings).toEqual(['not adopted'])
 })
+
+/** The last bead of a run with pull requests on merges; pr finish answers as given. */
+async function lastBeadWithPullRequests($: any, on: any, answer: unknown) {
+  const h = engine(on, { 'pr drive': PR_READY, 'pr complete': { ok: true, status: 'completed', branchKept: null, deletedRefs: [] }, 'pr finish': answer })
+  const saved = prSaved()
+  saved.tickets['app-2'] = { ...saved.tickets['app-2'], status: 'merged', mergeCommit: 'c0' }
+  saved.tickets['app-1'].dependsOn = []
+  await resumeSaved($, h, saved)
+  await finishAgent($, 'done', 'Done.')
+  await settle()
+  return h
+}
+
+test('with pull requests on, the last bead merging opens the final pull request and the message names it', async ($: any, on: any) => {
+  const h = await lastBeadWithPullRequests($, on, { ok: true, status: 'pull_request', branch: 'main', number: 20, url: 'https://github.com/owner/app/pull/20', created: true, closes: ['group/app#1'] })
+  expect(h.inflowCalls.filter((c) => c === 'make finish' || c === 'pr finish')).toEqual(['make finish', 'pr finish'])
+  expect(h.inflowArgv.find((a) => a[0] === 'pr' && a[1] === 'finish')).toEqual(['pr', 'finish', '--run-id', 'r1'])
+  const final = h.prompts.filter((n) => n.includes('is complete'))
+  expect(final.length).toBe(1)
+  expect(final[0]).toContain('main has been pushed to origin.')
+  expect(final[0]).not.toContain('nothing was pushed')
+  expect(final[0]).toContain('Final pull request: https://github.com/owner/app/pull/20 (opened)')
+})
+
+test('with pull requests on, a failed final step is named with the file to use, and so is a command that cannot run', async ($: any, on: any) => {
+  const failed = await lastBeadWithPullRequests($, on, { ok: true, status: 'failed', branch: 'main', notDone: 'the final pull request was not opened: HTTP 502', file: '/repo/.claude/inflow-runs/r1/final-pr.md', closed: [] })
+  const text = failed.prompts.find((n) => n.includes('is complete'))!
+  expect(text).toContain('Not done after three tries: the final pull request was not opened: HTTP 502')
+  expect(text).toContain('The title and text to use are in /repo/.claude/inflow-runs/r1/final-pr.md')
+})
+
+test('with pull requests on, a pr finish that cannot run still ends the run with a message', async ($: any, on: any) => {
+  const h = await lastBeadWithPullRequests($, on, { ok: false, error: { kind: 'x', message: 'gh is not signed in' } })
+  const text = h.prompts.find((n) => n.includes('is complete'))!
+  expect(text).toContain('inflow pr finish could not run: gh is not signed in')
+  expect(text).toContain('no text was saved')
+  expect(text).not.toContain('nothing was pushed')
+  expect(text).toContain('main has been pushed to origin.')
+})
+
+test('with the setting off the run never calls pr finish and still says nothing was pushed', async ($: any, on: any) => {
+  const h = engine(on)
+  const saved = savedRun()
+  saved.tickets['app-2'] = { ...saved.tickets['app-2'], status: 'merged', mergeCommit: 'c0' } as any
+  saved.tickets['app-1']!.dependsOn = []
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
+  await $.session.start(start())
+  await $.command.run({ command: 'inflow', args: 'resume' })
+  await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'Done.', agentId: 'ag-1' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
+  await settle()
+  expect(h.inflowCalls).not.toContain('pr finish')
+  expect(h.prompts[0]).toContain('nothing was pushed')
+})

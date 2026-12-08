@@ -491,6 +491,12 @@ test('with pull requests: two beads go through no-mistakes, the person decides o
   assert.ok(sh(repo, 'log', '--format=%s', 'main').includes('no-mistakes fix'));
   assert.equal(sh(origin, 'for-each-ref', '--format=%(refname)'), 'refs/heads/main');
   for (const id of [one, two]) assert.equal(existsSync(worktreeOf(s, id)), false);
+
+  // The run works on the default branch: no final pull request is opened, and no ticket needs closing.
+  assert.deepEqual([finalStep.status, finalStep.branch, finalStep.closed], ['closed', 'main', []]);
+  assert.ok(existsSync(finalStep.file));
+  const ghCalls = readFileSync(join(dir, 'gh.log'), 'utf8').split('\n');
+  assert.equal(ghCalls.some((c) => /pr create|\/pulls( |$)/.test(c) && !c.startsWith('pr list')), false);
 });
 
 function writePlan(): string {
@@ -507,6 +513,8 @@ function save() {
 }
 
 let agents = 0;
+/** What "pr finish" answered when the run completed with pull requests on. */
+let finalStep: any = null;
 
 /** Carry out the schedule's actions one at a time, the way the mod's executor does, with stand-in agents. */
 function drive(opts: { skipClose?: Set<string>; stopWhen?: (s: RunState) => boolean }) {
@@ -590,7 +598,10 @@ function drive(opts: { skipClose?: Set<string>; stopWhen?: (s: RunState) => bool
     const wasComplete = s.status === 'complete';
     actions.push(...m.schedule(s, now()));
     save();
-    if (s.status === 'complete' && !wasComplete) ok(root, 'make', 'finish', '--run-id', s.runId, '--epic', epic);
+    if (s.status === 'complete' && !wasComplete) {
+      ok(root, 'make', 'finish', '--run-id', s.runId, '--epic', epic);
+      if (m.prEnabled(s.config)) finalStep = ok(root, 'pr', 'finish', '--run-id', s.runId);
+    }
     if (opts.stopWhen?.(s)) return;
   }
 }

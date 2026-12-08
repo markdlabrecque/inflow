@@ -160,3 +160,48 @@ test('completeText and haltedText list a worktree that is still kept, with its p
   s.tickets.a!.keptWorktree = null;
   assert.doesNotMatch(completeText(s, ''), /worktree kept/);
 });
+
+test('completeText with pull requests on names the pushed branch and the final pull request or the closed tickets', () => {
+  const s = run({ a: [] });
+  s.tickets.a!.status = 'merged';
+  s.tickets.a!.mergeCommit = 'abcdef123456789';
+  const url = 'https://github.com/o/r/pull/20';
+  const opened = completeText(s, '', { status: 'pull_request', branch: 'feat', url, created: true, closes: ['o/r#1', 'o/r#2'] });
+  assert.match(opened, /^Workflow run r1 is complete\. feat has been pushed to origin\./);
+  assert.doesNotMatch(opened, /nothing was pushed/);
+  assert.match(opened, new RegExp(`Final pull request: ${url} \\(opened\\)`));
+  assert.match(opened, /It closes: o\/r#1, o\/r#2\./);
+  assert.match(completeText(s, '', { status: 'pull_request', branch: 'feat', url, created: false, closes: [] }), /section was added to the one already open[\s\S]*It closes no ticket/);
+  const closed = completeText(s, '', { status: 'closed', branch: 'main', closed: ['o/r#1'], alreadyClosed: ['o/r#2'] });
+  assert.match(closed, /main has been pushed to origin\. No pull request was opened/);
+  assert.match(closed, /Closed tickets: o\/r#1/);
+  assert.match(closed, /Already closed, left alone: o\/r#2/);
+  assert.match(completeText(s, '', { status: 'nothing' }), /No bead merged, so no pull request was opened and no ticket was closed\./);
+});
+
+test('completeText says what was not done and where the text is when the final step failed', () => {
+  const s = run({ a: [] });
+  s.tickets.a!.status = 'merged';
+  const failed = completeText(s, '', { status: 'failed', branch: 'feat', notDone: 'the final pull request was not opened: HTTP 502', file: '/repo/.claude/inflow-runs/r1/final-pr.md', closed: ['o/r#1'] });
+  assert.match(failed, /Not done after three tries: the final pull request was not opened: HTTP 502/);
+  assert.match(failed, /The title and text to use are in \/repo\/\.claude\/inflow-runs\/r1\/final-pr\.md/);
+  assert.match(failed, /Closed before the failure: o\/r#1/);
+  assert.match(failed, /main has been updated locally, and origin does not have all of it yet\./);
+  assert.doesNotMatch(failed, /nothing was pushed/);
+  const pushed = completeText(s, '', { status: 'failed', branch: 'feat', notDone: 'x', file: '/f', closed: [], pushed: true, retried: true });
+  assert.match(pushed, /main has been pushed to origin\./);
+  const unchecked = completeText(s, '', { status: 'failed', branch: 'main', notDone: 'x', file: '/f', closed: [], pushed: null, retried: true });
+  assert.match(unchecked, /main was pushed to origin after each merge; origin could not be checked now\./);
+  assert.doesNotMatch(unchecked, /does not have all|nothing was pushed/);
+  const unrun = completeText(s, '', { status: 'failed', branch: null, notDone: 'could not run', file: null });
+  assert.match(unrun, /no text was saved/);
+  assert.match(unrun, /main has been pushed to origin\./);
+  assert.doesNotMatch(unrun, /nothing was pushed|after three tries/);
+  assert.match(completeText(s, '', { status: 'failed', branch: 'feat', notDone: 'gh is missing', file: '/f', closed: [], pushed: true, retried: false }), /Not done: gh is missing/);
+});
+
+test('completeText without the setting still says nothing was pushed', () => {
+  const s = run({ a: [] });
+  assert.match(completeText(s, ''), /has been updated locally and nothing was pushed\./);
+  assert.match(completeText(s, '', null), /nothing was pushed/);
+});

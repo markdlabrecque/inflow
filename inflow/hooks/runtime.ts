@@ -4,7 +4,7 @@ import type { EngineInterface as Engine, Timer } from 'claude-code';
 import type { Config } from '../cli/src/config-types.ts';
 import * as m from './core/machine.ts';
 import { bump, closeBoard } from './board-state.ts';
-import { blockReason, completeText, escalationText, haltedText, personLines } from './core/summary.ts';
+import { blockReason, completeText, escalationText, haltedText, personLines, type FinishOutcome } from './core/summary.ts';
 import { agentPrompt, agentTypeName, AGENT_SYSTEM_PROMPT, handoffDir, runDir, worktree } from './core/prompt.ts';
 import type { Group } from './core/groups.ts';
 import type { RunState, Ticket, TicketStatus } from './core/state.ts';
@@ -247,7 +247,13 @@ async function finishRun($: Engine, s: RunState) {
   }
   const finished = await beadWrite($, s.integration.root, ['make', 'finish', '--run-id', s.runId, ...(s.epic ? ['--epic', s.epic.id] : [])]);
   const epicNote = finished.code !== 0 ? `Could not finish the run in beads: ${inflowError(finished)}` : finished.out?.epicClosed ? `Plan ${s.epic?.id} is closed: every bead merged.` : '';
-  void wake($, completeText(s, epicNote));
+  // The final pull request, or the tickets closed on the default branch. Only with pull_requests on.
+  let finish: FinishOutcome | null = null;
+  if (s.config.pullRequests?.enabled) {
+    const r = await inflow($, s.integration.root, ['pr', 'finish', '--run-id', s.runId]);
+    finish = r.code === 0 && r.out?.status ? (r.out as unknown as FinishOutcome) : { status: 'failed', branch: null, notDone: `inflow pr finish could not run: ${inflowError(r)}`, file: null };
+  }
+  void wake($, completeText(s, epicNote, finish));
 }
 
 /** Why a cleanup failed, kept with the bead until a later try removes the worktree. */
