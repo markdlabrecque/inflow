@@ -84,6 +84,8 @@ type Harness = {
   opened: number
   /** What `git rev-parse HEAD` answers in a worktree; undefined keeps the default answer. */
   head?: string
+  /** Answers a git call, by its argv, with stdout; undefined keeps the default answer. */
+  git?: (argv: string[]) => string | undefined
   /** Milliseconds a call waits before it answers, keyed like inflowCalls (`git cleanup app-1`). */
   delays?: Record<string, number>
 }
@@ -144,7 +146,7 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
     h.spawned.push({ prompt: e.prompt, cwd: e.cwd, subagentType: e.subagentType ?? e.subagent_type, model: e.model })
     return { model: 'opus' }
   })
-  on('process.run', (_: unknown, e: any) => ({ value: { exitCode: 0, stdout: e.argv.includes('rev-parse') && e.argv.includes('HEAD') && h.head !== undefined ? `${h.head}\n` : e.argv[0] === 'git' ? '/repo\n' : 'v24\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('process.run', (_: unknown, e: any) => ({ value: { exitCode: 0, stdout: h.git?.(e.argv) ?? (e.argv.includes('rev-parse') && e.argv.includes('HEAD') && h.head !== undefined ? `${h.head}\n` : e.argv[0] === 'git' ? '/repo\n' : 'v24\n'), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
   on('process.spawn', async function* (_: unknown, e: any) {
     const argv: string[] = e.argv
     const args = argv.slice(2, argv.indexOf('--repo'))
@@ -444,6 +446,43 @@ test('chat tools preview and start a run; guardrails hold during it; dropping ma
   ])
   expect(h.prompts.at(-1)).toContain('dropped app-1')
   expect(h.prompts.at(-1)).toContain('Dropped beads stay open in the plan')
+})
+
+test('git checkout in another repository is allowed when git says it is another repository, for the main conversation and an agent', async ($: any, on: any) => {
+  const h = engine(on)
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(savedRun()))
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('tool.call', () => ({ result: 'ran' }))
+  // Scripted git: the run's repository is /repo; a folder named in a -C chain ending in `target` is wherever `answers` puts it.
+  let target = '/clone'
+  const asked: string[][] = []
+  const where = (top: string) => `${top}\n${top}/.git\n${top}/.git/refs/heads\n`
+  h.git = (argv) => {
+    if (argv[0] !== 'git') return undefined
+    if (argv.includes('worktree')) return 'worktree /repo\n'
+    if (!argv.includes('--git-common-dir')) return undefined
+    const folders = argv.flatMap((a, i) => (argv[i - 1] === '-C' ? [a] : []))
+    asked.push(folders)
+    return where(folders.length === 1 && folders[0] === '/repo' ? '/repo' : target)
+  }
+  await $.session.start(start())
+
+  for (const agentId of [undefined, 'ag-1']) {
+    target = '/clone'
+    const ok = await $.tool.call({ tool: 'Bash', command: 'git -C /clone checkout --detach abc', agentId })
+    expect(ok.deny).toBeUndefined()
+    expect(asked.at(-1)).toEqual(agentId ? ['/clone'] : ['/repo', '/clone'])
+    target = '/repo'
+    const refused = await $.tool.call({ tool: 'Bash', command: 'git -C /clone checkout --detach abc', agentId })
+    expect(refused.deny).toContain('git -C /absolute/path checkout')
+  }
+  // A folder the run does not know as an agent counts as an ended agent of the main conversation: no start folder.
+  target = '/clone'
+  asked.length = 0
+  expect((await $.tool.call({ tool: 'Bash', command: 'git checkout --detach abc', agentId: 'ag-unknown' })).deny).toContain('git checkout')
+  expect(asked).toEqual([])
+  expect((await $.tool.call({ tool: 'Bash', command: 'git -C /clone checkout abc && git merge x' })).deny).toContain('git merge')
 })
 
 test('dropping with --dependents=detach removes the edge in beads and the dependent starts', async ($: any, on: any) => {

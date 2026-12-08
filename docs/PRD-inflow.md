@@ -418,6 +418,15 @@ conversation may still `git push`; agents may not. Agents never push. With `pull
 `pull_request` stage may not call `no-mistakes` at all; in that stage it may read status, logs and rounds, answer, and
 respond with `fix` or `approve`; `--yes` is never allowed.
 
+Exception: `git checkout`, `git switch` and `git reset` are allowed in another repository, for agents and the main
+conversation. A refused line is read again strictly: optional `cd /absolute/path` and `git fetch` steps joined all by `&&`
+or all by `;`, then one such call, with `git -C /absolute/path` as the preferred form. The call is replaced by `true`
+and the line is judged again, so whatever follows it is checked as before. The guard asks git (`rev-parse`) which
+repository the folders lead to, and allows only one whose git directory and working tree are apart from the run's checkout,
+its worktrees, and anything inside or above them. The main conversation may name no folder when its session folder is in
+the clone; an agent must name an absolute one. Any doubt (a variable, `~`, a missing folder, a git option other than `-C`,
+an environment assignment, a failed lookup) keeps the refusal. The refusal message gives the `git -C` form.
+
 ## CLI
 
 Every command prints JSON; exit 0 means it ran, exit 1 `{ ok: false, error }`.
