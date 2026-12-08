@@ -256,6 +256,20 @@ test('make runs from the linked worktree in dependency order; a crash between me
   assert.equal(synced.changedOutside, undefined, 'a normal run reports nothing');
   assert.ok(synced.corrected.some((c: any) => c.id === ids.schema && c.to === 'closed'), JSON.stringify(synced));
   assert.equal(bead(main, ids.schema!).status, 'closed');
+
+  // A resume while the finish step runs: a closed bead stays closed, one still in progress is closed.
+  const saved = readFileSync(stateFile(), 'utf8');
+  const syncAt = (kind: string) => {
+    const st = JSON.parse(saved);
+    Object.assign(st.tickets[ids.schema!], { status: 'merging', mergeCommit: null, step: { kind, launched: true } });
+    writeFileSync(stateFile(), JSON.stringify(st));
+    ok(linked, 'beads', 'sync', '--run-id', runId);
+    return bead(main, ids.schema!).status;
+  };
+  assert.equal(syncAt('finishing'), 'closed');
+  assert.equal(syncAt('merge'), 'in_progress');
+  assert.equal(syncAt('finishing'), 'closed');
+  writeFileSync(stateFile(), saved);
   m.prepareResume(s);
 
   drive({});

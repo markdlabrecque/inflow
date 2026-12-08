@@ -567,7 +567,13 @@ export function onFinished(s: RunState, iid: string, warnings: string[], now: nu
 
 /** A step's executor call failed outright (inflow could not run, the spawn was refused). */
 export function onStepError(s: RunState, iid: string, message: string, now: number): void {
-  escalate(s, ticket(s, iid), message, now, 'scheduler');
+  const t = ticket(s, iid);
+  // A merged bead is never escalated: the merge is in the integration branch.
+  if (t.mergeCommit) {
+    t.warnings.push(message);
+    return;
+  }
+  escalate(s, t, message, now, 'scheduler');
 }
 
 /** An agent ran past its stage timeout. */
@@ -578,14 +584,41 @@ export function onTimeout(s: RunState, iid: string, agentId: string, now: number
   escalate(s, t, `the agent ran past its stage timeout`, now, 'scheduler');
 }
 
-/** After a reload or restart: steps that were mid-process are relaunched; agents keep running. */
-export function prepareResume(s: RunState): void {
+/**
+ * After a reload or restart: steps that were mid-process are relaunched; agents keep running. `busy` holds the steps
+ * whose work is still running in this session: they are left alone, so their work is not started twice.
+ */
+export function prepareResume(s: RunState, busy: ReadonlySet<object> = new Set()): void {
   for (const t of Object.values(s.tickets)) {
     const step = t.step;
-    if (!step) continue;
+    if (!step || busy.has(step)) continue;
     if (step.kind === 'starting' || step.kind === 'gates' || step.kind === 'pr' || step.kind === 'merge' || step.kind === 'finishing' || step.kind === 'dropping') step.launched = false;
   }
   s.status = 'running';
+}
+
+/**
+ * Take back what `schedule` just launched, because the state could not be saved and the actions will not run.
+ * A start puts the bead back to waiting; reminders and stops go back on their queues; any other step is unlaunched.
+ */
+export function undoLaunch(s: RunState, actions: Action[]): void {
+  for (const a of actions) {
+    if (a.kind === 'remind') {
+      (s.remindQueue ??= []).push(a.agentId);
+    } else if (a.kind === 'stop') {
+      (s.stopQueue ??= []).push(a.agentId);
+    } else {
+      const t = s.tickets[a.iid];
+      if (!t) continue;
+      if (a.kind === 'start') {
+        t.status = 'waiting';
+        t.step = null;
+        if (t.history[t.history.length - 1]?.event === 'started') t.history.pop();
+      } else if (t.step) {
+        t.step.launched = false;
+      }
+    }
+  }
 }
 
 export type Outcome = { ok: boolean; message: string };

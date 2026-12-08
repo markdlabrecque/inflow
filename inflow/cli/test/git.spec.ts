@@ -368,6 +368,29 @@ test('reconcile compares the saved run to git', async () => {
   assert.equal(r.problems.length, 3);
 });
 
+test('a crash after a merge without pull requests: reconcile accepts it, and the merge is returned, not made twice', async () => {
+  const { repo, cfg, start, merge } = await setup();
+  const { worktree } = await start('1');
+  commitFile(worktree, 'feature.txt', 'feature 1\n');
+  const before = sh(repo, 'rev-parse', 'main');
+  const first = await merge('1');
+  assert.equal(first.status, 'merged');
+  if (first.status !== 'merged') return;
+  const stateFile = join(repo, '.claude/inflow-runs', RUN, 'state.json');
+  const write = (step: string) =>
+    writeFileSync(stateFile, JSON.stringify({ runId: RUN, integration: { root: repo, branch: 'main', startHead: before, lastMergeHead: null }, tickets: { '1': { status: 'merging', step: { kind: step } } } }));
+  write('merge');
+  assert.deepEqual(reconcile(repo, cfg, RUN), { consistent: true, problems: [] });
+  const again = await merge('1');
+  assert.equal(again.status, 'merged');
+  if (again.status !== 'merged') return;
+  assert.equal(again.commit, first.commit);
+  assert.equal(sh(repo, 'rev-parse', 'main'), first.commit);
+  // A bead that is not at its merge step does not excuse the moved head.
+  write('agent');
+  assert.equal(reconcile(repo, cfg, RUN).consistent, false);
+});
+
 test('a gate past its timeout fails with reason timeout', async () => {
   const yaml = INFLOW_YAML.replace('lint: "true"', 'lint: { run: "sleep 30", timeout: 1s }');
   const { repo, cfg, start } = await setup(yaml);
