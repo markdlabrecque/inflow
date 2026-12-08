@@ -14,28 +14,34 @@ function otherClone(bare: string) {
   return dir;
 }
 
+/** The comparison without the resolved commit. */
+const cmp = (repo: string, branch: string) => {
+  const { remoteCommit: _, ...rest } = compareIntegration(repo, branch);
+  return rest;
+};
+
 test('compareIntegration: missing when origin lacks the branch', () => {
   const { repo } = makeRepoWithOrigin();
-  assert.deepEqual(compareIntegration(repo, 'main'), { state: 'missing', ahead: 1, behind: 0 });
+  assert.deepEqual(cmp(repo, 'main'), { state: 'missing', ahead: 1, behind: 0 });
 });
 
 test('compareIntegration: same, ahead, behind and diverged', () => {
   const { repo, bare } = makeRepoWithOrigin();
   sh(repo, 'push', '-q', 'origin', 'main');
-  assert.deepEqual(compareIntegration(repo, 'main'), { state: 'same', ahead: 0, behind: 0 });
+  assert.deepEqual(cmp(repo, 'main'), { state: 'same', ahead: 0, behind: 0 });
 
   commitFile(repo, 'a.txt', 'a');
-  assert.deepEqual(compareIntegration(repo, 'main'), { state: 'ahead', ahead: 1, behind: 0 });
+  assert.deepEqual(cmp(repo, 'main'), { state: 'ahead', ahead: 1, behind: 0 });
 
   sh(repo, 'reset', '-q', '--hard', 'HEAD~1');
   const clone = otherClone(bare);
   commitFile(clone, 'b.txt', 'b');
   commitFile(clone, 'c.txt', 'c');
   sh(clone, 'push', '-q', 'origin', 'main');
-  assert.deepEqual(compareIntegration(repo, 'main'), { state: 'behind', ahead: 0, behind: 2 });
+  assert.deepEqual(cmp(repo, 'main'), { state: 'behind', ahead: 0, behind: 2 });
 
   commitFile(repo, 'd.txt', 'd');
-  assert.deepEqual(compareIntegration(repo, 'main'), { state: 'diverged', ahead: 1, behind: 2 });
+  assert.deepEqual(cmp(repo, 'main'), { state: 'diverged', ahead: 1, behind: 2 });
 });
 
 test('compareIntegration throws fetch_failed when origin is unreachable', () => {
@@ -68,6 +74,27 @@ test('syncIntegration pushes a missing branch and new commits, fast-forwards, an
   assert.throws(() => syncIntegration(repo, 'main'), (e: any) => e.kind === 'integration_diverged');
   assert.equal(sh(repo, 'rev-parse', 'HEAD'), local);
   assert.equal(sh(bare, 'rev-parse', 'main'), other);
+});
+
+test('a tag named like the integration branch is not mistaken for it', () => {
+  const { repo, bare } = makeRepoWithOrigin();
+  sh(repo, 'push', '-q', 'origin', 'main');
+  const clone = otherClone(bare);
+  commitFile(clone, 'x.txt', 'x');
+  sh(clone, 'tag', 'main');
+  sh(clone, 'push', '-q', 'origin', 'refs/tags/main');
+  const local = sh(repo, 'rev-parse', 'HEAD');
+  assert.deepEqual(cmp(repo, 'main'), { state: 'same', ahead: 0, behind: 0 });
+  sh(repo, 'tag', 'main');
+  assert.equal(syncIntegration(repo, 'main').state, 'same');
+  assert.equal(sh(repo, 'rev-parse', 'HEAD'), local);
+});
+
+test('a GitHub origin written as an insteadOf shorthand is still GitHub', () => {
+  const repo = makeRepo();
+  sh(repo, 'config', 'url.git@github.com:.insteadOf', 'gh:');
+  sh(repo, 'remote', 'add', 'origin', 'gh:owner/app.git');
+  assert.equal(makePullRequestHost(repo, config('')).project, 'owner/app');
 });
 
 function config(extra: string) {
@@ -153,8 +180,7 @@ test('preflight refuses when no-mistakes is missing or not initialised', () => {
 
 test('preflight refuses an unreachable origin and a diverged integration branch', () => {
   const lost = makeRepoWithOrigin();
-  sh(lost.repo, 'config', '--unset-all', `url.${lost.bare}.insteadOf`);
-  sh(lost.repo, 'config', 'url./nonexistent/nowhere.git.insteadOf', 'git@github.com:owner/app.git');
+  sh(lost.repo, 'config', 'core.sshCommand', '/bin/false');
   const unreachable = fresh();
   withPath([standInGh(), standInNoMistakes()], () => pullRequestChecks(lost.repo, config(ENABLED), 'main', unreachable));
   assert.ok(unreachable.problems.some((p) => /reach origin/.test(p)), unreachable.problems.join('\n'));

@@ -66,7 +66,7 @@ function preview(p: any, root: string): string {
     const b = p.integration.branch;
     const sync: Record<string, string> = {
       nothing: `Starting does nothing to ${b}: it already matches origin.`,
-      push_new: `Starting pushes ${b} to origin as a new branch (${n} commit${n === 1 ? '' : 's'}).`,
+      push_new: `Starting pushes ${b} to origin as a new branch.`,
       push: `Starting pushes ${n} commit${n === 1 ? '' : 's'} on ${b} to origin.`,
       fast_forward: `Starting fast-forwards ${b} by ${n} commit${n === 1 ? '' : 's'} from origin.`,
     };

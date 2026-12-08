@@ -170,7 +170,9 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
       'git cleanup': { ok: true },
       'git reconcile': { ok: true, consistent: true, problems: [] },
     }
-    const out = cmd === 'git merge' && !answers[cmd] ? { ok: true, status: 'merged', commit: `c${++merges}` } : (answers[cmd] ?? defaults[cmd])
+    // An array answers call by call (the last one repeats).
+    const given = Array.isArray(answers[cmd]) ? (answers[cmd] as unknown[])[Math.min(h.inflowCalls.filter((c) => c === cmd).length - 1, (answers[cmd] as unknown[]).length - 1)] : answers[cmd]
+    const out = cmd === 'git merge' && !answers[cmd] ? { ok: true, status: 'merged', commit: `c${++merges}` } : (given ?? defaults[cmd])
     const code = out ? 0 : 1
     yield { stream: 'stdout', text: JSON.stringify(out ?? { ok: false, error: { kind: 'x', message: `unexpected ${cmd}` } }) }
     return { value: { code, signal: null } }
@@ -1074,5 +1076,16 @@ test('start_run starts nothing when the sync fails', async ($: any, on: any) => 
   await preview($)
   const started = await startRun($)
   expect(started.result).toContain('Nothing was started')
+  expect(h.inflowCalls).not.toContain('make start')
+})
+
+test('start_run starts nothing when the sync succeeds but the second preflight fails', async ($: any, on: any) => {
+  const ready = PR_PREFLIGHT({ action: 'fast_forward', commits: 1 }, false)
+  const h = engine(on, { 'make preflight': [ready, ready, { ok: false, problems: ['the checkout has uncommitted changes to 1 tracked file(s)'], warnings: [] }], 'make sync': { ok: true, state: 'behind' } })
+  await $.session.start(start())
+  await preview($)
+  const started = await startRun($)
+  expect(started.result).toContain('not ready after that')
+  expect(h.inflowCalls).toContain('make sync')
   expect(h.inflowCalls).not.toContain('make start')
 })

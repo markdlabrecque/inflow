@@ -5,9 +5,9 @@ import { parseRemote } from '../tracker/refs.ts';
 import { GitHubPullRequestHost } from './github.ts';
 import type { PullRequestHost } from './host.ts';
 
-/** The raw origin URL, before any url.<base>.insteadOf rewriting; null when there is no origin. */
+/** The origin URL as git resolves it (after any url.<base>.insteadOf rewriting); null when there is no origin. */
 export function originUrl(repo: string): string | null {
-  const r = gitRaw(repo, ['config', '--get', 'remote.origin.url']);
+  const r = gitRaw(repo, ['remote', 'get-url', 'origin']);
   return r.code === 0 && r.stdout.trim() ? r.stdout.trim() : null;
 }
 

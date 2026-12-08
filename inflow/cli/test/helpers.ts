@@ -197,14 +197,16 @@ export function withPath<T>(dirs: string[], fn: () => T): T {
 }
 
 /**
- * A repository with a bare repository as its origin, reachable as git@github.com:owner/app.git through
- * url.insteadOf, so inflow sees a GitHub remote while every git call stays local.
+ * A repository with a bare repository as its origin. The origin URL is git@github.com:owner/app.git, so inflow
+ * sees a GitHub remote; core.sshCommand is a stand-in that runs the requested git command on the bare repository.
  */
 export function makeRepoWithOrigin(): { repo: string; bare: string } {
   const repo = makeRepo();
   const bare = tmp('inflow-origin-');
   sh(bare, 'init', '-q', '--bare', '-b', 'main');
-  sh(repo, 'config', `url.${bare}.insteadOf`, 'git@github.com:owner/app.git');
+  const script = join(tmp('inflow-ssh-'), 'ssh');
+  writeFileSync(script, `#!/bin/sh\nfor a; do cmd="$a"; done\ncmd=$(printf '%s' "$cmd" | sed "s#'owner/app.git'#'${bare}'#")\neval "$cmd"\n`, { mode: 0o755 });
+  sh(repo, 'config', 'core.sshCommand', script);
   sh(repo, 'remote', 'add', 'origin', 'git@github.com:owner/app.git');
   return { repo, bare };
 }
