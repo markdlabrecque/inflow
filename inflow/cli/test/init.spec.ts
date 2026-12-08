@@ -31,6 +31,12 @@ function initChecked(repo: string) {
 
 const gatesOf = (json: any) => Object.fromEntries(json.gates.map((g: any) => [g.name, g.run]));
 
+test('init writes the pull_requests block commented out, so a new project has it off', () => {
+  const { yaml } = initChecked(bareRepo({ 'package.json': pkgJson() }));
+  assert.match(yaml, /^# pull_requests:$/m);
+  assert.doesNotMatch(yaml, /^pull_requests:/m);
+});
+
 test('init detects node scripts, writes a valid file and gitignores run data', () => {
   const repo = bareRepo({
     'package.json': JSON.stringify({ scripts: { test: 'vitest run', lint: 'eslint .', build: 'tsc' } }),
