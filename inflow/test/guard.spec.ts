@@ -454,8 +454,19 @@ test('the refusal says how to run checkout, switch and reset in another reposito
 test('every command refused above stays refused through checkBashIn', async () => {
   assert.ok(everyRefused.length > 50);
   for (const command of everyRefused) {
-    for (const ctx of [agentInRoot, main]) {
-      assert.ok(await checkBashIn(command, ctx, null, async () => true), `${ctx.kind}: ${command.slice(0, 200)}`);
-    }
+    assert.ok(await checkBashIn(command, agentInRoot, null, async () => true), `agent: ${command.slice(0, 200)}`);
+    assert.ok(await checkBashIn(command, main, '/clone', async () => true), `main: ${command.slice(0, 200)}`);
+  }
+});
+
+test('the plain refused lists stay refused through checkBashIn, except folderless moves for main', async () => {
+  const agentBad = ['git push', 'git checkout main', 'git switch -c x', 'git merge main', 'git rebase main', 'git reset --hard', 'git worktree add ../x', 'git branch -D x', 'npm test && git pull'];
+  const mainBad = ['git commit -m x', 'git checkout -b y', 'git merge inflow/r1/1', 'git reset --hard', 'git stash', 'git branch -D inflow/r1/1'];
+  const moves = new Set(['git checkout -b y', 'git reset --hard', 'git checkout main', 'git switch -c x']);
+  for (const command of agentBad) assert.ok(await checkBashIn(command, agent, null, async () => true), `agent: ${command}`);
+  for (const command of [...agentBad, ...mainBad]) {
+    const reason = await checkBashIn(command, main, '/clone', async () => true);
+    if (moves.has(command) && checkBash(command, main) !== null) assert.equal(reason, null, `main: ${command}`);
+    else if (checkBash(command, main) !== null) assert.ok(reason, `main: ${command}`);
   }
 });

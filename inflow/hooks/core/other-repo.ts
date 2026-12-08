@@ -10,7 +10,7 @@ type Where = { top: string; common: string; refs: string };
 
 const lower = (p: string) => p.toLowerCase();
 const strip = (p: string) => (p.length > 1 ? p.replace(/\/+$/, '') : p);
-const inside = (p: string, dir: string) => p === dir || p.startsWith(`${strip(dir)}/`);
+const inside = (p: string, dir: string) => p === dir || p.startsWith(dir === '/' ? '/' : `${strip(dir)}/`);
 
 /** The repository `folders` (each one a git -C) lead to, as git resolves it, or null. */
 async function locate($: OtherRepoEngine, folders: string[]): Promise<Where | null> {

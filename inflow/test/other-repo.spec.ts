@@ -63,8 +63,8 @@ test('a clone whose working tree is the checkout, or the folder above it, is ref
   const checkout = join(enclosing, 'repo');
   sh(enclosing, 'clone', '-q', repo, checkout);
 
-  for (const tree of [checkout, enclosing]) {
-    const clone = join(base, `clone-${tree === checkout ? 'a' : 'b'}`);
+  for (const [name, tree] of [['a', checkout], ['b', enclosing], ['c', '/']] as const) {
+    const clone = join(base, `clone-${name}`);
     sh(base, 'clone', '-q', repo, clone);
     sh(clone, 'config', 'core.worktree', tree);
     assert.equal(await isOtherRepo(engine, checkout, [clone]), false, `core.worktree ${tree}`);
