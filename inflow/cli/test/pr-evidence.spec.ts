@@ -21,6 +21,10 @@ test('mediaIn: images, videos, and nothing inside code', () => {
   assert.equal(mediaIn('https://x/a.pdf').video, false);
   assert.deepEqual(mediaIn('```md\n![x](https://x/a.png)\nhttps://x/a.mp4\n```\nand `![y](https://y/b.png)`'), { image: false, video: false });
   assert.equal(mediaIn('~~~\n<img src="a">\n~~~\n![z](https://x/z.png)').image, true);
+  for (const hidden of ['para\n\n    ![x](https://x/a.png)', '``![x](https://x/a.png)``', '<pre><code>![x](https://x/a.png)</code></pre>', '<!-- ![screenshot](https://x/a.png) -->', '<!--\n![x](https://x/a.png)\n-->']) {
+    assert.deepEqual(mediaIn(hidden), { image: false, video: false }, hidden);
+  }
+  assert.equal(mediaIn('- item\n\n    ![x](https://x/a.png)').image, true);
   assert.deepEqual(mediaIn(''), { image: false, video: false });
 });
 
@@ -37,12 +41,12 @@ test('checkMedia: the description or a comment by someone other than inflow; a v
 });
 
 test('renderEvidence says None where there is nothing, and adds the merge after it', () => {
-  const text = renderEvidence({ gates: [], steps: [{ step: 'review', rounds: [] }, { step: 'test', rounds: null, problem: 'gone' }], decisions: [] });
+  const text = renderEvidence({ gates: [], steps: [{ step: 'review', rounds: [] }, { step: 'test', rounds: [] }], decisions: [] });
+  assert.match(renderEvidence({ gates: [], steps: [{ step: 'test', rounds: null, problem: 'gone' }], decisions: [] }), /- test: could not be read \(gone\)[\s\S]*test: its findings could not be read \(gone\)/);
   assert.ok(text.startsWith(MARKER));
   assert.match(text, /### Gates\n- None/);
   assert.match(text, /### Findings that needed a decision\n- None/);
   assert.match(text, /### Approved exceptions\n- None/);
-  assert.match(text, /- test: could not be read \(gone\)/);
   assert.doesNotMatch(text, /After the merge/);
   const after = renderEvidence({ gates: [], steps: [], decisions: [], mergeCommit: SHA, mergeGates: [] });
   assert.match(after, new RegExp(`Merge commit: \`${SHA}\``));
@@ -52,7 +56,7 @@ test('renderEvidence says None where there is nothing, and adds the merge after 
 const round = { round: 1, findings: [{ id: 'f1', action: 'ask-user', severity: 'high', file: 'a.ts', line: 3, description: 'Deletes old rows. Keep them?' }, { id: 'f2', action: 'auto-fix', severity: 'low', description: 'Typo' }] };
 
 const prepare = (s: Setup, extra: { visual?: string; rounds?: object } = {}) => {
-  s.writeRecord({ ...s.record(), number: 7, url: PR_URL });
+  s.writeRecord({ ...s.record(), number: 7, url: PR_URL, runId: 'nm-1' });
   const bead = JSON.parse(readFileSync(join(s.dir, 'bead.json'), 'utf8'));
   bead.meta = extra.visual ? { visual: extra.visual } : {};
   writeFileSync(join(s.dir, 'bead.json'), JSON.stringify(bead));
@@ -78,7 +82,7 @@ test('the comment holds the gates, the findings and who decided them, and a retr
   assert.match(body, /- review: 1 round, 2 findings \(1 auto-fix, 1 ask-user, 0 no-op\)/);
   assert.match(body, /- test: no rounds|- test: 1 round/);
   assert.match(body, /review round 1: `a.ts:3`: Deletes old rows. Keep them\? \(high\): decided by the person: Keep the rows\./);
-  assert.match(body, /### Approved exceptions\n- None/);
+  assert.match(body, /### Approved exceptions\n- review round 1: `a.ts:3`: Deletes old rows\. Keep them\?: left unfixed, the person decided: Keep the rows\./);
   assert.doesNotMatch(body, /After the merge/);
   // Another person's comment is left alone, and a retry updates the same comment.
   writeFileSync(join(s.bin, 'comments.json'), JSON.stringify([{ id: 5, body: 'looks good' }, ...comments(s)]));
@@ -104,12 +108,60 @@ test('after the merge the same comment has the merge commit and the gates that p
   assert.match(comments(s)[0]!.body, /combined code: test\n/);
 });
 
-test('an approved exception is listed with its reason', async () => {
+const ask = (id: string, description: string) => ({ id, action: 'ask-user' as const, severity: 'high', description });
+const person = (step: string, round: number, id: string, description: string, note: string, runId = 'nm-1') => ({ by: 'person' as const, runId, step, round, id, description, note });
+
+test('an ask-user finding left unfixed is an exception, with the person who decided it', () => {
+  const steps = [{ step: 'test', rounds: [{ round: 1, findings: [ask('test-1', 'Slow test')] }] }];
+  const text = renderEvidence({ gates: [], steps, decisions: [person('test', 1, 'test-1', 'Slow test', 'Fine for now')], nmRun: 'nm-1', outcome: 'passed-with-override' });
+  assert.match(text, /### Approved exceptions\n- test round 1: Slow test: left unfixed, the person decided: Fine for now\n$/);
+});
+
+test('with passed-with-override, the person\'s decisions in the run are the exceptions; a decision to fix is not', () => {
+  const steps = [{ step: 'test', rounds: [{ round: 1, findings: [ask('test-1', 'Flaky'), ask('test-2', 'Wrong total')], selected_finding_ids: ['test-2'] }] }];
+  const decisions = [person('test', 1, 'test-1', 'Flaky', 'Approve it'), person('test', 1, 'test-2', 'Wrong total', 'fix it'), person('test', 1, 'test-1', 'Flaky', 'old run', 'nm-0')];
+  const text = renderEvidence({ gates: [], steps, decisions, nmRun: 'nm-1', outcome: 'passed-with-override' });
+  const section = text.split('### Approved exceptions')[1]!;
+  assert.match(section, /test round 1: Flaky: left unfixed, the person decided: Approve it/);
+  assert.doesNotMatch(section, /Wrong total|old run/);
+  const gone = renderEvidence({ gates: [], steps: [{ step: 'test', rounds: [] }], decisions: [person('test', 1, 'test-9', 'Slow', 'ok')], nmRun: 'nm-1', outcome: 'passed-with-override' });
+  assert.match(gone, /test round 1: Slow: approved by the person\. Reason: ok/);
+  const none = renderEvidence({ gates: [], steps: [{ step: 'test', rounds: [] }], decisions, nmRun: 'nm-1', outcome: 'checks-passed' });
+  assert.match(none, /### Approved exceptions\n- None/);
+  const override = renderEvidence({ gates: [], steps: [], decisions: [{ ...person('override', 0, 'override', 'The test step was approved', 'Flaky on CI') }], nmRun: 'nm-1', outcome: 'passed-with-override' });
+  assert.match(override, /- The test step was approved: approved by the person\. Reason: Flaky on CI/);
+});
+
+test('a decision from an earlier no-mistakes run is not shown as the decision on this run\'s finding', () => {
+  const steps = [{ step: 'review', rounds: [{ round: 1, findings: [ask('review-1', 'drops the users table')] }] }];
+  const decisions = [person('review', 1, 'review-1', 'Rename the flag?', 'Keep the name.', 'nm-1')];
+  const text = renderEvidence({ gates: [], steps, decisions, nmRun: 'nm-2', outcome: null });
+  assert.match(text, /review round 1: drops the users table \(high\): no decision recorded/);
+  assert.match(text, /review round 1 \(earlier no-mistakes run nm-1\): Rename the flag\?: decided by the person: Keep the name\./);
+  assert.doesNotMatch(text, /drops the users table[^\n]*Keep the name/);
+});
+
+test('after the merge, rounds that can not be read keep the earlier text', () => {
+  const steps = [{ step: 'review', rounds: [{ round: 1, findings: [ask('review-1', 'Keep it?')] }] }];
+  const before = renderEvidence({ gates: [], steps, decisions: [], nmRun: 'nm-1' });
+  const after = renderEvidence({ gates: [], steps: [{ step: 'review', rounds: null, problem: 'gone' }], decisions: [], mergeCommit: SHA, mergeGates: [] }, before);
+  assert.match(after, /Keep it\?/);
+  assert.match(after, /Not updated: review \(gone\)/);
+  assert.match(after, new RegExp(`Merge commit: \`${SHA}\``));
+});
+
+test('"@" in a finding does not mention anyone', () => {
+  const text = renderEvidence({ gates: [], steps: [{ step: 'review', rounds: [{ round: 1, findings: [ask('r', 'Add @types/node')] }] }], decisions: [] });
+  assert.doesNotMatch(text, /@types/);
+});
+
+test('rounds that can not be read before the merge fail the command', async () => {
   const s = await setup();
   prepare(s);
-  writeFileSync(join(s.repo, '.claude', 'inflow-runs', RUN, 'state.json'), JSON.stringify({ integration: { branch: 'main' }, tickets: { [BEAD]: { pr: { decisions: [{ id: 'override', step: 'override', round: 0, runId: 'nm-1', description: 'The test step was approved', by: 'person', note: 'Flaky on CI' }] } } } }));
-  evidence(s);
-  assert.match(comments(s)[0]!.body, /- The test step was approved: approved by the person\. Reason: Flaky on CI/);
+  writeFileSync(join(s.bin, 'rounds'), 'not json');
+  const r = evidence(s);
+  assert.equal(r.code, 1);
+  assert.match(r.json.error.message, /could not be read/);
 });
 
 for (const visual of ['screenshot', 'video']) {
@@ -119,7 +171,7 @@ for (const visual of ['screenshot', 'video']) {
     const r = evidence(s);
     assert.equal(r.code, 0, r.stdout);
     assert.deepEqual([r.json.status, r.json.needed], ['media_missing', visual]);
-    assert.match(r.json.message, new RegExp(`has no ${visual}.*description.*someone other than inflow.*retry`));
+    assert.match(r.json.message, new RegExp(`has no ${visual}.*description.*someone other than inflow.*retry\\.$`));
     assert.equal(existsSync(join(s.bin, 'comments.json')), false);
     // An image only satisfies a screenshot; the evidence comment itself never counts.
     writeFileSync(join(s.bin, 'description.txt'), '![shot](https://x/a.png)');

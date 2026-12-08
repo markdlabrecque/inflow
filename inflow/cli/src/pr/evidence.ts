@@ -10,17 +10,20 @@ import { beadDir, branchName, runDir, worktreePath } from '../paths.ts';
 import type { RunState } from '../reconcile.ts';
 import type { PullRequestHost } from './host.ts';
 import { makePullRequestHost } from './index.ts';
-import { NoMistakes, type Finding, type Round } from './no-mistakes.ts';
+import { NoMistakes, unfixedAskUser, type Finding, type Round } from './no-mistakes.ts';
 import { readPrRecord, savedDecisions, type PrDecision } from './record.ts';
 
 export const MARKER = '<!-- inflow-evidence:v1 -->';
 
 export type Visual = 'screenshot' | 'video';
 
-/** Text with code blocks and inline code taken out: what is in them is shown, not part of the page. */
+/** Text with code and what is never shown taken out: fenced, indented and inline code, <pre> and <code>, and HTML comments. */
 function withoutCode(text: string): string {
   const kept: string[] = [];
   let fence: string | null = null;
+  let inList = false;
+  let prevBlank = true;
+  let prevCode = false;
   for (const line of text.split(/\r?\n/)) {
     const m = /^\s*(`{3,}|~{3,})/.exec(line);
     if (fence) {
@@ -29,11 +32,28 @@ function withoutCode(text: string): string {
     }
     if (m) {
       fence = m[1]!;
+      prevBlank = false;
       continue;
     }
-    kept.push(line.replace(/`[^`]*`/g, ''));
+    const blank = !line.trim();
+    const indented = /^( {4}|\t)/.test(line);
+    if (!blank && indented && !inList && (prevBlank || prevCode)) {
+      prevCode = true;
+      prevBlank = false;
+      continue;
+    }
+    if (!blank) {
+      if (/^ {0,3}([-*+]|\d+[.)])\s/.test(line)) inList = true;
+      else if (!/^\s/.test(line)) inList = false;
+    }
+    prevCode = false;
+    prevBlank = blank;
+    kept.push(line.replace(/(`+)(.+?)(?<!`)\1(?!`)/g, ''));
   }
-  return kept.join('\n');
+  return kept
+    .join('\n')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<(pre|code)\b[\s\S]*?<\/\1\s*>/gi, '');
 }
 
 const VIDEO_URL = /^https:\/\/github\.com\/user-attachments\/assets\/[\w-]+$/;
@@ -49,7 +69,7 @@ export function mediaIn(text: string): { image: boolean; video: boolean } {
 
 /** Whether the description or a comment by someone other than inflow holds what the bead needs. */
 export function checkMedia(description: string, comments: { body: string }[], need: Visual): boolean {
-  const found = [description, ...comments.filter((c) => !c.body.includes(MARKER)).map((c) => c.body)].map(mediaIn);
+  const found = [description, ...comments.filter((c) => !c.body.startsWith(MARKER)).map((c) => c.body)].map(mediaIn);
   return found.some((m) => (need === 'video' ? m.video : m.image || m.video));
 }
 
@@ -58,6 +78,9 @@ export type Evidence = {
   /** Per step: its rounds, or why they could not be read. */
   steps: { step: string; rounds: Round[] | null; problem?: string }[];
   decisions: PrDecision[];
+  /** The no-mistakes run the rounds belong to, and how it ended. Decisions of other runs never apply to its findings. */
+  nmRun?: string | null;
+  outcome?: string | null;
   mergeCommit?: string;
   /** The gates that passed on the merge commit's tree. */
   mergeGates?: string[];
@@ -65,25 +88,27 @@ export type Evidence = {
 
 const same = (a: Finding, b: Finding) => a.description === b.description && a.file === b.file;
 const where = (f: Finding) => (f.file ? `\`${f.file}${f.line ? `:${f.line}` : ''}\`: ` : '');
-const one = (s: string) => s.replace(/\s+/g, ' ').trim();
+/** One line of text. An "@" gets a zero-width space after it so a finding that names a package or decorator notifies nobody. */
+const one = (s: string) => s.replace(/\s+/g, ' ').trim().replace(/@/g, '@\u200b');
+const who = (d: PrDecision) => (d.by === 'person' ? 'the person' : 'the agent');
+const noteOf = (d: PrDecision) => (d.note ? `: ${one(String(d.note))}` : '');
 
-type AskUser = { step: string; round: number; finding: Finding; how: string };
+type Ask = { step: string; round: number; finding: Finding; decision?: PrDecision; selected: boolean; source?: string };
 
-/** Every ask-user finding of a step once, as its latest round raised it, with who decided it and how. */
-function askUserFindings(step: string, rounds: Round[], decisions: PrDecision[]): AskUser[] {
-  const out: AskUser[] = [];
+/** The decision of this run for a finding: the same round and id, or the same finding in another round. */
+function decisionFor(step: string, round: number, f: Finding, decisions: PrDecision[], nmRun: string | null): PrDecision | undefined {
+  if (!nmRun) return undefined;
+  const mine = decisions.filter((x) => x.runId === nmRun && x.step === step);
+  return mine.find((x) => x.round === round && x.id === f.id) ?? mine.find((x) => x.description === f.description && x.file === f.file);
+}
+
+/** Every ask-user finding of a step once, as its latest round raised it. */
+function askUserFindings(step: string, rounds: Round[], decisions: PrDecision[], nmRun: string | null): Ask[] {
+  const out: Ask[] = [];
   for (const r of rounds) {
     for (const f of (r.findings ?? []).filter((x) => x.action === 'ask-user')) {
       const at = out.findIndex((o) => same(o.finding, f));
-      const d =
-        decisions.find((x) => x.step === step && x.round === r.round && x.id === f.id) ??
-        decisions.find((x) => x.step === step && x.description === f.description && x.file === f.file);
-      const how = d
-        ? `decided by ${d.by === 'person' ? 'the person' : 'the agent'}${d.note ? `: ${one(String(d.note))}` : ''}`
-        : (r.selected_finding_ids ?? []).includes(f.id)
-          ? `selected for a fix${r.selection_source ? ` (${r.selection_source})` : ''}`
-          : 'no decision recorded';
-      const entry = { step, round: r.round, finding: f, how };
+      const entry: Ask = { step, round: r.round, finding: f, decision: decisionFor(step, r.round, f, decisions, nmRun), selected: (r.selected_finding_ids ?? []).includes(f.id), source: r.selection_source };
       if (at >= 0) out[at] = entry;
       else out.push(entry);
     }
@@ -91,7 +116,21 @@ function askUserFindings(step: string, rounds: Round[], decisions: PrDecision[])
   return out;
 }
 
-export function renderEvidence(e: Evidence): string {
+const howOf = (a: Ask) =>
+  a.decision ? `decided by ${who(a.decision)}${noteOf(a.decision)}` : a.selected ? `selected for a fix${a.source ? ` (${a.source})` : ''}` : 'no decision recorded';
+
+/** The part of the comment about the merge. */
+const mergeSection = (e: Evidence) => ['### After the merge', `- Merge commit: \`${e.mergeCommit}\``, `- Gates that passed on the combined code: ${e.mergeGates?.length ? e.mergeGates.join(', ') : 'None'}`];
+
+/** previous is the comment as it stands: when the rounds can not be read after the merge, what it already says is kept. */
+export function renderEvidence(e: Evidence, previous?: string): string {
+  const unread = e.steps.filter((s) => !s.rounds);
+  if (e.mergeCommit && unread.length && previous?.startsWith(MARKER)) {
+    const head = previous.split('\n### After the merge')[0]!.trimEnd();
+    const note = `- Not updated: ${unread.map((s) => `${s.step} (${s.problem ?? 'unknown'})`).join(', ')} could not be read after the merge, so the findings above are as they were before it.`;
+    return [head, '', ...mergeSection(e), note].join('\n') + '\n';
+  }
+  const nmRun = e.nmRun ?? null;
   const lines = [MARKER, '## inflow evidence', '', 'Written by inflow. It is updated, never repeated.', '', '### Gates'];
   const latest = new Map<string, GateRecord>();
   for (const g of e.gates) latest.set(g.gate, g);
@@ -110,23 +149,41 @@ export function renderEvidence(e: Evidence): string {
   }
 
   lines.push('', '### Findings that needed a decision');
-  const asks = e.steps.flatMap((s) => (s.rounds ? askUserFindings(s.step, s.rounds, e.decisions) : []));
-  // A decision whose finding the rounds no longer show.
-  const known = (d: PrDecision) => asks.some((a) => a.step === d.step && same(a.finding, { id: d.id as string, action: 'ask-user', severity: '', description: String(d.description ?? ''), file: d.file as string | undefined }));
-  const extra = e.decisions.filter((d) => d.step !== 'override' && !known(d));
-  if (!asks.length && !extra.length) lines.push('- None');
-  for (const a of asks) lines.push(`- ${a.step} round ${a.round}: ${where(a.finding)}${one(a.finding.description)} (${a.finding.severity}): ${a.how}`);
-  for (const d of extra) lines.push(`- ${d.step} round ${d.round}: ${d.file ? `\`${d.file}\`: ` : ''}${one(String(d.description ?? ''))}: decided by ${d.by === 'person' ? 'the person' : 'the agent'}${d.note ? `: ${one(String(d.note))}` : ''}`);
-
-  lines.push('', '### Approved exceptions');
-  const exceptions = e.decisions.filter((d) => d.step === 'override');
-  if (!exceptions.length) lines.push('- None');
-  for (const d of exceptions) lines.push(`- ${one(String(d.description ?? 'A step that did not pass was approved'))}: approved by ${d.by === 'person' ? 'the person' : 'the agent'}. Reason: ${d.note ? one(String(d.note)) : 'none given'}`);
-
-  if (e.mergeCommit) {
-    lines.push('', '### After the merge', `- Merge commit: \`${e.mergeCommit}\``);
-    lines.push(`- Gates that passed on the combined code: ${e.mergeGates?.length ? e.mergeGates.join(', ') : 'None'}`);
+  const asks = e.steps.flatMap((s) => (s.rounds ? askUserFindings(s.step, s.rounds, e.decisions, nmRun) : []));
+  for (const s of unread) lines.push(`- ${s.step}: its findings could not be read (${s.problem ?? 'unknown'})`);
+  // Decisions the rounds do not show, and decisions of earlier no-mistakes runs: listed apart, never matched to a finding.
+  const shown = new Set(asks.map((a) => a.decision).filter(Boolean));
+  const extra = e.decisions.filter((d) => d.step !== 'override' && !shown.has(d) && !(d.runId === nmRun && unread.some((s) => s.step === d.step)));
+  if (!asks.length && !extra.length && !unread.length) lines.push('- None');
+  for (const a of asks) lines.push(`- ${a.step} round ${a.round}: ${where(a.finding)}${one(a.finding.description)} (${a.finding.severity}): ${howOf(a)}`);
+  for (const d of extra) {
+    const earlier = d.runId === nmRun ? '' : ` (earlier no-mistakes run ${one(String(d.runId ?? 'unknown'))})`;
+    lines.push(`- ${d.step} round ${d.round}${earlier}: ${d.file ? `\`${d.file}\`: ` : ''}${one(String(d.description ?? ''))}: decided by ${who(d)}${noteOf(d)}`);
   }
+
+  // What was let through: findings left unfixed, and when the run passed with an override, the person's decisions that allowed it.
+  lines.push('', '### Approved exceptions');
+  const exceptions: string[] = [];
+  const listed = new Set<PrDecision>();
+  for (const s of e.steps) {
+    if (!s.rounds) continue;
+    for (const f of unfixedAskUser(s.rounds)) {
+      const d = decisionFor(s.step, f.round, f, e.decisions, nmRun);
+      if (d) listed.add(d);
+      exceptions.push(`- ${s.step} round ${f.round}: ${where(f)}${one(f.description)}: left unfixed, ${d ? `${who(d)} decided${noteOf(d)}` : 'no decision recorded'}`);
+    }
+  }
+  const fixed = (d: PrDecision) =>
+    e.steps.some((s) => (s.rounds ?? []).some((r) => (r.findings ?? []).some((f) => f.action === 'ask-user' && (r.selected_finding_ids ?? []).includes(f.id) && f.description === d.description && f.file === d.file)));
+  if (e.outcome === 'passed-with-override') {
+    for (const d of e.decisions.filter((x) => x.runId === nmRun && x.by === 'person' && !listed.has(x) && !fixed(x))) {
+      exceptions.push(`- ${d.step === 'override' ? '' : `${d.step} round ${d.round}: `}${one(String(d.description ?? 'A step that did not pass was approved'))}: approved by ${who(d)}. Reason: ${d.note ? one(String(d.note)) : 'none given'}`);
+    }
+  }
+  if (!exceptions.length) lines.push('- None');
+  lines.push(...exceptions);
+
+  if (e.mergeCommit) lines.push('', ...mergeSection(e));
   return lines.join('\n') + '\n';
 }
 
@@ -147,8 +204,22 @@ export function gatherEvidence(opts: { repo: string; cfg: Config; runId: string;
       return { step, rounds: null, problem: (e as Error).message };
     }
   });
-  const decisions = savedDecisions(repo, runId, bead) ?? readPrRecord(repo, runId, bead).decisions;
-  const evidence: Evidence = { gates, steps, decisions };
+  const rec = readPrRecord(repo, runId, bead);
+  const decisions = savedDecisions(repo, runId, bead) ?? rec.decisions;
+  let nmRun = rec.runId;
+  let outcome: string | null = null;
+  if (existsSync(worktree)) {
+    try {
+      const run = nm.status().run;
+      if (run && (!nmRun || run.id === nmRun)) {
+        nmRun = run.id;
+        outcome = run.outcome;
+      }
+    } catch {
+      // The run id in pr.json is used; the outcome is not known.
+    }
+  }
+  const evidence: Evidence = { gates, steps, decisions, nmRun, outcome };
   if (mergeCommit) {
     const tree = gitRaw(repo, ['rev-parse', '--verify', '--quiet', `${mergeCommit}^{tree}`]);
     const t = tree.code === 0 ? tree.stdout.trim() : null;
@@ -188,11 +259,15 @@ export function publishEvidence(opts: { repo: string; cfg: Config; runId: string
       status: 'media_missing',
       needed: need,
       url,
-      message: `pull request #${number} has no ${need}. Add ${what} to the pull request's description, or as a comment from someone other than inflow, then retry. ${url}`.trim(),
+      message: `pull request #${number} has no ${need}. Add ${what} to the pull request's description, or as a comment from someone other than inflow, then retry.`,
     };
   }
-  const body = renderEvidence(gatherEvidence({ repo, cfg, runId, bead, mergeCommit }));
-  const existing = comments.find((c) => c.body.includes(MARKER));
+  const evidence = gatherEvidence({ repo, cfg, runId, bead, mergeCommit });
+  // Before the merge the bead escalates rather than say a list is empty when it could not be read.
+  const unread = evidence.steps.find((s) => !s.rounds);
+  if (!mergeCommit && unread) throw new InflowError('no_mistakes_failed', `the ${unread.step} findings could not be read for the evidence comment: ${unread.problem ?? 'unknown'}`);
+  const existing = comments.find((c) => c.body.startsWith(MARKER));
+  const body = renderEvidence(evidence, existing?.body);
   const commentId = host.writeComment(number, body, existing?.id ?? null);
   return { status: 'ok', number, commentId, created: !existing };
 }
