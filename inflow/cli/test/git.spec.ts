@@ -143,6 +143,26 @@ test('merge: --no-ff merge commit whose tree is what the gates passed on', async
   assert.equal(sh(repo, 'log', '-1', '--format=%s'), 'Merge 1: Bead 1');
 });
 
+test("merge: ticket references and @names in a bead's title are broken in the commit message", async () => {
+  const { repo, start, merge } = await setup();
+  const { worktree } = await start('1');
+  const title = 'Fix #13, closes GH-14 for @someone';
+  writeBeadJson(repo, RUN, '1', title);
+  commitFile(worktree, 'feature.txt', 'feature 1\n');
+  assert.equal((await merge('1')).status, 'merged');
+  const message = sh(repo, 'log', '-1', '--format=%B');
+  assert.doesNotMatch(message, /#13|GH-14|@someone/);
+  assert.equal(message.replaceAll('​', ''), `Merge 1: ${title}`);
+});
+
+test("merge: a reference in the person's own merge.message is kept as written", async () => {
+  const { repo, start, merge } = await setup(`${INFLOW_YAML}  message: "Merge {{bead.id}} (closes #5) {{bead.url}}"\n`);
+  const { worktree } = await start('1');
+  commitFile(worktree, 'feature.txt', 'feature 1\n');
+  assert.equal((await merge('1')).status, 'merged');
+  assert.equal(sh(repo, 'log', '-1', '--format=%B'), 'Merge 1 (closes #5) https://example.test/1');
+});
+
 test('merge: a second ticket gets the first merged in and its gates re-run on the combined tree', async () => {
   const { repo, start, merge } = await setup();
   const a = await start('1');

@@ -16,6 +16,7 @@ import {
   trackedChanges,
 } from './git.ts';
 import { branchName, runDir, beadDir, worktreePath } from './paths.ts';
+import { plain } from './plain.ts';
 import { adoptPushed } from './pr/adopt.ts';
 import { makePullRequestHost } from './pr/index.ts';
 import { checkWorktree, findMerge, pushMerge, whyChanged } from './pr/merge.ts';
@@ -165,7 +166,7 @@ async function mergeLocked(repo: string, cfg: Config, runId: string, ticket: str
     // 4. Merge.
     const message = renderTemplate(cfg.merge.message, {
       'bead.id': info.id,
-      'bead.title': info.title,
+      'bead.title': plain(info.title),
       'bead.url': info.ticketUrl ?? '',
       branch,
       integration_branch: integrationBranch,
