@@ -386,6 +386,10 @@ outcome is saved there as the note for later stages, so it can be as long as the
 the task prompt lists those saved notes under "Notes from earlier stages" (the folder itself is not given as a place to
 write). `{{handoff_dir}}` still points at the folder.
 
+**Missing report.** An agent that ends its turn without calling the report tool is sent one reminder, which resumes it
+with its work in context, so nothing is redone. If it still ends without reporting, one fresh agent retries the stage
+(this is not a visit), with a reminder of its own; if that one doesn't report either, the bead escalates.
+
 ### Resume
 
 Run state is the authority. On `/inflow resume` the run is reconciled against git as before; then `inflow beads sync`

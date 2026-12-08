@@ -27,6 +27,12 @@ Rules:
 - If you can't do the task (missing information, a decision only a person can make, something broken outside the bead), report the outcome "escalate" and say why in the summary.
 - If the bead's instructions no longer fit the code (what it says to change isn't there, or works differently), stop: report "escalate" and say exactly what differs. Don't improvise a different design. Small differences, such as moved lines or a renamed file, are fine to follow.`;
 
+/** Sent to an agent that ended its turn without reporting. */
+export const reportReminder = (outcomes: string[]) =>
+  `You ended your turn without calling the ${REPORT_TOOL} tool, so the workflow has no outcome for this stage. A final message does not count as a report. ` +
+  `If your work is finished, call ${REPORT_TOOL} now with your outcome and a summary, then end your turn; do not redo the work. ` +
+  `If it is not finished, finish it first. If you can't, report "escalate" and say why. Allowed outcomes: ${outcomes.join(', ')}.`;
+
 export function missionVars(s: RunState, t: Ticket, visit: number): Record<string, string> {
   return {
     'bead.id': t.iid,

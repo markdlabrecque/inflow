@@ -326,6 +326,35 @@ test('a saved run pauses on session start, resumes, and finishes a bead through 
   expect(state.tickets['app-1'].status).toBe('merged')
 })
 
+for (const isDelivered of [true, false]) {
+  test(`an agent that ends without reporting is ${isDelivered ? 'reminded, and no second agent starts' : 'replaced when the reminder cannot be sent'}`, async ($: any, on: any) => {
+    const h = engine(on)
+    const sent: any[] = []
+    on('session.send', (_: unknown, e: any) => {
+      sent.push(e)
+      return isDelivered ? { isDelivered } : { isDelivered, reason: 'gone' }
+    })
+    h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+    h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(savedRun()))
+    await $.session.start(start())
+    await $.command.run({ command: 'inflow', args: 'resume' })
+    const end = async () => {
+      await $.turn.complete({ answer: 'All done.', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
+      await settle()
+    }
+    await end()
+    expect(sent.length).toBe(1)
+    expect(sent[0].to).toBe('ag-1')
+    expect(sent[0].text).toContain('without calling the report tool')
+    expect(h.spawned.length).toBe(isDelivered ? 0 : 1)
+    if (!isDelivered) return
+    const r = await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'Implemented.', agentId: 'ag-1' })
+    expect(String(r.result)).toContain('Recorded outcome "done"')
+    await end()
+    expect(JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!).tickets['app-1'].status).toBe('merged')
+  })
+}
+
 test('a resume brings beads in line with the run, and lists escalated beads and what waits on them', async ($: any, on: any) => {
   const h = engine(on, { 'beads sync': { ok: true, corrected: [{ id: 'app-1', from: 'open', to: 'in_progress' }] } })
   const saved = savedRun()
@@ -1230,6 +1259,22 @@ test('with pull requests a bead goes through pr drive instead of review, and its
   const t = stateOf(h).tickets['app-1']
   expect([t.status, t.keptWorktree]).toEqual(['merged', null])
   expect(t.warnings).toEqual(['its branch was kept on GitHub: it has more commits'])
+})
+
+test('an agent answering findings that ends without reporting is reminded, not replaced', async ($: any, on: any) => {
+  const h = engine(on)
+  const sent: any[] = []
+  on('session.send', (_: unknown, e: any) => {
+    sent.push(e)
+    return { isDelivered: true }
+  })
+  await resumeSaved($, h, answering())
+  await $.turn.complete({ answer: 'All done.', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
+  await settle()
+  expect(sent.length).toBe(1)
+  expect(sent[0].text).toContain('answered, ask_person, escalate')
+  expect(h.spawned.length).toBe(0)
+  expect(stateOf(h).tickets['app-1'].status).toBe('active')
 })
 
 test('the evidence comment is asked for before the merge and again with the merge commit', async ($: any, on: any) => {

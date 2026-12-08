@@ -426,7 +426,7 @@ export const register: Register = (on) => {
     if (agentId && rt.state) {
       rt.timers[agentId]?.cancel();
       delete rt.timers[agentId];
-      void mutate($, (s, now) => m.onAgentFinished(s, agentId, now));
+      void mutate($, (s, now) => m.onAgentFinished(s, agentId, now, e.reason === 'answer'));
     }
     return result;
   });
