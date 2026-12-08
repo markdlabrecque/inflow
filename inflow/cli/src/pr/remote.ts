@@ -4,8 +4,8 @@ import { exec, type ExecResult } from '../exec.ts';
 import { currentBranch, git, gitRaw } from '../git.ts';
 
 /** Network git calls never prompt on the terminal: missing credentials fail instead of hanging. */
-function gitNet(repo: string, args: string[]): ExecResult {
-  return exec('git', ['-C', repo, ...args], { env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+export function gitNet(repo: string, args: string[], timeoutMs?: number): ExecResult {
+  return exec('git', ['-C', repo, ...args], { env: { ...process.env, GIT_TERMINAL_PROMPT: '0' }, timeoutMs });
 }
 
 export type IntegrationState = 'same' | 'missing' | 'ahead' | 'behind' | 'diverged';

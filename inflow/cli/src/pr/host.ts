@@ -3,6 +3,18 @@
 
 export type RepoInfo = { defaultBranch: string; canPush: boolean };
 
+export type PullRequestCheck = { name: string; state: 'pass' | 'pending' | 'fail' };
+
+export type PullRequest = {
+  number: number;
+  url: string;
+  state: 'open' | 'closed' | 'merged';
+  headSha: string;
+  /** unknown: the host is still working it out. */
+  mergeable: 'yes' | 'conflict' | 'unknown';
+  checks: PullRequestCheck[];
+};
+
 export interface PullRequestHost {
   readonly provider: 'github';
   readonly host: string;
@@ -11,4 +23,6 @@ export interface PullRequestHost {
   repoInfo(): RepoInfo;
   /** A sentence when the host's branch rules or protection may refuse a direct push to the branch, else null. */
   branchWarning(branch: string): string | null;
+  /** The pull request from branch into base: the open one, else the newest closed or merged one, else null. */
+  findPullRequest(branch: string, base: string): PullRequest | null;
 }

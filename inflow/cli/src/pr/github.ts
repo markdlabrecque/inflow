@@ -1,9 +1,33 @@
 import { exec } from '../exec.ts';
 import { InflowError } from '../errors.ts';
 import { cliApi } from '../tracker/cli-api.ts';
-import type { PullRequestHost, RepoInfo } from './host.ts';
+import type { PullRequest, PullRequestCheck, PullRequestHost, RepoInfo } from './host.ts';
 
 const RULE_WARNING_TYPES = ['pull_request', 'required_status_checks', 'update'];
+
+const PR_FIELDS = 'number,url,state,headRefOid,mergeable,statusCheckRollup,isCrossRepository';
+const PASSED = ['SUCCESS', 'NEUTRAL', 'SKIPPED'];
+
+/**
+ * Check runs and commit statuses as pass, pending or fail. A cancelled run is left out when a later run of the same
+ * job exists (a workflow's concurrency setting cancels the older one). Nothing else is merged by name: the same job
+ * can run for both push and pull_request, and one passing must not hide the other failing.
+ */
+export function readChecks(rollup: any[]): PullRequestCheck[] {
+  const key = (c: any) => `${c.workflowName ?? ''}/${c.name}`;
+  const replaced = (c: any) =>
+    c.conclusion === 'CANCELLED' && rollup.some((o) => o !== c && o.name && key(o) === key(c) && String(o.startedAt ?? '') > String(c.startedAt ?? ''));
+  return rollup
+    .filter((c) => !replaced(c))
+    .map((c) => {
+      if (c.state !== undefined) {
+        // A commit status.
+        const state = c.state === 'SUCCESS' ? 'pass' : c.state === 'PENDING' || c.state === 'EXPECTED' ? 'pending' : 'fail';
+        return { name: String(c.context ?? ''), state };
+      }
+      return { name: String(c.name ?? ''), state: c.status !== 'COMPLETED' ? 'pending' : PASSED.includes(c.conclusion) ? 'pass' : 'fail' };
+    });
+}
 
 export class GitHubPullRequestHost implements PullRequestHost {
   readonly provider = 'github' as const;
@@ -45,5 +69,29 @@ export class GitHubPullRequestHost implements PullRequestHost {
     }
     if (!reasons.length) return null;
     return `GitHub may refuse a direct push to ${branch}: ${reasons.join('; ')}.`;
+  }
+
+  findPullRequest(branch: string, base: string): PullRequest | null {
+    const args = ['pr', 'list', '--repo', `${this.host}/${this.project}`, '--head', branch, '--base', base, '--state', 'all', '--json', PR_FIELDS];
+    const r = exec('gh', args, { env: { ...process.env, GH_PROMPT_DISABLED: '1' }, timeoutMs: 60_000 });
+    if (r.code !== 0) throw new InflowError('pr_lookup_failed', `gh pr list for ${branch} failed: ${(r.stderr || r.stdout).trim()}`);
+    let found: any[];
+    try {
+      found = JSON.parse(r.stdout);
+    } catch {
+      throw new InflowError('pr_lookup_failed', `gh pr list for ${branch} returned something other than JSON`);
+    }
+    // A fork can have a branch of the same name; its pull request is not ours.
+    const own = found.filter((p) => !p.isCrossRepository).sort((a, b) => b.number - a.number);
+    const p = own.find((x) => x.state === 'OPEN') ?? own[0];
+    if (!p) return null;
+    return {
+      number: p.number,
+      url: p.url,
+      state: p.state === 'OPEN' ? 'open' : p.state === 'MERGED' ? 'merged' : 'closed',
+      headSha: p.headRefOid,
+      mergeable: p.mergeable === 'CONFLICTING' ? 'conflict' : p.mergeable === 'MERGEABLE' ? 'yes' : 'unknown',
+      checks: readChecks(p.statusCheckRollup ?? []),
+    };
   }
 }
