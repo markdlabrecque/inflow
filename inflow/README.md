@@ -139,4 +139,4 @@ npm run test:e2e      # plan, approval and a run against the real pinned bd (dow
 claude plugin test    # the mod
 ```
 
-CI runs all four on Linux and macOS, x64 and arm64 (`.github/workflows/test.yml`).
+CI runs all four on Linux x64 and arm64 for every pull request and every push to main. It adds macOS x64 and arm64 only for a pull request from this repository's `develop` into `main` (`.github/workflows/test.yml`).
