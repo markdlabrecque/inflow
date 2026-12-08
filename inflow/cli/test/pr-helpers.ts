@@ -1,5 +1,5 @@
 // A bead with a worktree, a bare origin, and scripted stand-ins for gh and no-mistakes.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { requireConfig } from '../src/config.ts';
 import { readPrRecord } from '../src/pr/record.ts';
@@ -113,21 +113,49 @@ if [ -f "${bin}/live" ]; then cat "${bin}/prs-$(cat "${bin}/n")"; else cat "${bi
   };
   script({});
 
+  let mainMoves = 0;
   /** Push a commit to the bead branch from another clone, the way no-mistakes does. rebase: on a moved main. */
   const push = (opts: { rebase?: boolean; file?: string } = {}) => {
+    const { clone, sha } = rewrite(opts);
+    sh(clone, 'push', '-q', '--force', 'origin', `work:refs/heads/${BRANCH}`);
+    return sha;
+  };
+
+  /** The same commit on the clone's work branch, not pushed. */
+  const rewrite = (opts: { rebase?: boolean; file?: string } = {}) => {
     const clone = tmp('inflow-clone-');
     sh(clone, 'clone', '-q', bare, '.');
     sh(clone, 'fetch', '-q', worktree, 'HEAD');
     sh(clone, 'checkout', '-q', '-b', 'work', 'FETCH_HEAD');
     if (opts.rebase) {
       sh(clone, 'checkout', '-q', 'main');
-      commitFile(clone, 'main.txt', 'moved\n');
+      commitFile(clone, `main-${++mainMoves}.txt`, 'moved\n'); // A new name each time, so the rebase is never a no-op.
       sh(clone, 'checkout', '-q', 'work');
       sh(clone, 'rebase', '-q', 'main');
     }
     const sha = commitFile(clone, opts.file ?? 'fix.txt', 'fixed\n');
-    sh(clone, 'push', '-q', '--force', 'origin', `work:refs/heads/${BRANCH}`);
-    return sha;
+    return { clone, sha };
+  };
+
+  /**
+   * The pull request is on an older commit than the worktree, and run nm-2 rebased the worktree's commits without
+   * pushing them. Stopping it offers recovery, and "axi sync --recover" moves the worktree to the rebased commits.
+   */
+  const unpushedRun = (opts: { unseen?: boolean; from?: string } = {}) => {
+    if (!opts.from) sh(worktree, 'push', '-q', 'origin', `HEAD:refs/heads/${BRANCH}`);
+    const submitted = commitFile(worktree, opts.from ? 'third.txt' : 'second.txt', 'agent work\n');
+    const { clone, sha: rebased } = rewrite({ rebase: true, file: opts.from ? 'fix2.txt' : 'fix.txt' });
+    const latest = opts.unseen ? commitFile(worktree, 'unseen.txt', 'x') : submitted;
+    writeRecord({ ...record(), runId: 'nm-2', submittedHead: submitted, pushedHead: opts.from ?? head, knownHeads: [...record().knownHeads, head, submitted, rebased] });
+    rmSync(join(bin, 'live'), { force: true });
+    const prs = [pr(opts.from ?? head)];
+    const ended = { status: statusText({ id: 'nm-2', status: 'cancelled', head: rebased, outcome: 'cancelled', extra: 'next: recover_custody' }), prs };
+    script({
+      before: { status: statusText({ id: 'nm-2', head: rebased, awaiting: 'parked 1s' }), prs },
+      after: [ended],
+      onSync: `[ "$3" = --recover ] || { echo blocked_diverged >&2; exit 1; }\ngit fetch -q ${clone} work && git reset -q --hard FETCH_HEAD`,
+    });
+    return { submitted, rebased, latest };
   };
 
   const calls = (name: 'nm' | 'gh' = 'nm') => (existsSync(join(bin, `${name}.log`)) ? readFileSync(join(bin, `${name}.log`), 'utf8').trim().split('\n') : []);
@@ -136,5 +164,5 @@ if [ -f "${bin}/live" ]; then cat "${bin}/prs-$(cat "${bin}/n")"; else cat "${bi
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'pr.json'), JSON.stringify(r));
   };
-  return { repo, bare, cfg, worktree, dir, head, script, push, calls, record, writeRecord, args: { repo, cfg, runId: RUN, bead: BEAD } };
+  return { repo, bare, cfg, worktree, dir, head, script, push, unpushedRun, calls, record, writeRecord, args: { repo, cfg, runId: RUN, bead: BEAD } };
 }

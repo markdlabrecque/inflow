@@ -43,7 +43,8 @@ first seen; a call never lasts more than 3 hours.
 `inflow pr adopt` brings the pushed commits into the bead's worktree and prints `current`, `fast_forwarded` or
 `moved`. After a rebase it moves the branch and keeps the old commit under `refs/inflow/<run>/<bead>/`. It fails with
 `unseen_work`, changing nothing, when uncommitted changes or commits no-mistakes never saw would be lost. `--end-run`
-stops an active no-mistakes run first.
+stops an active no-mistakes run first and takes back its unpushed commits. Those stay when the pull request is still on
+a commit the worktree had before.
 
 ## Data
 

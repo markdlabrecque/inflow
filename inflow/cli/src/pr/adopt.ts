@@ -11,7 +11,7 @@ import { readPrRecord, updatePrRecord } from './record.ts';
 import { gitNet } from './remote.ts';
 
 export type AdoptResult = {
-  /** current: the worktree already had every pushed commit. moved: the pushed branch was rewritten, so the branch was moved to it. */
+  /** current: the worktree already had every pushed commit. moved: the commits were rewritten, so the branch was moved to the pushed or recovered ones. */
   status: 'current' | 'fast_forwarded' | 'moved';
   head: string;
   previousHead: string;
@@ -62,7 +62,11 @@ export function adoptPushed(opts: { repo: string; cfg: Config; runId: string; be
 
   const seen = (head: string, pushed: string | null) =>
     readPrRecord(repo, runId, bead).knownHeads.includes(head) || (pushed !== null && isAncestor(worktree, head, pushed));
-  const isCurrent = (pushed: string | null) => pushed === null || isAncestor(worktree, pushed, 'HEAD');
+  /** Whether a commit has the pushed one, or has commits recovered from a run that replaced it. */
+  const contains = (rev: string, pushed: string, recoveries = readPrRecord(repo, runId, bead).recoveries): boolean =>
+    isAncestor(worktree, pushed, rev) ||
+    recoveries.some((r) => isAncestor(worktree, r.to, rev) && contains(r.from, pushed, recoveries.filter((other) => other !== r)));
+  const isCurrent = (pushed: string | null) => pushed === null || contains('HEAD', pushed);
   const refuse = (why: string, details?: unknown) => {
     throw new InflowError('unseen_work', `${worktree} can't take the pushed commits: ${why}`, details);
   };
@@ -83,6 +87,20 @@ export function adoptPushed(opts: { repo: string; cfg: Config; runId: string; be
   };
 
   const previousHead = headCommit(worktree);
+  /** Note what "axi sync --recover" did to the branch. */
+  const recovered = (wasSeen: boolean) => {
+    const head = headCommit(worktree);
+    const rewritten = !isAncestor(worktree, previousHead, head);
+    if (wasSeen) {
+      // The old pull request head must not replace these commits, now or in a later call.
+      const { recoveries } = readPrRecord(repo, runId, bead);
+      updatePrRecord(repo, runId, bead, rewritten ? { recoveries: [...recoveries, { from: previousHead, to: head }] } : {}, [head]);
+    } else if (rewritten) {
+      // It left out commits no-mistakes never saw, so go back to them.
+      keep(head);
+      git(worktree, ['reset', '--hard', previousHead]);
+    }
+  };
   let pushed = fetchPushed(worktree, branch);
   // Before stopping a run too, so a refusal changes nothing.
   if (!isCurrent(pushed)) checkSafe(pushed!);
@@ -91,9 +109,12 @@ export function adoptPushed(opts: { repo: string; cfg: Config; runId: string; be
     const wasSeen = seen(previousHead, pushed);
     if (nm.status().recoverCustody && !trackedChanges(worktree).length && !mergeInProgress(worktree)) {
       keep(previousHead);
-      nm.sync(true);
-      // What no-mistakes handed back is its own work, unless it was put on top of commits it never saw.
-      if (wasSeen) updatePrRecord(repo, runId, bead, {}, [headCommit(worktree)]);
+      try {
+        nm.sync(true);
+      } finally {
+        // Also when it hung: it may have moved the branch by then.
+        recovered(wasSeen);
+      }
     }
     // The run may have pushed once more before it stopped.
     pushed = fetchPushed(worktree, branch);

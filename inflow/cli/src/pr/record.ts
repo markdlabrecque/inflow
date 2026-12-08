@@ -18,6 +18,8 @@ export type PrRecord = {
   /** Each commit submitted, pushed, or made by inflow when it merges the integration branch in. */
   knownHeads: string[];
   mergeHead: string | null;
+  /** Each time no-mistakes handed back a stopped run's rewritten, perhaps unpushed, commits: HEAD before and after. */
+  recoveries: { from: string; to: string }[];
   decisions: PrDecision[];
   /** The head ci_timeout counts for and when it was first seen (ms since the epoch). Cleared when a run starts. */
   ciHead: string | null;
@@ -35,6 +37,7 @@ const EMPTY: PrRecord = {
   readyHead: null,
   knownHeads: [],
   mergeHead: null,
+  recoveries: [],
   decisions: [],
   ciHead: null,
   ciSince: null,

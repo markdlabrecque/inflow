@@ -105,3 +105,47 @@ test('--end-run stops the run and recovers its branch before adopting', async ()
   assert.equal(headOf(s), pushed);
   assert.deepEqual(s.calls().filter((c) => !/status/.test(c)), ['axi abort --run nm-1', 'axi sync --recover', 'axi sync']);
 });
+
+test('--end-run keeps recovered commits the pull request does not have yet, and so do later calls', async () => {
+  const s = await setup();
+  const { submitted, rebased } = s.unpushedRun();
+  const r = adopt(s, true);
+  assert.deepEqual(r, { status: 'moved', head: rebased, previousHead: submitted, pushedHead: s.head, keptRef: `refs/inflow/${RUN}/${BEAD}/${submitted.slice(0, 12)}` });
+  s.script({});
+  assert.equal(adopt(s).status, 'current');
+  assert.equal(headOf(s), rebased);
+  const next = commitFile(s.worktree, 'next.txt', 'x');
+  assert.equal(adopt(s).status, 'current');
+  assert.equal(headOf(s), next);
+});
+
+test('a second recovery still replaces the old pull request head', async () => {
+  const s = await setup();
+  s.unpushedRun();
+  adopt(s, true);
+  const { rebased } = s.unpushedRun({ from: s.head });
+  assert.equal(adopt(s, true).head, rebased);
+  assert.equal(adopt(s).status, 'current');
+  assert.equal(headOf(s), rebased);
+});
+
+test('after a recovery, a head the worktree never had is still adopted, or refused when that loses a commit', async () => {
+  const s = await setup();
+  const { rebased } = s.unpushedRun();
+  adopt(s, true);
+  const pushed = s.push({ rebase: true, file: 'later.txt' });
+  assert.equal(adopt(s).status, 'moved');
+  assert.equal(headOf(s), pushed);
+  sh(s.worktree, 'reset', '-q', '--hard', rebased);
+  const mine = commitFile(s.worktree, 'mine.txt', 'x');
+  assert.throws(() => adopt(s), (e: any) => e.kind === 'unseen_work' && /never saw/.test(e.message));
+  assert.equal(headOf(s), mine);
+});
+
+test('a recovery that leaves out a commit no-mistakes never saw is undone', async () => {
+  const s = await setup();
+  const { latest, rebased } = s.unpushedRun({ unseen: true });
+  assert.equal(adopt(s, true).status, 'current');
+  assert.equal(headOf(s), latest);
+  assert.ok(keptRefs(s).includes(rebased));
+});

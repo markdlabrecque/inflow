@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { adoptPushed } from '../src/pr/adopt.ts';
 import { driveBead, judge, renderIntent, type DriveOptions } from '../src/pr/drive.ts';
 import { readChecks } from '../src/pr/github.ts';
 import { gateStep, isActive, parseStatus } from '../src/pr/no-mistakes.ts';
@@ -118,6 +119,22 @@ test('a worktree that diverged from the pushed commits is refused before a run s
   s.script({ before: { status: statusText({ head: fixed }), prs: [pr(fixed)] } });
   await assert.rejects(drive(s), (e: any) => e.kind === 'unseen_work');
   assert.equal(runs(s).length, 0);
+});
+
+test('after --end-run recovered unpushed commits, drive starts a run on them and on a new commit', async () => {
+  for (const more of [false, true]) {
+    const s = await setup();
+    const { rebased } = s.unpushedRun();
+    adoptPushed({ ...s.args, endRun: true, pollMs: 1 });
+    const head = more ? commitFile(s.worktree, 'next.txt', 'x') : rebased;
+    const ended = { status: statusText({ id: 'nm-2', status: 'cancelled', head: rebased, outcome: 'cancelled' }), prs: [pr(s.head)] };
+    rmSync(join(process.env.PATH!.split(':')[0]!, 'live'));
+    s.script({ before: ended, after: [{ status: statusText({ id: 'nm-3', head, outcome: 'checks-passed' }), prs: [pr(head)] }] });
+    assert.deepEqual(await drive(s), { status: 'ready', number: 7, url: PR_URL, head });
+    assert.equal(runs(s).length, 1);
+    assert.equal(s.record().submittedHead, head);
+    assert.equal(sh(s.worktree, 'rev-parse', 'HEAD'), head);
+  }
 });
 
 test('uncommitted changes stop a start', async () => {
