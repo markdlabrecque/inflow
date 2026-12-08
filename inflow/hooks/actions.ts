@@ -6,6 +6,7 @@ import { buildRunState, runIdAt } from './core/start.ts';
 import type { Group } from './core/groups.ts';
 import { type Decision, type RunState } from './core/state.ts';
 import { bump, openBoard } from './board-state.ts';
+import { personLines } from './core/summary.ts';
 import { activeFile, beadWrite, board, loadActive, mutate, registerAgentTypes, retryKeptWorktrees, rt, save, inflow, inflowError } from './runtime.ts';
 
 /** Apply a decision from a command or the resolve tool: the one resolver. */
@@ -109,6 +110,7 @@ export function needsDecision(s: RunState): string {
     lines.push(
       '',
       `${t.ref} ${what}${deps.length ? ` (${deps.join(', ')} wait${deps.length === 1 ? 's' : ''} on it)` : ''}`,
+      ...personLines(t),
       `  /inflow resolve ${t.iid} retry    ${again}; add text after "retry" to guide the agent`,
       `  /inflow drop ${t.iid}${deps.length ? ' --dependents=detach' : ''}    drop it, keeping its branch${deps.length ? `; ${deps.join(', ')} ${deps.length === 1 ? 'continues' : 'continue'} without it (--dependents=drop drops them too)` : ''}`,
       `  or in chat: "retry ${t.ref}" or "drop ${t.ref}"`,

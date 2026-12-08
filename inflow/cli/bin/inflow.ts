@@ -15,6 +15,8 @@ import { makePreflight } from '../src/make/preflight.ts';
 import { adoptPushed } from '../src/pr/adopt.ts';
 import { completeBead } from '../src/pr/complete.ts';
 import { driveBead } from '../src/pr/drive.ts';
+import { dropPullRequest } from '../src/pr/drop.ts';
+import { asOnlyDrive, stopDrive } from '../src/pr/stop-drive.ts';
 import { syncIntegration } from '../src/pr/remote.ts';
 import { mergeTicket } from '../src/merge.ts';
 import { checkBead } from '../src/paths.ts';
@@ -67,8 +69,10 @@ const USAGE = `inflow: deterministic steps for /inflow:plan and /inflow:make. Ev
 
   inflow pr drive --run-id ID --bead ID --integration-branch BRANCH [--ci-timeout-ms N]
                                  run no-mistakes on the bead, or rejoin it, until: ready | gate | failed | timed_out
+                                 (stopped when another call for the bead replaced it)
   inflow pr adopt --run-id ID --bead ID [--end-run]    bring the pushed commits into the bead's worktree
-  inflow pr complete --run-id ID --bead ID    after the merge: completed (its branch on GitHub is deleted) | waiting
+  inflow pr complete --run-id ID --bead ID [--no-wait]    after the merge: completed (its branch on GitHub is deleted) | waiting
+  inflow pr drop --run-id ID --bead ID --reason TEXT    stop its no-mistakes run and close its pull request; the branch stays
 
 Every command takes --repo PATH (default: the repository containing the current folder).
 Exit code 0 means the command ran; check "status" for outcomes such as conflict or gate_failed.
@@ -96,6 +100,7 @@ const OPTIONS = {
   'ci-timeout-ms': { type: 'string' },
   'pull-request': { type: 'boolean' },
   'end-run': { type: 'boolean' },
+  'no-wait': { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } as const;
 
@@ -316,24 +321,31 @@ async function main(argv: string[]): Promise<{ code: number; out: unknown; raw?:
     case 'pr drive': {
       const ms = values['ci-timeout-ms'];
       if (ms !== undefined && !/^[1-9]\d*$/.test(ms)) throw new InflowError('bad_argument', '--ci-timeout-ms must be a whole number of milliseconds above 0');
-      const r = await driveBead({
+      const drive = {
         repo,
         cfg: requireConfig(repo),
         runId: need(values, 'run-id'),
         bead: bead(),
         integrationBranch: need(values, 'integration-branch'),
         ...(ms === undefined ? {} : { ciTimeoutMs: Number(ms) }),
-      });
+      };
+      const r = await asOnlyDrive(repo, drive.runId, drive.bead, () => driveBead(drive));
       return { code: 0, out: { ok: true, ...r } };
     }
 
     case 'pr adopt': {
+      if (values['end-run']) stopDrive(repo, need(values, 'run-id'), bead());
       const r = adoptPushed({ repo, cfg: requireConfig(repo), runId: need(values, 'run-id'), bead: bead(), endRun: values['end-run'] ?? false });
       return { code: 0, out: { ok: true, ...r } };
     }
 
     case 'pr complete': {
-      const r = await completeBead({ repo, cfg: requireConfig(repo), runId: need(values, 'run-id'), bead: bead() });
+      const r = await completeBead({ repo, cfg: requireConfig(repo), runId: need(values, 'run-id'), bead: bead(), ...(values['no-wait'] ? { maxMs: 0 } : {}) });
+      return { code: 0, out: { ok: true, ...r } };
+    }
+
+    case 'pr drop': {
+      const r = dropPullRequest({ repo, cfg: requireConfig(repo), runId: need(values, 'run-id'), bead: bead(), reason: need(values, 'reason') });
       return { code: 0, out: { ok: true, ...r } };
     }
 

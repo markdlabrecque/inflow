@@ -132,7 +132,7 @@ export function adoptPushed(opts: { repo: string; cfg: Config; runId: string; be
 }
 
 /** Stop the run on the worktree's branch. False when none was active and nothing is left to recover. */
-function endActiveRun(nm: NoMistakes, pollMs: number): boolean {
+export function endActiveRun(nm: NoMistakes, pollMs: number): boolean {
   const before = nm.status();
   if (!before.run || !isActive(before.run)) return before.recoverCustody;
   const r = nm.abort(before.run.id);

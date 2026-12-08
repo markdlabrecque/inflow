@@ -38,7 +38,9 @@ the write still counts and the output has `outsideCheckError`, next to any chang
 `inflow pr drive` starts no-mistakes on a bead, or rejoins the run or pull request it already has, and polls until one
 `status`: `ready` (`number`, `url`, `head`), `gate` (`step`, `findings`), `failed` (`reason`) or `timed_out`
 (`waitingFor`, `url`). `--ci-timeout-ms` (default 30 minutes) counts from when the pull request's current head was
-first seen; a call never lasts more than 3 hours.
+first seen; a call never lasts more than 3 hours. `unfixed` lists the ask-user findings that were approved or declined
+without a fix; the run merges only when a person decided each of them. A bead has one `pr drive` at a time: a new one,
+`pr adopt --end-run` and `pr drop` stop the earlier one, which prints `stopped`.
 
 `inflow pr adopt` brings the pushed commits into the bead's worktree and prints `current`, `fast_forwarded` or
 `moved`. After a rebase it moves the branch and keeps the old commit under `refs/inflow/<run>/<bead>/`. It fails with
@@ -53,7 +55,12 @@ undoing the local merge. Run it again after a crash: it pushes if needed and ret
 
 `inflow pr complete` prints `completed` once the merge is on origin, GitHub shows the pull request as merged and the
 no-mistakes run has ended. It then deletes the bead's branch on GitHub (`branchKept` says why if it could not) and
-`refs/inflow/<run>/<bead>/`. After 60 seconds it prints `waiting` with the `reason` and removes nothing.
+`refs/inflow/<run>/<bead>/`. After 60 seconds, or at once with `--no-wait`, it prints `waiting` with the `reason`
+and removes nothing.
+
+`inflow pr drop --reason TEXT` stops the bead's no-mistakes run, brings its commits into the bead's branch when that is
+safe, and closes an open pull request with the reason as a comment. The branch stays, here and on GitHub. What could not
+be done is in `warnings`.
 
 ## Data
 
@@ -61,7 +68,7 @@ no-mistakes run has ended. It then deletes the bead's branch on GitHub (`branchK
 - `<main worktree>/.beads/`: the beads database, excluded through `.git/info/exclude`.
 - `<git common dir>/inflow/`: `tickets.json` (what plan read and wrote on each ticket), `active-run.json`, and `beads-seen.json` (the beads the run last saw, removed with the marker).
 - `.claude/inflow-runs/<run-id>/<bead>/`: `bead.json`, `bead.md`, `gates.json` (gate records by tree hash),
-  `gates/<gate>-<n>.log` (plus `gates/failed-<n>.log`, the combined log when several gates fail in one run), `setup.log`, `teardown.log`, with pull requests `intent.md` (what no-mistakes is told) and `pr.json` (the pull request and every commit no-mistakes has seen), and the mod's `state.json`. Worktrees go under `worktree.root`.
+  `gates/<gate>-<n>.log` (plus `gates/failed-<n>.log`, the combined log when several gates fail in one run), `setup.log`, `teardown.log`, with pull requests `intent.md` (what no-mistakes is told) and `pr.json` (the pull request and every commit no-mistakes has seen) and, while `pr drive` runs, `drive.pid`, and the mod's `state.json`. Worktrees go under `worktree.root`.
   Both folders should be gitignored; `inflow check` warns if not.
 
 ## Tests

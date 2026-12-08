@@ -1187,3 +1187,130 @@ test('a failed retry stores the new reason', async ($: any, on: any) => {
   expect(state.tickets['app-1'].keptWorktree.reason).toContain('other.txt')
   expect((await $.command.run({ command: 'inflow', args: 'status' })).text).toContain('other.txt')
 })
+
+const PR_URL = 'https://github.com/owner/app/pull/7'
+const PR_READY = { ok: true, status: 'ready', number: 7, url: PR_URL, head: 'h1' }
+const PR_FINDING = { id: 'f1', action: 'ask-user', severity: 'high', file: 'a.ts', line: 3, description: 'Deletes old rows. Keep them?' }
+const PR_GATE = { ok: true, status: 'gate', step: 'review', round: 1, findings: [PR_FINDING], noMistakesRun: 'nm-1', url: null }
+
+/** The saved run with pull requests on, replacing review. */
+function prSaved(ticket: object = {}): any {
+  const saved: any = savedRun()
+  saved.config = { ...withReview(), pullRequests: { enabled: true, replaces: 'review', ciTimeoutMs: 60_000 } }
+  saved.tickets['app-1'] = { ...saved.tickets['app-1'], ...ticket }
+  return saved
+}
+const PR_STATE = { number: 7, url: PR_URL, ready: false, askUser: ['f1'], gate: { step: 'review', round: 1, runId: 'nm-1', findings: [{ ...PR_FINDING, step: 'review', round: 1, runId: 'nm-1' }] }, decisions: [] }
+/** app-1 in the pull_request stage, with agent ag-1 answering findings. */
+const answering = () => prSaved({ stage: 'pull_request', visits: { implement: 1, pull_request: 1 }, pr: PR_STATE, step: { kind: 'agent', stage: 'pull_request', visit: 1, launched: true, agentId: 'ag-1', nudged: false, startedAt: 0 } })
+const finishAgent = async ($: any, outcome: string, summary: string) => {
+  await $.tool.call({ tool: 'mcp__inflow__report', outcome, summary, agentId: 'ag-1' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
+  await settle()
+}
+const stateOf = (h: Harness) => JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!)
+
+test('with pull requests a bead goes through pr drive instead of review, and its worktree goes once it is completed', async ($: any, on: any) => {
+  const h = engine(on, { 'pr drive': PR_READY, 'pr complete': { ok: true, status: 'completed', branchKept: 'it has more commits', deletedRefs: [] } })
+  h.delays = { 'pr complete app-1': 150 }
+  await resumeSaved($, h, prSaved())
+  const type = h.registeredAgents.find((a) => a.name === 'stage-pull_request')
+  expect(type.tools).toEqual(['Read', 'Grep', 'Glob', 'Bash', 'mcp__inflow__report'])
+  expect([type.model, type.effort]).toEqual(['sonnet', 'high'])
+  await finishAgent($, 'done', 'Done.')
+  await settle()
+  const own = h.inflowCalls.filter((c) => c.endsWith(' app-1'))
+  expect(own).toEqual(['git gate app-1', 'pr drive app-1', 'git merge app-1', 'beads close app-1', 'pr complete app-1', 'git cleanup app-1'])
+  // app-2 depends on app-1 and starts once the merge is pushed, without waiting for GitHub.
+  expect(h.inflowCalls.indexOf('git start app-2')).toBeLessThan(h.inflowCalls.indexOf('git cleanup app-1'))
+  expect(h.inflowArgv.find((a) => a[1] === 'drive')).toEqual(['pr', 'drive', '--run-id', 'r1', '--bead', 'app-1', '--integration-branch', 'main', '--ci-timeout-ms', '60000'])
+  expect(h.inflowArgv.find((a) => a[1] === 'merge')).toContain('--pull-request')
+  expect(h.spawned.every((x) => x.subagentType === 'inflow:stage-implement')).toBe(true)
+  const t = stateOf(h).tickets['app-1']
+  expect([t.status, t.keptWorktree]).toEqual(['merged', null])
+  expect(t.warnings).toEqual(['its branch was kept on GitHub: it has more commits'])
+})
+
+test('a worktree is kept while pr complete says waiting, and a resume asks again before cleaning up', async ($: any, on: any) => {
+  const answers: Record<string, unknown> = { 'pr complete': { ok: true, status: 'waiting', reason: 'GitHub shows pull request #7 as open' } }
+  const h = engine(on, answers)
+  await resumeSaved($, h, prSaved({ status: 'merging', stage: 'merge', pr: { ...PR_STATE, ready: true }, step: { kind: 'finishing', launched: false }, mergeCommit: 'c1' }))
+  const t = stateOf(h).tickets['app-1']
+  expect(t.status).toBe('merged')
+  expect(t.keptWorktree.reason).toContain('#7 as open')
+  expect(h.inflowCalls).not.toContain('git cleanup app-1')
+  answers['pr complete'] = { ok: true, status: 'completed', branchKept: null, deletedRefs: [] }
+  await $.command.run({ command: 'inflow', args: 'resume' })
+  await settle()
+  expect(h.inflowArgv.filter((a) => a[1] === 'complete').at(-1)).toContain('--no-wait')
+  expect(h.inflowCalls).toContain('git cleanup app-1')
+  expect(stateOf(h).tickets['app-1'].keptWorktree).toBeNull()
+})
+
+test('findings start one agent with their text', async ($: any, on: any) => {
+  const h = engine(on, { 'pr drive': PR_GATE })
+  await resumeSaved($, h, prSaved())
+  await finishAgent($, 'done', 'Done.')
+  expect(h.spawned.map((x) => x.subagentType)).toEqual(['inflow:stage-pull_request'])
+  expect(h.spawned[0]!.prompt).toContain('Deletes old rows. Keep them?')
+  expect(h.spawned[0]!.prompt).toContain('Allowed outcomes for the report tool: answered, ask_person, escalate.')
+  expect(h.inflowCalls).not.toContain('pr adopt app-1')
+})
+
+test('ask_person reaches the person before the resolve tool works, and their answer reaches the next agent', async ($: any, on: any) => {
+  const h = engine(on, { 'pr drive': PR_GATE })
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('tool.call', { tool: 'Bash' }, () => ({ result: 'ran' }))
+  await resumeSaved($, h, answering())
+  expect((await $.tool.call({ tool: 'Bash', command: 'no-mistakes axi respond --action fix --yes', agentId: 'ag-1' })).deny).toContain('--yes')
+  expect((await $.tool.call({ tool: 'Bash', command: 'no-mistakes axi respond --action fix', agentId: 'ag-1' })).deny).toBeUndefined()
+  await finishAgent($, 'ask_person', 'f1: keep the rows or not?')
+  expect(h.prompts.at(-1)).toContain('Deletes old rows. Keep them?')
+  expect((await $.command.run({ command: 'inflow', args: 'status' })).text).toContain('Deletes old rows. Keep them?')
+  const resolve = (decision: string, more: object = {}) => $.tool.call({ tool: 'mcp__inflow__resolve', ticket: 'app-1', decision, ...more })
+  expect((await resolve('retry')).result).toContain("needs the person's decision")
+  expect((await resolve('ask_user')).result).toContain('Ask the person now')
+  await resolve('retry', { guidance: 'Keep the rows.' })
+  await settle()
+  expect(h.spawned.at(-1)!.subagentType).toBe('inflow:stage-pull_request')
+  expect(h.spawned.at(-1)!.prompt).toContain('Guidance for this attempt:\nKeep the rows.')
+  expect(stateOf(h).tickets['app-1'].pr.decisions.map((d: any) => [d.id, d.by])).toEqual([['f1', 'person']])
+})
+
+for (const works of [true, false]) {
+  test(`before implement starts again the pushed commits are adopted${works ? '' : '; a failure escalates'}`, async ($: any, on: any) => {
+    const h = engine(on, {
+      'git merge': { ok: true, status: 'gate_failed', failure: { gate: 'test', reason: 'exit_code', log: '/g' } },
+      ...(works ? { 'pr adopt': { ok: true, status: 'moved' } } : {}),
+    })
+    const merging = prSaved({ status: 'merging', stage: 'merge', pr: { ...PR_STATE, ready: true }, step: { kind: 'merge', launched: false } })
+    await resumeSaved($, h, { ...merging, mergeQueue: ['app-1'] })
+    const saved = stateOf(h)
+    expect(h.inflowArgv.find((a) => a[1] === 'adopt')).toContain('--end-run')
+    expect(h.spawned.length).toBe(works ? 1 : 0)
+    if (!works) expect(saved.tickets['app-1'].escalation.reason).toContain('could not be brought into the worktree')
+  })
+}
+
+test('a pr drive that cannot run escalates the bead', async ($: any, on: any) => {
+  const h = engine(on)
+  await resumeSaved($, h, prSaved({ stage: 'pull_request', visits: { pull_request: 1 }, pr: PR_STATE, step: { kind: 'pr', visit: 1, launched: true, startedAt: 0 } }))
+  const t = stateOf(h).tickets['app-1']
+  expect([t.status, t.escalation.stage]).toEqual(['escalated', 'pull_request'])
+  expect(t.escalation.reason).toContain('unexpected pr drive')
+  expect(t.escalation.reason).toContain(PR_URL)
+})
+
+test('dropping a bead with a pull request calls pr drop before the worktree is removed, and its warnings are kept', async ($: any, on: any) => {
+  const h = engine(on, { 'pr drop': { ok: true, status: 'dropped', adopted: null, closed: 7, warnings: ['not adopted'] } })
+  h.files.set('/repo/.claude/worktrees/r1/app-1', '')
+  await resumeSaved($, h, answering())
+  await $.command.run({ command: 'inflow', args: 'drop app-1 --dependents=drop out of scope' })
+  await settle()
+  const own = h.inflowCalls.filter((c) => /^(pr|git) /.test(c) && c.endsWith('app-1'))
+  expect(own).toEqual(['pr drop app-1', 'git cleanup app-1'])
+  expect(h.inflowCalls).not.toContain('pr drop app-2')
+  expect(h.inflowArgv.find((a) => a[0] === 'pr')).toEqual(['pr', 'drop', '--run-id', 'r1', '--bead', 'app-1', '--reason', 'out of scope'])
+  expect(h.inflowArgv.find((a) => a[1] === 'cleanup')).toContain('--keep-branch')
+  expect(stateOf(h).tickets['app-1'].warnings).toEqual(['not adopted'])
+})

@@ -95,6 +95,12 @@ export class GitHubPullRequestHost implements PullRequestHost {
     };
   }
 
+  closePullRequest(number: number, comment: string): void {
+    const args = ['pr', 'close', String(number), '--repo', `${this.host}/${this.project}`, '--comment', comment];
+    const r = exec('gh', args, { env: { ...process.env, GH_PROMPT_DISABLED: '1' }, timeoutMs: 60_000 });
+    if (r.code !== 0) throw new InflowError('pr_close_failed', `gh pr close ${number} failed: ${(r.stderr || r.stdout).trim()}`);
+  }
+
   deleteBranch(branch: string): void {
     const path = `repos/${this.project}/git/refs/heads/${branch.split('/').map(encodeURIComponent).join('/')}`;
     try {

@@ -25,6 +25,9 @@ export type NoMistakesStatus = {
 export type Finding = { id: string; action: 'auto-fix' | 'no-op' | 'ask-user'; severity: string; file?: string; line?: number; description: string };
 export type Round = { round: number; findings: Finding[]; selected_finding_ids?: string[]; selection_source?: string; user_findings?: unknown[] };
 
+/** A finding with where it was raised: ids are only unique within a round. */
+export type OpenFinding = Finding & { step: string; round: number; runId: string };
+
 const ENDED = ['completed', 'passed', 'failed', 'cancelled', 'canceled', 'aborted'];
 const ENDED_OUTCOMES = ['failed', 'cancelled', 'canceled', 'aborted'];
 
@@ -98,6 +101,24 @@ export function gateStep(run: NoMistakesRun): string | null {
   return (open.find((s) => s.status !== 'running') ?? open[0])?.step ?? null;
 }
 
+/**
+ * The ask-user findings of a step that someone approved or declined without a fix. One left out of an automatic fix
+ * round is not decided yet: the next round raises it again if it still holds. When a later round raises the same one, what
+ * happened there counts.
+ */
+export function unfixedAskUser(rounds: Round[]): (Finding & { round: number })[] {
+  const same = (a: Finding, b: Finding) => a.description === b.description && a.file === b.file;
+  const selected = (r: Round, f: Finding) => (r.selected_finding_ids ?? []).includes(f.id);
+  return rounds.flatMap((r, i) => {
+    if (i < rounds.length - 1 && /^auto/i.test(r.selection_source ?? '')) return [];
+    const later = rounds.slice(i + 1);
+    return (r.findings ?? [])
+      .filter((f) => f.action === 'ask-user' && !selected(r, f))
+      .filter((f) => !later.some((l) => (l.findings ?? []).some((x) => same(x, f) && (selected(l, x) || x.action === 'ask-user'))))
+      .map((f) => ({ ...f, round: r.round }));
+  });
+}
+
 const said = (r: ExecResult) => (r.stderr.trim() || r.stdout.trim()).slice(-2000);
 
 export class NoMistakes {
@@ -121,6 +142,7 @@ export class NoMistakes {
   /** Every review round of a step, oldest first. */
   rounds(step: string): Round[] {
     const r = this.axi(['rounds', '--step', step, '--json']);
+    if (r.code !== 0 && /\bno (\w+ )?rounds\b/i.test(said(r))) return [];
     if (r.code !== 0) throw new InflowError('no_mistakes_failed', `no-mistakes axi rounds --step ${step} failed: ${said(r)}`);
     try {
       const rounds = (JSON.parse(r.stdout) as { rounds?: Round[] | null }).rounds ?? [];
