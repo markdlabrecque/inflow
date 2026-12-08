@@ -8,7 +8,7 @@ import { currentBranch, git, headCommit, isAncestor, mergeInProgress, trackedCha
 import { branchName, worktreePath } from '../paths.ts';
 import { isActive, NoMistakes } from './no-mistakes.ts';
 import { readPrRecord, updatePrRecord } from './record.ts';
-import { gitNet } from './remote.ts';
+import { fetchBranch } from './remote.ts';
 
 export type AdoptResult = {
   /** current: the worktree already had every pushed commit. moved: the commits were rewritten, so the branch was moved to the pushed or recovered ones. */
@@ -20,19 +20,6 @@ export type AdoptResult = {
   /** The ref that keeps the old commit after a move. */
   keptRef: string | null;
 };
-
-const NET_TIMEOUT_MS = 5 * 60_000;
-
-/** Fetch the bead branch and return its commit on origin, or null when origin lacks it. */
-export function fetchPushed(worktree: string, branch: string): string | null {
-  const ref = `refs/heads/${branch}`;
-  const listed = gitNet(worktree, ['ls-remote', '--heads', 'origin', ref], NET_TIMEOUT_MS);
-  if (listed.code !== 0) throw new InflowError('fetch_failed', `can't reach origin: ${(listed.stderr || listed.stdout).trim()}`);
-  if (!listed.stdout.trim()) return null;
-  const fetched = gitNet(worktree, ['fetch', 'origin', ref], NET_TIMEOUT_MS);
-  if (fetched.code !== 0) throw new InflowError('fetch_failed', `can't fetch ${branch} from origin: ${(fetched.stderr || fetched.stdout).trim()}`);
-  return git(worktree, ['rev-parse', 'FETCH_HEAD^{commit}']);
-}
 
 /** Untracked files, ignored ones included, that checking out the commit would overwrite: git reset --hard doesn't spare them. */
 function untrackedInTheWay(worktree: string, target: string): string[] {
@@ -101,7 +88,7 @@ export function adoptPushed(opts: { repo: string; cfg: Config; runId: string; be
       git(worktree, ['reset', '--hard', previousHead]);
     }
   };
-  let pushed = fetchPushed(worktree, branch);
+  let pushed = fetchBranch(worktree, branch);
   // Before stopping a run too, so a refusal changes nothing.
   if (!isCurrent(pushed)) checkSafe(pushed!);
 
@@ -117,7 +104,7 @@ export function adoptPushed(opts: { repo: string; cfg: Config; runId: string; be
       }
     }
     // The run may have pushed once more before it stopped.
-    pushed = fetchPushed(worktree, branch);
+    pushed = fetchBranch(worktree, branch);
   }
 
   const done = (status: AdoptResult['status'], keptRef: string | null = null): AdoptResult => {
@@ -133,7 +120,7 @@ export function adoptPushed(opts: { repo: string; cfg: Config; runId: string; be
   if (isCurrent(pushed)) return unchangedOrForwarded();
   checkSafe(pushed!);
   nm.sync(); // Refuses after a rebase; what counts is where HEAD is afterwards.
-  pushed = fetchPushed(worktree, branch);
+  pushed = fetchBranch(worktree, branch);
   if (isCurrent(pushed)) return unchangedOrForwarded();
 
   checkSafe(pushed!);

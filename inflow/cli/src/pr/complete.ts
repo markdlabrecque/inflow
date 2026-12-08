@@ -7,12 +7,11 @@ import { InflowError } from '../errors.ts';
 import { git, isAncestor } from '../git.ts';
 import { branchName, runDir, worktreePath } from '../paths.ts';
 import type { RunState } from '../reconcile.ts';
-import { fetchPushed } from './adopt.ts';
 import type { PullRequestHost } from './host.ts';
 import { makePullRequestHost } from './index.ts';
 import { isActive, NoMistakes } from './no-mistakes.ts';
 import { readPrRecord } from './record.ts';
-import { compareIntegration } from './remote.ts';
+import { compareIntegration, fetchBranch } from './remote.ts';
 
 export type CompleteResult =
   | { status: 'completed'; /** Why the bead's branch is still on GitHub, or null when it is gone. */ branchKept: string | null; deletedRefs: string[] }
@@ -64,7 +63,7 @@ export async function completeBead(opts: { repo: string; cfg: Config; runId: str
 /** The bead is completed either way, so a branch that can't be deleted is reported, not thrown. */
 function deleteRemoteBranch(repo: string, host: PullRequestHost, branch: string, integrationCommit: string): string | null {
   try {
-    const head = fetchPushed(repo, branch);
+    const head = fetchBranch(repo, branch);
     if (!head) return null;
     if (!isAncestor(repo, head, integrationCommit)) return `${branch} has commits on origin that are not in the integration branch`;
     host.deleteBranch(branch);

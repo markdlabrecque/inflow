@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { mergeTicket } from '../src/merge.ts';
@@ -277,4 +277,16 @@ test('complete keeps a branch that gained commits after the merge', async () => 
   const r = await completeBead({ ...s.args, maxMs: 0 });
   assert.ok(r.status === 'completed' && /not in the integration branch/.test(r.branchKept ?? ''));
   assert.equal(remote(s, BRANCH), late);
+});
+
+test('merge and complete leave FETCH_HEAD alone, because they can run at once in the same checkout', async () => {
+  const s = await ready();
+  saveState(s);
+  const file = join(s.repo, '.git', 'FETCH_HEAD');
+  writeFileSync(file, 'marker\n');
+  const theirs = pushMain(s);
+  assert.equal((await merged(s)).integrationHead, theirs);
+  show(s, pr(s.head, { state: 'MERGED' }));
+  assert.deepEqual(await completeBead({ ...s.args, maxMs: 0 }), { status: 'completed', branchKept: null, deletedRefs: [] });
+  assert.equal(readFileSync(file, 'utf8'), 'marker\n');
 });
