@@ -82,15 +82,16 @@ pull_requests:
 
 It needs:
 
-- A GitHub repository whose `origin` is on github.com. GitLab is not supported yet.
+- A GitHub repository whose `origin` is on github.com (or on a GitHub Enterprise host, when `tracker.provider` is
+  `github`). GitLab is not supported yet.
 - `gh` signed in, with permission to push to the repository.
 - `no-mistakes` on your PATH, and `no-mistakes init` run once in the repository. The preview refuses to start the run,
   and says what is missing, if any of this is not so.
-- A repository with no CI needs `no_ci: true` in its no-mistakes configuration. Without it, beads escalate because
-  no checks ever show up.
+- A repository with no CI needs `no_ci: true` in its no-mistakes configuration. Without it, beads escalate.
 
 `replaces` must name one of your agent stages, and not the start stage or `implement`. The name `pull_request` is
-reserved while the setting is on. Beads still run `implement` and the gates in `verify` first.
+reserved while the setting is on. Beads still run `implement` and the gates in `verify` first. If `replaces` is not
+set and the file has no `review` stage, the pull request step runs just before the merge.
 
 ### What happens
 
@@ -99,12 +100,14 @@ reserved while the setting is on. Beads still run `implement` and the gates in `
    the local branch have each gained different commits, the run does not start. The preview also says whether a final
    pull request follows, and warns when GitHub's branch rules may refuse a direct push.
 2. **Each bead.** When a bead reaches the stage named by `replaces`, inflow starts no-mistakes in the bead's worktree
-   (or rejoins the run it already has). no-mistakes pushes the bead's branch and opens a pull request into the
-   session's branch, then runs its steps (review, test, pull request, CI) on it.
+   (or rejoins the run it already has). no-mistakes works through its steps in this order: intent, rebase, review,
+   test, document, lint, push, pull request, CI. Review and test run locally first; only then is the bead's branch
+   pushed and a pull request opened into the session's branch, and CI runs last.
 3. **Findings.** When no-mistakes stops for a decision, an agent answers the ones it can: fix, or leave. Findings
-   marked ask-user are different: the agent reports them as a question, the main conversation asks you, and the answer
-   is passed on. A bead whose ask-user findings were approved or declined without a fix does not merge unless you
-   decided each of them; otherwise it escalates. The agent never uses `no-mistakes --yes`.
+   marked ask-user are different: the agent may fix one itself when the fix is clear, has low impact and follows from
+   the bead. The others, and any left unfixed, are reported as a question, the main conversation asks you, and the
+   answer is passed on. A failing test is approved only on your decision. A bead whose ask-user findings were approved
+   or declined without a fix does not merge unless you decided each of them; otherwise it escalates. The agent never uses `no-mistakes --yes`.
 4. **CI.** inflow waits for the checks on the pull request's current head. `ci_timeout` counts from when that head
    was first seen, and starts again when the head changes. When it runs out the bead escalates. A single wait never
    lasts more than 3 hours.
@@ -121,11 +124,14 @@ reserved while the setting is on. Beads still run `implement` and the gates in `
 
 Everything below goes to GitHub, so the repository's readers can see it:
 
+- The plan's title and the titles of dropped or merged beads, in the final pull request, and a dropped bead's reason in
+  the comment that closes its pull request.
 - The beads' text: each bead's title, scope and acceptance criteria are given to no-mistakes and appear in its pull
   request. A closing keyword in that text ("fixes #12") is turned into "see", and the bead's ticket link is put in as a
   plain line, so a bead pull request never closes a ticket.
 - One inflow comment on each pull request: the gates and where they passed, the no-mistakes rounds, the findings that
-  needed a decision and who decided them, and the exceptions approved. After the merge it also names the merge commit
+  needed a decision and who decided them, and the exceptions approved, each with the note of the decision. When you
+  decide a finding, the guidance text you type at resolve is that note, so your words are published. After the merge it also names the merge commit
   and the gates that passed on it. inflow never edits the pull request's description, because no-mistakes rewrites it.
 - The test evidence and findings no-mistakes itself writes into the pull request.
 
@@ -167,8 +173,8 @@ warns when it can tell. Tickets are closed by inflow at the end, not by a closin
 ### Resuming and guardrails
 
 `/inflow resume` rejoins each bead's no-mistakes run and continues; a crash between a merge and its cleanup is repaired.
-Agents may not run `git push`. Only the run pushes, and agents may call no-mistakes only to read its status and logs
-and, in the pull request stage, to answer findings with `fix` or `approve`.
+Agents never run `git push`. With `pull_requests` on, agents outside the pull request stage may not call no-mistakes at
+all. In that stage an agent may read its status, logs and rounds, answer, and respond with `fix` or `approve`.
 
 ## Implementer model
 

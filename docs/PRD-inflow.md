@@ -318,7 +318,8 @@ and in `examples/inflow.yaml`.
 **The `pull_request` stage.** It is built in and takes the place of the stage named by `replaces` (an agent stage other
 than the start stage and `implement`); the name is reserved. A bead entering it, or reaching `merge` without a ready
 pull request, runs `inflow pr drive`: no-mistakes is started in the bead's worktree (or rejoined) with the bead's text
-as its intent, pushes the bead's branch and opens a pull request into the integration branch. `pr drive` polls and
+as its intent. Its steps run in the order intent, rebase, review, test, document, lint, push, pull request, CI: review and
+test run locally, then it pushes the bead's branch and opens a pull request into the integration branch, then CI runs. `pr drive` polls and
 returns `ready`, `gate` (no-mistakes stopped for a decision), `failed` or `timed_out`. `ci_timeout` counts from when the
 pull request's current head was first seen; one call lasts at most 3 hours. A bead may enter the stage ten times
 without a person before it escalates.
@@ -354,7 +355,9 @@ and text are saved. With no merged bead it does nothing.
 **What stays local.** no-mistakes keeps its own run records, logs and evidence on the machine. Commits replaced by a
 no-mistakes rebase are kept under `refs/inflow/<run>/<bead>/` until the bead completes. A dropped bead keeps its branch,
 here and on GitHub, and `inflow pr drop` closes its open pull request with the reason. What is published to GitHub: the
-beads' text, the evidence comment, and what no-mistakes writes in each pull request.
+beads' text, the evidence comment (with the note of each decision, which for a person is the guidance text typed at
+resolve), the plan and bead titles and drop reasons in the final pull request and closing comments, and what
+no-mistakes writes in each pull request.
 
 ### Mission variables
 
@@ -405,9 +408,9 @@ Unchanged, plus: workflow agents may not run `bd` directly or write under `.bead
 
 The text of `bash -c "..."` is read as commands. When a shell runs text the guard can't fully read (a script file, a
 variable, piped input, `eval`), all quoted text in the line is checked as if it were commands. During a run the main
-conversation may still `git push`; agents may not. With `pull_requests` on only the run pushes. An agent may call
-`no-mistakes` only to read its status, logs and rounds, and in the `pull_request` stage to answer or respond with `fix`
-or `approve`; `--yes` is never allowed.
+conversation may still `git push`; agents may not. Agents never push. With `pull_requests` on, an agent outside the
+`pull_request` stage may not call `no-mistakes` at all; in that stage it may read status, logs and rounds, answer, and
+respond with `fix` or `approve`; `--yes` is never allowed.
 
 ## CLI
 
