@@ -81,6 +81,8 @@ export type Ticket = {
   /** Gates that passed in gate stages on this commit. Cleared when a gate run fails or the bead goes back to implement or conflict resolution. Absent in older runs. */
   gatesPassed?: { gates: string[]; commit: string } | null;
   warnings: string[];
+  /** A worktree cleanup left in place (changes in it, or git refused). inflow retries it. Optional: older runs lack it. */
+  keptWorktree?: { path: string; reason: string; keepBranch: boolean } | null;
   /** Label writes that failed after their retries, for /inflow sync-labels. Optional: older runs lack it. */
   labelFailures?: Array<'start' | 'merged' | 'dropped'>;
   history: HistoryEntry[];

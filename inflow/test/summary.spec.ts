@@ -149,3 +149,14 @@ test('completeText lists merged, dropped and warnings, the plan note, and asks C
   assert.match(text, /Dropped beads stay open/);
   assert.match(text, /Post a short summary/);
 });
+
+test('completeText and haltedText list a worktree that is still kept, with its path and reason', () => {
+  const s = run({ a: [] });
+  s.tickets.a!.status = 'merged';
+  s.tickets.a!.mergeCommit = 'abcdef123456789';
+  s.tickets.a!.keptWorktree = { path: '/repo/.claude/worktrees/r1/a', reason: 'kept: ?? scratch.txt', keepBranch: false };
+  assert.match(completeText(s, ''), /Warnings:\n- a: worktree kept at \/repo\/\.claude\/worktrees\/r1\/a: kept: \?\? scratch\.txt/);
+  assert.match(haltedText(s), /a: worktree kept at \/repo\/\.claude\/worktrees\/r1\/a/);
+  s.tickets.a!.keptWorktree = null;
+  assert.doesNotMatch(completeText(s, ''), /worktree kept/);
+});

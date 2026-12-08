@@ -51,6 +51,9 @@ export function reconcile(repo: string, cfg: Config, runId: string): ReconcileRe
     // Still starting: the session may have died before the branch and worktree were made. Resume relaunches the
     // start, which makes them (or adopts them if they exist), so their absence is expected here.
     if (t.step?.kind === 'starting') continue;
+    // Finishing: the merge is already in the integration branch. A crash after cleanup removed the branch and
+    // worktree, and before the state was saved, must not stop the resume.
+    if (t.step?.kind === 'finishing') continue;
     const b = branchName(cfg, runId, ticket);
     const w = worktreePath(repo, cfg, runId, ticket);
     if (!branchExists(repo, b)) problems.push(`${ticket} is ${status} but its branch ${b} is missing`);

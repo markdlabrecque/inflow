@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,8 +30,22 @@ export function sh(cwd: string, ...args: string[]): string {
   return r.stdout.trim();
 }
 
+const made: string[] = [];
+process.on('exit', () => {
+  if (process.env.INFLOW_KEEP_TMP === '1') return;
+  for (const dir of made) {
+    try {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    } catch {
+      // Cleanup never fails a test run.
+    }
+  }
+});
+
 export function tmp(prefix = 'inflow-test-'): string {
-  return realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  made.push(dir);
+  return dir;
 }
 
 export const INFLOW_YAML = `version: 1
