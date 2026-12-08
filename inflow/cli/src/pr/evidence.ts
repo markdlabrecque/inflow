@@ -73,6 +73,9 @@ export function checkMedia(description: string, comments: { body: string }[], ne
   return found.some((m) => (need === 'video' ? m.video : m.image || m.video));
 }
 
+/** Steps the comment always names. Others show only when they have findings. */
+const ALWAYS = ['review', 'test'];
+
 export type Evidence = {
   gates: GateRecord[];
   /** Per step: its rounds, or why they could not be read. */
@@ -81,9 +84,8 @@ export type Evidence = {
   /** The no-mistakes run the rounds belong to, and how it ended. Decisions of other runs never apply to its findings. */
   nmRun?: string | null;
   outcome?: string | null;
-  mergeCommit?: string;
-  /** The gates that passed on the merge commit's tree. */
-  mergeGates?: string[];
+  /** The merge commit and the gates that passed on its tree. */
+  merge?: Merge;
 };
 
 const same = (a: Finding, b: Finding) => a.description === b.description && a.file === b.file;
@@ -95,11 +97,25 @@ const noteOf = (d: PrDecision) => (d.note ? `: ${one(String(d.note))}` : '');
 
 type Ask = { step: string; round: number; finding: Finding; decision?: PrDecision; selected: boolean; source?: string };
 
-/** The decision of this run for a finding: the same round and id, or the same finding in another round. */
+/**
+ * The decision of this run for a finding: the one for the same round and id, or for the same finding in another round.
+ * There the person's counts before the agent's, because that is what lets the finding through, and the latest before older ones.
+ */
 function decisionFor(step: string, round: number, f: Finding, decisions: PrDecision[], nmRun: string | null): PrDecision | undefined {
   if (!nmRun) return undefined;
   const mine = decisions.filter((x) => x.runId === nmRun && x.step === step);
-  return mine.find((x) => x.round === round && x.id === f.id) ?? mine.find((x) => x.description === f.description && x.file === f.file);
+  const alike = mine.filter((x) => x.description === f.description && x.file === f.file).sort((a, b) => Number(a.round) - Number(b.round));
+  return mine.find((x) => x.round === round && x.id === f.id) ?? alike.findLast((x) => x.by === 'person') ?? alike.at(-1);
+}
+
+/** Whether a decision led to a fix: its finding was selected in its own round, or when a later round last raised it. */
+function ledToFix(d: PrDecision, steps: Evidence['steps']): boolean {
+  const rounds = steps.find((s) => s.step === d.step)?.rounds ?? [];
+  const selected = (r: Round, f: Finding) => (r.selected_finding_ids ?? []).includes(f.id);
+  // Ids repeat between rounds, so an id only counts in the decision's own round.
+  const own = rounds.filter((r) => r.round === d.round).some((r) => (r.findings ?? []).some((f) => f.id === d.id && selected(r, f)));
+  const later = rounds.filter((r) => r.round > Number(d.round)).flatMap((r) => (r.findings ?? []).filter((f) => f.description === d.description && f.file === d.file).map((f) => selected(r, f)));
+  return own || later.at(-1) === true;
 }
 
 /** Every ask-user finding of a step once, as its latest round raised it. */
@@ -119,17 +135,15 @@ function askUserFindings(step: string, rounds: Round[], decisions: PrDecision[],
 const howOf = (a: Ask) =>
   a.decision ? `decided by ${who(a.decision)}${noteOf(a.decision)}` : a.selected ? `selected for a fix${a.source ? ` (${a.source})` : ''}` : 'no decision recorded';
 
-/** The part of the comment about the merge. */
-const mergeSection = (e: Evidence) => ['### After the merge', `- Merge commit: \`${e.mergeCommit}\``, `- Gates that passed on the combined code: ${e.mergeGates?.length ? e.mergeGates.join(', ') : 'None'}`];
+type Merge = { mergeCommit: string; mergeGates: string[] };
 
-/** previous is the comment as it stands: when the rounds can not be read after the merge, what it already says is kept. */
-export function renderEvidence(e: Evidence, previous?: string): string {
+const mergeSection = (m: Merge) => ['### After the merge', `- Merge commit: \`${m.mergeCommit}\``, `- Gates that passed on the combined code: ${m.mergeGates.length ? m.mergeGates.join(', ') : 'None'}`];
+
+/** The comment as it stands with the merge added or replaced. Nothing above that changes after the merge. */
+export const addMerge = (previous: string, m: Merge): string => [previous.split('\n### After the merge')[0]!.trimEnd(), '', ...mergeSection(m)].join('\n') + '\n';
+
+export function renderEvidence(e: Evidence): string {
   const unread = e.steps.filter((s) => !s.rounds);
-  if (e.mergeCommit && unread.length && previous?.startsWith(MARKER)) {
-    const head = previous.split('\n### After the merge')[0]!.trimEnd();
-    const note = `- Not updated: ${unread.map((s) => `${s.step} (${s.problem ?? 'unknown'})`).join(', ')} could not be read after the merge, so the findings above are as they were before it.`;
-    return [head, '', ...mergeSection(e), note].join('\n') + '\n';
-  }
   const nmRun = e.nmRun ?? null;
   const lines = [MARKER, '## inflow evidence', '', 'Written by inflow. It is updated, never repeated.', '', '### Gates'];
   const latest = new Map<string, GateRecord>();
@@ -140,6 +154,7 @@ export function renderEvidence(e: Evidence, previous?: string): string {
   lines.push('', '### no-mistakes');
   for (const s of e.steps) {
     if (!s.rounds) lines.push(`- ${s.step}: could not be read (${s.problem ?? 'unknown'})`);
+    else if (!ALWAYS.includes(s.step) && !s.rounds.some((r) => r.findings?.length)) continue;
     else if (!s.rounds.length) lines.push(`- ${s.step}: no rounds`);
     else {
       const all = s.rounds.flatMap((r) => r.findings ?? []);
@@ -153,7 +168,7 @@ export function renderEvidence(e: Evidence, previous?: string): string {
   for (const s of unread) lines.push(`- ${s.step}: its findings could not be read (${s.problem ?? 'unknown'})`);
   // Decisions the rounds do not show, and decisions of earlier no-mistakes runs: listed apart, never matched to a finding.
   const shown = new Set(asks.map((a) => a.decision).filter(Boolean));
-  const extra = e.decisions.filter((d) => d.step !== 'override' && !shown.has(d) && !(d.runId === nmRun && unread.some((s) => s.step === d.step)));
+  const extra = e.decisions.filter((d) => d.step !== 'override' && !shown.has(d));
   if (!asks.length && !extra.length && !unread.length) lines.push('- None');
   for (const a of asks) lines.push(`- ${a.step} round ${a.round}: ${where(a.finding)}${one(a.finding.description)} (${a.finding.severity}): ${howOf(a)}`);
   for (const d of extra) {
@@ -173,17 +188,19 @@ export function renderEvidence(e: Evidence, previous?: string): string {
       exceptions.push(`- ${s.step} round ${f.round}: ${where(f)}${one(f.description)}: left unfixed, ${d ? `${who(d)} decided${noteOf(d)}` : 'no decision recorded'}`);
     }
   }
-  const fixed = (d: PrDecision) =>
-    e.steps.some((s) => (s.rounds ?? []).some((r) => (r.findings ?? []).some((f) => f.action === 'ask-user' && (r.selected_finding_ids ?? []).includes(f.id) && f.description === d.description && f.file === d.file)));
   if (e.outcome === 'passed-with-override') {
-    for (const d of e.decisions.filter((x) => x.runId === nmRun && x.by === 'person' && !listed.has(x) && !fixed(x))) {
+    const mine = e.decisions.filter((x) => x.runId === nmRun && x.by === 'person');
+    const replaced = (d: PrDecision) => mine.some((x) => x.step === d.step && x.description === d.description && x.file === d.file && Number(x.round) > Number(d.round));
+    for (const d of mine.filter((x) => !listed.has(x) && !replaced(x) && !ledToFix(x, e.steps))) {
       exceptions.push(`- ${d.step === 'override' ? '' : `${d.step} round ${d.round}: `}${one(String(d.description ?? 'A step that did not pass was approved'))}: approved by ${who(d)}. Reason: ${d.note ? one(String(d.note)) : 'none given'}`);
     }
+    if (!exceptions.length) exceptions.push('- no-mistakes passed with an override, but no recorded decision says what was approved');
   }
+  for (const s of unread) exceptions.push(`- ${s.step}: could not be read (${s.problem ?? 'unknown'})`);
   if (!exceptions.length) lines.push('- None');
   lines.push(...exceptions);
 
-  if (e.mergeCommit) lines.push('', ...mergeSection(e));
+  if (e.merge) lines.push('', ...mergeSection(e.merge));
   return lines.join('\n') + '\n';
 }
 
@@ -191,42 +208,43 @@ export type EvidenceResult =
   | { status: 'ok'; number: number; commentId: number; created: boolean }
   | { status: 'media_missing'; needed: Visual; url: string; message: string };
 
-export function gatherEvidence(opts: { repo: string; cfg: Config; runId: string; bead: string; mergeCommit?: string }): Evidence {
-  const { repo, cfg, runId, bead, mergeCommit } = opts;
-  const gates = readGateRecords(repo, runId, bead);
+function mergeOf(repo: string, runId: string, bead: string, mergeCommit: string): Merge {
+  const r = gitRaw(repo, ['rev-parse', '--verify', '--quiet', `${mergeCommit}^{tree}`]);
+  const tree = r.code === 0 ? r.stdout.trim() : null;
+  const passed = readGateRecords(repo, runId, bead).filter((g) => g.passed && g.tree === tree);
+  return { mergeCommit, mergeGates: [...new Set(passed.map((g) => g.gate))] };
+}
+
+/** What could not be read is in the steps' problem. When the run itself can't be, no step is: its rounds could be another run's. */
+export function gatherEvidence(opts: { repo: string; cfg: Config; runId: string; bead: string }): Evidence {
+  const { repo, cfg, runId, bead } = opts;
   const worktree = worktreePath(repo, cfg, runId, bead);
   const nm = new NoMistakes(worktree);
-  const steps = ['review', 'test'].map((step) => {
-    if (!existsSync(worktree)) return { step, rounds: null, problem: 'the worktree is gone' };
-    try {
-      return { step, rounds: nm.rounds(step) };
-    } catch (e) {
-      return { step, rounds: null, problem: (e as Error).message };
-    }
-  });
   const rec = readPrRecord(repo, runId, bead);
-  const decisions = savedDecisions(repo, runId, bead) ?? rec.decisions;
-  let nmRun = rec.runId;
-  let outcome: string | null = null;
-  if (existsSync(worktree)) {
+  const known = { gates: readGateRecords(repo, runId, bead), decisions: savedDecisions(repo, runId, bead) ?? rec.decisions };
+  const tryTo = <T>(read: () => T): { value: T } | { problem: string } => {
     try {
-      const run = nm.status().run;
-      if (run && (!nmRun || run.id === nmRun)) {
-        nmRun = run.id;
-        outcome = run.outcome;
-      }
-    } catch {
-      // The run id in pr.json is used; the outcome is not known.
+      return { value: read() };
+    } catch (e) {
+      return { problem: (e as Error).message };
     }
-  }
-  const evidence: Evidence = { gates, steps, decisions, nmRun, outcome };
-  if (mergeCommit) {
-    const tree = gitRaw(repo, ['rev-parse', '--verify', '--quiet', `${mergeCommit}^{tree}`]);
-    const t = tree.code === 0 ? tree.stdout.trim() : null;
-    evidence.mergeCommit = mergeCommit;
-    evidence.mergeGates = [...new Set(gates.filter((g) => g.passed && g.tree === t).map((g) => g.gate))];
-  }
-  return evidence;
+  };
+  const status = tryTo(() => {
+    if (!existsSync(worktree)) throw new Error('the worktree is gone');
+    const { run } = nm.status();
+    if (!run) throw new Error('no-mistakes reports no run for this branch');
+    if (rec.runId && run.id !== rec.runId) throw new Error(`no-mistakes reports run ${run.id}, not ${rec.runId}`);
+    return run;
+  });
+  if ('problem' in status) return { ...known, nmRun: rec.runId, outcome: null, steps: ALWAYS.map((step) => ({ step, rounds: null, problem: status.problem })) };
+  const run = status.value;
+  // Every step that ran, as "pr drive" reads them.
+  const ran = run.steps.filter((s) => s.status !== 'pending' && s.status !== 'skipped').map((s) => s.step);
+  const steps = [...new Set([...ALWAYS, ...ran])].map((step) => {
+    const r = tryTo(() => nm.rounds(step));
+    return 'problem' in r ? { step, rounds: null, problem: r.problem } : { step, rounds: r.value };
+  });
+  return { ...known, nmRun: run.id, outcome: run.outcome, steps };
 }
 
 function visualOf(repo: string, runId: string, bead: string): Visual | null {
@@ -262,12 +280,18 @@ export function publishEvidence(opts: { repo: string; cfg: Config; runId: string
       message: `pull request #${number} has no ${need}. Add ${what} to the pull request's description, or as a comment from someone other than inflow, then retry.`,
     };
   }
-  const evidence = gatherEvidence({ repo, cfg, runId, bead, mergeCommit });
-  // Before the merge the bead escalates rather than say a list is empty when it could not be read.
-  const unread = evidence.steps.find((s) => !s.rounds);
-  if (!mergeCommit && unread) throw new InflowError('no_mistakes_failed', `the ${unread.step} findings could not be read for the evidence comment: ${unread.problem ?? 'unknown'}`);
   const existing = comments.find((c) => c.body.startsWith(MARKER));
-  const body = renderEvidence(evidence, existing?.body);
+  const merge = mergeCommit ? mergeOf(repo, runId, bead, mergeCommit) : undefined;
+  let body: string;
+  if (existing && merge) {
+    body = addMerge(existing.body, merge);
+  } else {
+    const evidence = gatherEvidence({ repo, cfg, runId, bead });
+    // Before the merge the bead escalates rather than say a list is empty when it could not be read.
+    const unread = evidence.steps.find((s) => !s.rounds);
+    if (!merge && unread) throw new InflowError('no_mistakes_failed', `the ${unread.step} findings could not be read for the evidence comment: ${unread.problem ?? 'unknown'}`);
+    body = renderEvidence({ ...evidence, merge });
+  }
   const commentId = host.writeComment(number, body, existing?.id ?? null);
   return { status: 'ok', number, commentId, created: !existing };
 }

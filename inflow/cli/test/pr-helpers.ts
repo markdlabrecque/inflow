@@ -76,7 +76,7 @@ case "$2" in
     else cat "${bin}/before"; fi ;;
   run) if [ -f "${bin}/refuse" ]; then cat "${bin}/refuse" >&2; exit 1; fi; touch "${bin}/live" ;;
   abort) touch "${bin}/live" ;;
-  rounds) if [ -f "${bin}/rounds" ]; then cat "${bin}/rounds"; else echo '{"rounds":null}'; fi ;;
+  rounds) if [ -f "${bin}/rounds-$4" ]; then cat "${bin}/rounds-$4"; elif [ -f "${bin}/rounds" ]; then cat "${bin}/rounds"; else echo '{"rounds":null}'; fi ;;
   sync) [ -f "${bin}/sync" ] || { echo blocked_diverged >&2; exit 1; }; . "${bin}/sync" ;;
   *) echo "unexpected $*" >&2; exit 1 ;;
 esac

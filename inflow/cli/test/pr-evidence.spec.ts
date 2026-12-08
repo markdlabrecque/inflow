@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { checkMedia, MARKER, mediaIn, renderEvidence } from '../src/pr/evidence.ts';
+import { addMerge, checkMedia, MARKER, mediaIn, renderEvidence } from '../src/pr/evidence.ts';
 import { runInflow, sh } from './helpers.ts';
-import { BEAD, PR_URL, RUN, setup } from './pr-helpers.ts';
+import { BEAD, PR_URL, RUN, setup, statusText } from './pr-helpers.ts';
 
 type Setup = Awaited<ReturnType<typeof setup>>;
 const SHA = '1'.repeat(40);
@@ -48,19 +48,20 @@ test('renderEvidence says None where there is nothing, and adds the merge after 
   assert.match(text, /### Findings that needed a decision\n- None/);
   assert.match(text, /### Approved exceptions\n- None/);
   assert.doesNotMatch(text, /After the merge/);
-  const after = renderEvidence({ gates: [], steps: [], decisions: [], mergeCommit: SHA, mergeGates: [] });
+  const after = renderEvidence({ gates: [], steps: [], decisions: [], merge: { mergeCommit: SHA, mergeGates: [] } });
   assert.match(after, new RegExp(`Merge commit: \`${SHA}\``));
   assert.match(after, /combined code: None/);
 });
 
 const round = { round: 1, findings: [{ id: 'f1', action: 'ask-user', severity: 'high', file: 'a.ts', line: 3, description: 'Deletes old rows. Keep them?' }, { id: 'f2', action: 'auto-fix', severity: 'low', description: 'Typo' }] };
 
-const prepare = (s: Setup, extra: { visual?: string; rounds?: object } = {}) => {
+const prepare = (s: Setup, extra: { visual?: string; outcome?: string } = {}) => {
   s.writeRecord({ ...s.record(), number: 7, url: PR_URL, runId: 'nm-1' });
   const bead = JSON.parse(readFileSync(join(s.dir, 'bead.json'), 'utf8'));
   bead.meta = extra.visual ? { visual: extra.visual } : {};
   writeFileSync(join(s.dir, 'bead.json'), JSON.stringify(bead));
-  s.script({ rounds: extra.rounds ?? { rounds: [round] } });
+  s.script({ before: { status: statusText({ outcome: extra.outcome ?? 'checks-passed' }), prs: [] } });
+  writeFileSync(join(s.bin, 'rounds-review'), JSON.stringify({ rounds: [round] }));
   const gate = (g: string, tree: string, passed = true) => ({ gate: g, tree, passed, at: '2026-12-08T00:00:00Z', log: '', exitCode: passed ? 0 : 1 });
   writeFileSync(join(s.dir, 'gates.json'), JSON.stringify([gate('test', 'a'.repeat(40), false), gate('test', 'b'.repeat(40)), gate('lint', 'b'.repeat(40))]));
 };
@@ -80,7 +81,7 @@ test('the comment holds the gates, the findings and who decided them, and a retr
   assert.match(body, /- test: passed \(tree bbbbbbbbbbbb/);
   assert.match(body, /- lint: passed/);
   assert.match(body, /- review: 1 round, 2 findings \(1 auto-fix, 1 ask-user, 0 no-op\)/);
-  assert.match(body, /- test: no rounds|- test: 1 round/);
+  assert.match(body, /- test: no rounds\n\n/); // Other steps without findings are not named.
   assert.match(body, /review round 1: `a.ts:3`: Deletes old rows. Keep them\? \(high\): decided by the person: Keep the rows\./);
   assert.match(body, /### Approved exceptions\n- review round 1: `a.ts:3`: Deletes old rows\. Keep them\?: left unfixed, the person decided: Keep the rows\./);
   assert.doesNotMatch(body, /After the merge/);
@@ -121,9 +122,8 @@ test('with passed-with-override, the person\'s decisions in the run are the exce
   const steps = [{ step: 'test', rounds: [{ round: 1, findings: [ask('test-1', 'Flaky'), ask('test-2', 'Wrong total')], selected_finding_ids: ['test-2'] }] }];
   const decisions = [person('test', 1, 'test-1', 'Flaky', 'Approve it'), person('test', 1, 'test-2', 'Wrong total', 'fix it'), person('test', 1, 'test-1', 'Flaky', 'old run', 'nm-0')];
   const text = renderEvidence({ gates: [], steps, decisions, nmRun: 'nm-1', outcome: 'passed-with-override' });
-  const section = text.split('### Approved exceptions')[1]!;
-  assert.match(section, /test round 1: Flaky: left unfixed, the person decided: Approve it/);
-  assert.doesNotMatch(section, /Wrong total|old run/);
+  assert.match(section(text), /test round 1: Flaky: left unfixed, the person decided: Approve it/);
+  assert.doesNotMatch(section(text), /Wrong total|old run/);
   const gone = renderEvidence({ gates: [], steps: [{ step: 'test', rounds: [] }], decisions: [person('test', 1, 'test-9', 'Slow', 'ok')], nmRun: 'nm-1', outcome: 'passed-with-override' });
   assert.match(gone, /test round 1: Slow: approved by the person\. Reason: ok/);
   const none = renderEvidence({ gates: [], steps: [{ step: 'test', rounds: [] }], decisions, nmRun: 'nm-1', outcome: 'checks-passed' });
@@ -141,13 +141,83 @@ test('a decision from an earlier no-mistakes run is not shown as the decision on
   assert.doesNotMatch(text, /drops the users table[^\n]*Keep the name/);
 });
 
-test('after the merge, rounds that can not be read keep the earlier text', () => {
-  const steps = [{ step: 'review', rounds: [{ round: 1, findings: [ask('review-1', 'Keep it?')] }] }];
-  const before = renderEvidence({ gates: [], steps, decisions: [], nmRun: 'nm-1' });
-  const after = renderEvidence({ gates: [], steps: [{ step: 'review', rounds: null, problem: 'gone' }], decisions: [], mergeCommit: SHA, mergeGates: [] }, before);
-  assert.match(after, /Keep it\?/);
-  assert.match(after, /Not updated: review \(gone\)/);
-  assert.match(after, new RegExp(`Merge commit: \`${SHA}\``));
+const section = (text: string) => text.split('### Approved exceptions\n')[1]!;
+
+test('a finding raised again shows the person\'s latest decision, not the agent\'s or an older one', () => {
+  const rounds = [1, 2, 3, 4].map((n) => ({ round: n, findings: [ask(`review-${n}`, 'Drop rows?')], ...(n < 4 ? { selected_finding_ids: [`review-${n}`] } : {}) }));
+  const agent = { ...person('review', 1, 'review-1', 'Drop rows?', 'fix, keep the rows'), by: 'agent' as const };
+  const decisions = [agent, person('review', 2, 'review-2', 'Drop rows?', 'Not sure yet'), person('review', 3, 'review-3', 'Drop rows?', 'Leave it, dropping is intended')];
+  const text = renderEvidence({ gates: [], steps: [{ step: 'review', rounds }], decisions, nmRun: 'nm-1', outcome: 'checks-passed' });
+  assert.match(text, /review round 4: Drop rows\? \(high\): decided by the person: Leave it/);
+  assert.equal(section(text), '- review round 4: Drop rows?: left unfixed, the person decided: Leave it, dropping is intended\n');
+});
+
+test('a person\'s "Fix it" is no exception whatever the finding\'s action; approving it in a later round is', () => {
+  const auto = (id: string, description: string) => ({ id, action: 'auto-fix' as const, severity: 'high', description });
+  const base = { gates: [], nmRun: 'nm-1', outcome: 'passed-with-override' };
+  const first = { round: 1, findings: [auto('test-1', 'Total is wrong')], selected_finding_ids: ['test-1'] };
+  const fix = person('test', 1, 'test-1', 'Total is wrong', 'Fix it');
+  // Round 2 uses the same id for another finding.
+  const other = renderEvidence({ ...base, steps: [{ step: 'test', rounds: [first, { round: 2, findings: [auto('test-1', 'Flaky')] }] }], decisions: [fix, person('test', 2, 'test-1', 'Flaky', 'Approve')] });
+  assert.equal(section(other), '- test round 2: Flaky: approved by the person. Reason: Approve\n');
+  const again = [first, { round: 2, findings: [auto('test-1', 'Total is wrong')] }];
+  const later = renderEvidence({ ...base, steps: [{ step: 'test', rounds: again }], decisions: [fix, person('test', 2, 'test-1', 'Total is wrong', 'Approve after all')] });
+  assert.equal(section(later), '- test round 2: Total is wrong: approved by the person. Reason: Approve after all\n');
+  // An override never reads as None.
+  assert.match(section(renderEvidence({ ...base, steps: [{ step: 'test', rounds: again }], decisions: [fix] })), /^- no-mistakes passed with an override, but no recorded decision/);
+});
+
+test('addMerge keeps the text and replaces an earlier merge section', () => {
+  const before = renderEvidence({ gates: [], steps: [], decisions: [] });
+  const once = addMerge(before, { mergeCommit: 'abc', mergeGates: [] });
+  assert.ok(once.startsWith(before.trimEnd()));
+  const twice = addMerge(once, { mergeCommit: SHA, mergeGates: ['test'] });
+  assert.equal(twice, `${before}\n### After the merge\n- Merge commit: \`${SHA}\`\n- Gates that passed on the combined code: test\n`);
+});
+
+test('approved exceptions stay after the merge when no-mistakes can no longer be read', async () => {
+  const s = await setup();
+  prepare(s, { outcome: 'passed-with-override' });
+  s.writeRecord({ ...s.record(), decisions: [person('test', 1, 'test', 'The test step stopped', 'Approve, flaky')] });
+  assert.equal(evidence(s).code, 0);
+  const before = comments(s)[0]!.body;
+  assert.match(before, /The test step stopped: approved by the person\. Reason: Approve, flaky/);
+  writeFileSync(join(s.bin, 'before'), statusText(null));
+  writeFileSync(join(s.bin, 'rounds-review'), 'not json');
+  assert.equal(evidence(s, '--merge-commit', SHA).code, 0);
+  assert.ok(comments(s)[0]!.body.startsWith(before.trimEnd()));
+  assert.match(comments(s)[0]!.body, /After the merge/);
+  // With no earlier comment, what is unknown is not called None.
+  writeFileSync(join(s.bin, 'comments.json'), '[]');
+  assert.equal(evidence(s, '--merge-commit', SHA).code, 0);
+  assert.match(section(comments(s)[0]!.body), /^- review: could not be read \(no-mistakes reports no run/);
+  assert.match(comments(s)[0]!.body, /The test step stopped: decided by the person: Approve, flaky/);
+});
+
+test('before the merge, a run that can not be read, is missing or is another one fails the command', async () => {
+  const s = await setup();
+  prepare(s);
+  for (const [status, why] of [[statusText(null), /reports no run/], [statusText({ id: 'nm-9' }), /reports run nm-9, not nm-1/]] as const) {
+    writeFileSync(join(s.bin, 'before'), status);
+    const r = evidence(s);
+    assert.equal(r.code, 1);
+    assert.match(r.json.error.message, why);
+  }
+  rmSync(join(s.bin, 'before'));
+  assert.match(evidence(s).json.error.message, /axi status failed/);
+  assert.equal(existsSync(join(s.bin, 'comments.json')), false);
+});
+
+test('an exception in a step other than review and test is listed', async () => {
+  const s = await setup();
+  prepare(s);
+  writeFileSync(join(s.bin, 'rounds-document'), JSON.stringify({ rounds: [{ round: 1, findings: [ask('document-1', 'README is out of date')] }] }));
+  s.writeRecord({ ...s.record(), decisions: [person('document', 1, 'document-1', 'README is out of date', 'Later')] });
+  assert.equal(evidence(s).code, 0);
+  const body = comments(s)[0]!.body;
+  assert.match(body, /- document: 1 round, 1 finding /);
+  assert.doesNotMatch(body, /- lint: (no|\d+) round/);
+  assert.match(section(body), /- document round 1: README is out of date: left unfixed, the person decided: Later/);
 });
 
 test('"@" in a finding does not mention anyone', () => {
@@ -158,7 +228,7 @@ test('"@" in a finding does not mention anyone', () => {
 test('rounds that can not be read before the merge fail the command', async () => {
   const s = await setup();
   prepare(s);
-  writeFileSync(join(s.bin, 'rounds'), 'not json');
+  writeFileSync(join(s.bin, 'rounds-review'), 'not json');
   const r = evidence(s);
   assert.equal(r.code, 1);
   assert.match(r.json.error.message, /could not be read/);
