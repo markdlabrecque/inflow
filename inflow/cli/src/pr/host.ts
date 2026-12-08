@@ -25,4 +25,6 @@ export interface PullRequestHost {
   branchWarning(branch: string): string | null;
   /** The pull request from branch into base: the open one, else the newest closed or merged one, else null. */
   findPullRequest(branch: string, base: string): PullRequest | null;
+  /** Delete a branch on the host. Harmless when it is already gone. */
+  deleteBranch(branch: string): void;
 }

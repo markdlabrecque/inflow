@@ -87,6 +87,7 @@ esac
     join(bin, 'gh'),
     `#!/bin/sh
 echo "$*" >> "${bin}/gh.log"
+if [ "$1 $4 $5" = "api -X DELETE" ]; then exec git -C "${bare}" update-ref -d "refs/\${6#repos/owner/app/git/refs/}"; fi
 [ "$1 $2" = "pr list" ] || { echo "gh stand-in refuses $*" >&2; exit 1; }
 if [ -f "${bin}/live" ]; then cat "${bin}/prs-$(cat "${bin}/n")"; else cat "${bin}/prs-before"; fi
 `,
