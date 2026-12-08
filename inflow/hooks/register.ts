@@ -1,7 +1,8 @@
 import type { EngineInterface as Engine, Register } from 'claude-code';
 import * as m from './core/machine.ts';
-import { checkBash, checkEdit, type GuardContext } from './core/guard.ts';
+import { checkBashIn, checkEdit, type GuardContext } from './core/guard.ts';
 import { handoffDir, REPORT_TOOL, worktree } from './core/prompt.ts';
+import { isOtherRepo } from './core/other-repo.ts';
 import { repoRoot } from './core/root.ts';
 import { newTicket, type Decision, type RunState } from './core/state.ts';
 import { activeFile, board, loadActive, mkdirs, mutate, pluginEnv, registerAgentTypes, rt, save, statusLine, inflow, inflowError } from './runtime.ts';
@@ -374,12 +375,13 @@ export const register: Register = (on) => {
 
   // Git guardrails, for workflow agents always and for the main conversation while a run is active.
   on('tool.call', { tool: ['Bash', 'Edit', 'Write', 'NotebookEdit'] }, async ($, e, next) => {
-    const ctx = guardContext(e.agentId, await $.session.cwd());
+    const cwd = await $.session.cwd();
+    const ctx = guardContext(e.agentId, cwd);
     if (!ctx) return next(e);
     const input = e as unknown as { tool: string; command?: string; file_path?: string; notebook_path?: string };
     const reason =
       input.tool === 'Bash'
-        ? checkBash(input.command ?? '', ctx)
+        ? await checkBashIn(input.command ?? '', ctx, e.agentId ? null : cwd, (folders) => isOtherRepo($, ctx.integrationRoot, folders))
         : checkEdit(input.file_path ?? input.notebook_path ?? '', ctx);
     return reason ? { deny: reason } : next(e);
   }).catch(($, e, next) => ({ deny: `inflow guardrail failed: ${next.error.message ?? 'unknown error'}` }));

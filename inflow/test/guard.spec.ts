@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { checkBash, checkEdit, gitCalls, normalize, runsBd, shellWrites, type GuardContext } from '../hooks/core/guard.ts';
+import { checkBash, checkBashIn, checkEdit, gitCalls, normalize, otherRepoCall, runsBd, shellWrites, type GuardContext } from '../hooks/core/guard.ts';
 
 const agent: GuardContext = { kind: 'agent', worktree: '/repo/.claude/worktrees/r1/1', integrationRoot: '/repo', cwd: '/repo/.claude/worktrees/r1/1' };
 const main: GuardContext = { kind: 'main', integrationRoot: '/repo', cwd: '/repo' };
@@ -82,7 +82,9 @@ const allowed = (commands: string[]) => {
     for (const ctx of everyone) assert.equal(checkBash(command, ctx), null, `${ctx.kind} in ${ctx.cwd}: ${command}`);
   }
 };
+const everyRefused: string[] = []; // the last test runs these again through checkBashIn
 const refused = (commands: string[]) => {
+  everyRefused.push(...commands);
   for (const command of commands) {
     for (const ctx of [agentInRoot, main]) assert.ok(checkBash(command, ctx), `${ctx.kind}: ${command.slice(0, 200)}`);
   }
@@ -316,4 +318,144 @@ test('no-mistakes: only the pull_request stage answers it, only with fix or appr
   for (const c of ['which no-mistakes', 'grep -r no-mistakes src', 'echo "no-mistakes axi abort"']) assert.equal(checkBash(c, implement), null, c);
   assert.equal(checkBash('no-mistakes axi abort', main), null, 'the person\'s conversation is not limited');
   assert.doesNotMatch(checkBash('git push', implement)!, /pushes nothing/);
+});
+
+// The exception for other repositories. isOther is scripted: it records what it was asked.
+const lookups = (answer: boolean | 'throws') => {
+  const asked: string[][] = [];
+  const isOther = async (folders: string[]) => {
+    asked.push(folders);
+    if (answer === 'throws') throw new Error('no git');
+    return answer;
+  };
+  return { asked, isOther };
+};
+const viaAgent = (command: string, answer: boolean | 'throws' = true) => checkBashIn(command, agent, null, lookups(answer).isOther);
+const viaMain = (command: string, answer: boolean | 'throws' = true) => checkBashIn(command, main, '/elsewhere', lookups(answer).isOther);
+
+test('git checkout, switch and reset work in another repository, after cd or with git -C', async () => {
+  const ok = [
+    'git -C /clone checkout --detach abc123',
+    'git -C /clone switch --detach abc123',
+    'git -C /clone reset --hard abc123',
+    'cd /clone && git checkout --detach abc123',
+    'cd /clone; git checkout --detach abc123',
+    'cd /clone\ngit checkout --detach abc123',
+    'cd "/my clone" && git reset --hard abc',
+    'git -C "/my clone" checkout abc',
+    'cd /clone && git fetch --all --prune && git checkout --detach abc',
+    'git -C /other fetch -q origin && git -C /clone checkout abc',
+    'git -C /clone checkout abc 2>&1 | tail',
+    'git -C /clone checkout abc && echo done',
+    'git -C /clone checkout abc > /tmp/out',
+  ];
+  for (const command of ok) {
+    assert.equal(await viaAgent(command), null, `agent: ${command}`);
+    assert.equal(await viaMain(command), null, `main: ${command}`);
+  }
+  assert.deepEqual(otherRepoCall('cd /a && git fetch -C x && git -C /b -C c checkout y'), null);
+  assert.deepEqual(otherRepoCall('cd /a && git -C /z fetch && git -C /b -C c checkout y 2>&1 | tail'), { folders: ['/a', '/b', 'c'], rest: 'cd /a && git -C /z fetch && true>&1 | tail' });
+});
+
+test('the main conversation may name no folder when its own session folder is in the clone; an agent may not', async () => {
+  const a = lookups(true);
+  assert.ok(await checkBashIn('git checkout --detach abc', agent, null, a.isOther));
+  assert.deepEqual(a.asked, [], 'no lookup without an absolute folder');
+  assert.ok(await checkBashIn('git -C clone checkout abc', agent, null, a.isOther));
+  assert.ok(await checkBashIn('git -C clone checkout abc', { ...main, endedAgent: true }, null, a.isOther));
+  assert.deepEqual(a.asked, []);
+  const m = lookups(true);
+  assert.equal(await checkBashIn('git checkout --detach abc', main, '/clone', m.isOther), null);
+  assert.deepEqual(m.asked, [['/clone']]);
+  assert.equal(await checkBashIn('cd /x && git -C y checkout abc', main, '/clone', m.isOther), null);
+  assert.deepEqual(m.asked.at(-1), ['/clone', '/x', 'y']);
+});
+
+test('the exception is refused when the folder is unclear or the answer is no', async () => {
+  const unclear = [
+    'cd $X && git checkout x',
+    'git -C $X checkout x',
+    'git -C ~/clone checkout x',
+    'cd ~/clone && git checkout x',
+    'git -C "$X" checkout x',
+    'git -C "$(pwd)" checkout x',
+    'git -C `pwd` checkout x',
+    'cd /clone/../repo && git checkout x',
+    'cd clone && git checkout x',
+    'git -c core.worktree=/repo -C /clone checkout x',
+    'git --git-dir=/repo/.git -C /clone checkout x',
+    'git --git-dir /repo/.git checkout x',
+    'git --work-tree=/repo -C /clone checkout x',
+    'git --no-pager -C /clone checkout x',
+    'GIT_DIR=/repo/.git git -C /clone checkout x',
+    'export GIT_DIR=/repo/.git; git -C /clone checkout x',
+    'FOO=1 git -C /clone checkout x',
+    'git config core.worktree /repo; git -C /clone checkout x',
+    'ln -s /repo /clone && git -C /clone checkout x',
+    'echo hi && git -C /clone checkout x',
+    'cd /clone & git checkout x',
+    'cd /clone | git checkout x',
+    'cd /clone || git checkout x',
+    'false && cd /clone; git checkout x',
+    'cd /a && cd /b; git checkout x',
+    '(cd /clone && git checkout x)',
+    'bash -c "cd /clone && git checkout x"',
+    'for d in /clone; do cd $d; git checkout x; done',
+    'cd() { :; }; cd /clone && git checkout x',
+    'cd /clone && git fetch --upload-pack=x && git checkout x',
+    'cd /clone && git fetch ext::sh && git checkout x',
+    'cd /clone && git checkout x && git checkout y',
+    'git -C /clone checkout x; git -C /repo checkout y',
+    'git -C /clone checkout x > /repo/out',
+    'git -C /clone checkout $(echo x)',
+    ' git -C /clone checkout x',
+    'git -C /clone  checkout "a;b$"',
+    'git -C /clone checkout =x',
+    'git -C =git checkout x',
+  ];
+  for (const command of unclear) {
+    assert.ok(await viaAgent(command), `agent: ${command}`);
+    assert.ok(await viaMain(command), `main: ${command}`);
+  }
+  for (const command of ['git -C /clone checkout x && git merge y', 'git -C /clone checkout x; git merge y', 'git -C /clone checkout x | git merge y']) {
+    assert.ok(await viaAgent(command), `agent: ${command}`);
+    assert.ok(await viaMain(command), `main: ${command}`);
+  }
+  assert.ok(await viaAgent('git -C /clone checkout x && git push'));
+  assert.equal(await viaMain('git -C /clone checkout x && git push'), null, 'the main conversation may push');
+  for (const command of ['git -C /clone push', 'git -C /clone merge x', 'git -C /clone rebase x', 'git -C /clone pull', 'git -C /clone worktree add /x', 'git -C /clone branch -D x']) {
+    assert.ok(await viaAgent(command), `agent: ${command}`);
+  }
+  for (const command of ['git -C /clone commit -m x', 'git -C /clone merge x', 'git -C /clone stash', 'git -C /clone restore .']) {
+    assert.ok(await viaMain(command), `main: ${command}`);
+  }
+  for (const answer of [false, 'throws'] as const) {
+    assert.ok(await viaAgent('git -C /clone checkout x', answer));
+    assert.ok(await viaMain('git -C /clone checkout x', answer));
+  }
+});
+
+test('no lookup is made for a command that is allowed anyway', async () => {
+  const l = lookups(true);
+  for (const ctx of [agent, main]) {
+    assert.equal(await checkBashIn('git status && git -C /clone log', ctx, '/elsewhere', l.isOther), null);
+  }
+  assert.equal(await checkBashIn('git -C /clone checkout -- file', agent, null, l.isOther), null);
+  assert.deepEqual(l.asked, []);
+});
+
+test('the refusal says how to run checkout, switch and reset in another repository', () => {
+  for (const sub of ['checkout x', 'switch x', 'reset --hard']) {
+    assert.match(checkBash(`git ${sub}`, agent)!, new RegExp(`git -C /absolute/path ${sub.split(' ')[0]} \\.\\.\\.`));
+    assert.match(checkBash(`git ${sub}`, main)!, new RegExp(`git -C /absolute/path ${sub.split(' ')[0]} \\.\\.\\.`));
+  }
+});
+
+test('every command refused above stays refused through checkBashIn', async () => {
+  assert.ok(everyRefused.length > 50);
+  for (const command of everyRefused) {
+    for (const ctx of [agentInRoot, main]) {
+      assert.ok(await checkBashIn(command, ctx, null, async () => true), `${ctx.kind}: ${command.slice(0, 200)}`);
+    }
+  }
 });
