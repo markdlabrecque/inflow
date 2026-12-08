@@ -7,7 +7,7 @@ import type { Group } from './core/groups.ts';
 import { type Decision, type RunState } from './core/state.ts';
 import { bump, openBoard } from './board-state.ts';
 import { personLines } from './core/summary.ts';
-import { activeFile, beadWrite, board, loadActive, mutate, registerAgentTypes, retryKeptWorktrees, rt, saveFailureReply, saveWithRetry, inflow, inflowError } from './runtime.ts';
+import { activeFile, beadWrite, board, loadActive, mutate, registerAgentTypes, retryKeptWorktrees, rt, saveFailureReply, saveWithRetry, statusLine, inflow, inflowError } from './runtime.ts';
 
 /** Apply a decision from a command or the resolve tool: the one resolver. */
 export async function decide($: Engine, iid: string, d: Decision, source: 'command' | 'main'): Promise<string> {
@@ -140,7 +140,13 @@ export async function resume($: Engine): Promise<string> {
     const failed = await saveWithRetry($, rt.state);
     if (failed) {
       rt.saveNotice = null; // This reply tells it.
-      return `Run ${s.runId} was not resumed: its state could not be saved (${failed}). Fix that, then run /inflow resume again.`;
+      // Typed while the run was running. It can also have completed during the tries: that stays.
+      if (s.status === 'running') {
+        s.status = 'paused';
+        await bump($);
+        $.ui.status(statusLine(s));
+      }
+      return `Run ${s.runId} is ${s.status} and was not resumed: its state could not be saved (${failed}). Fix that, then run /inflow resume again.`;
     }
   }
   const r = await inflow($, s.integration.root, ['git', 'reconcile', '--run-id', s.runId]);

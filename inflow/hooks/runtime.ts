@@ -210,7 +210,9 @@ export async function wake($: Engine, text: string): Promise<void> {
 }
 
 const saveFailureText = (s: RunState, reason: string) =>
-  `Inflow run ${s.runId} is paused: its state could not be saved (${reason}). Work already running keeps going, nothing new starts. Fix the problem, then run /inflow resume.`;
+  s.status === 'complete'
+    ? `Inflow run ${s.runId} is complete, but a later change to its state could not be saved (${reason}).`
+    : `Inflow run ${s.runId} is paused: its state could not be saved (${reason}). Work already running keeps going, nothing new starts. Fix the problem, then run /inflow resume.`;
 
 /**
  * Send the waiting message about a save failure, if there is one. A refused prompt keeps the message for the
@@ -260,6 +262,12 @@ export function mutate<T>($: Engine, fn: (s: RunState, now: number) => T, opts: 
     if (failed) {
       // Nothing was saved, so the launched work is taken back and nothing new starts until /inflow resume.
       m.undoLaunch(s, actions);
+      if (wasComplete) {
+        // The run had already finished, and that was saved: a later failure never reopens it.
+        await bump($);
+        if (!alreadyFailing) $.ui.toast(saveFailureText(s, failed));
+        return value;
+      }
       s.status = 'paused';
       s.completedAt = null;
       await bump($);

@@ -408,8 +408,8 @@ same session `/inflow resume` saves first and says why if that still fails. In a
 save was the one right after a merge with pull requests off: the merge is found on the integration branch and not made
 twice. A bead that has merged is never escalated by a later error; the error becomes a warning and its worktree is kept
 for a later cleanup. If the first save of a new run fails, nothing is started and the repository is not left marked as
-having an active run. Every process the plugin starts has its own working folder, so deleting the session's folder does
-not stop a run.
+having an active run. A save that fails after a run has completed leaves it complete and only shows the reason. Every
+process the plugin starts has its own working folder, so deleting the session's folder does not stop a run.
 
 With pull requests on, the
 pull request step and the merge are relaunched: `pr drive` rejoins the no-mistakes run the bead already has, a merge that

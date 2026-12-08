@@ -90,6 +90,8 @@ type Harness = {
   delays?: Record<string, number>
   /** How many writes of a state.json fail before they work again. */
   failSaves?: number
+  /** Every toast, as JSON. */
+  toasts?: string[]
   /** Writing the active file fails. */
   failActive?: boolean
   /** Calls that cannot be spawned, keyed like inflowCalls. */
@@ -119,7 +121,10 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
   })
   on('turn.complete', (_: unknown, e: any) => ({ text: e.answer }))
   on('ui.status', () => ({ value: undefined }))
-  on('ui.toast', () => ({ value: undefined }))
+  on('ui.toast', (_: unknown, e: any) => {
+    ;(h.toasts ??= []).push(JSON.stringify(e))
+    return { value: undefined }
+  })
   // answers['prompt.submit']: 'hang' never settles, 'fail' rejects, 'drop' answers { drop }.
   on('prompt.submit', async (_: unknown, e: any) => {
     h.prompts.push(e.text)
@@ -1709,4 +1714,77 @@ test('if the active file of a new run cannot be written nothing is started and t
   expect(r.result).toContain('Nothing was started')
   expect(h.inflowCalls).toContain('make finish')
   expect(h.inflowCalls).not.toContain('beads fetch app-1')
+})
+
+test('a save that fails after the run completed leaves it complete', async ($: any, on: any) => {
+  const saved = onlyApp1Left()
+  Object.assign(saved.tickets['app-2'], { ticket: '#2', labelFailures: ['merged'] })
+  const h = await resumed($, on, saved)
+  await report($)
+  await endTurn($)
+  await settle()
+  expect(diskState(h).status).toBe('complete')
+  const prompts = h.prompts.length
+  h.failSaves = 6
+  for (let i = 0; i < 2; i++) {
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't2', agentId: 'unrelated', reason: 'answer' })
+    await settle()
+  }
+  expect(h.failSaves).toBe(0)
+  expect(h.prompts.length).toBe(prompts)
+  expect(h.toasts!.filter((t) => t.includes('could not be saved')).length).toBe(1)
+  expect((await $.command.run({ command: 'inflow', args: 'status' })).text).toContain('complete')
+
+  h.failSaves = 3
+  const labels = (await $.command.run({ command: 'inflow', args: 'sync-labels' })).text
+  expect(labels).toContain('could not be saved')
+  expect(labels).not.toContain('paused')
+  expect((await $.command.run({ command: 'inflow', args: 'resume' })).text).toContain('already complete')
+  expect(h.inflowCalls.filter((c) => c === 'make finish').length).toBe(1)
+  expect((await preview($)).result).not.toContain('Run r1 is')
+})
+
+test('a save that fails in the change that completes the run pauses it, and resume completes it', async ($: any, on: any) => {
+  const h = await resumed($, on, onlyApp1Left())
+  h.delays = { 'git cleanup app-1': 150 }
+  await report($)
+  await endTurn($)
+  for (let i = 0; i < 100 && !h.inflowCalls.includes('git cleanup app-1'); i++) await new Promise<void>((r) => setTimeout(() => r(), 5))
+  expect(h.inflowCalls).toContain('git cleanup app-1')
+  h.failSaves = 3
+  await new Promise<void>((r) => setTimeout(() => r(), 250))
+  await settle()
+  expect(h.failSaves).toBe(0)
+  expect(h.inflowCalls).not.toContain('make finish')
+  expect(h.prompts.length).toBe(1)
+  expect(h.prompts[0]).toContain('is paused')
+  await $.command.run({ command: 'inflow', args: 'resume' })
+  await settle()
+  expect(diskState(h).status).toBe('complete')
+  expect(h.inflowCalls.filter((c) => c === 'make finish').length).toBe(1)
+})
+
+test('a resume typed in a running run whose save fails pauses the run', async ($: any, on: any) => {
+  const h = await resumed($, on)
+  h.failSaves = 3
+  const r = await $.command.run({ command: 'inflow', args: 'resume' })
+  expect(r.text).toContain('is paused and was not resumed')
+  expect(r.text).toContain('could not be saved (')
+  await report($)
+  await endTurn($)
+  await settle()
+  expect(h.inflowCalls).not.toContain('git gate app-1')
+  expect((await $.command.run({ command: 'inflow', args: 'resume' })).text).toContain('Resumed run r1')
+  await settle()
+  expect(diskState(h).tickets['app-1'].status).toBe('merged')
+})
+
+test('a failed save when a session loads a run still shows that the run is paused', async ($: any, on: any) => {
+  const h = engine(on)
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set(statePath, JSON.stringify(savedRun()))
+  h.failSaves = 1
+  await $.session.start(start())
+  expect(h.failSaves).toBe(0)
+  expect(h.toasts!.some((t) => t.includes('run r1 is paused'))).toBe(true)
 })

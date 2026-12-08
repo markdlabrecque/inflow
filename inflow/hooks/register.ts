@@ -292,7 +292,8 @@ export const register: Register = (on) => {
         s.status = 'paused';
         rt.state = s;
         await registerAgentTypes($, s.config).catch(() => undefined);
-        await save($, s);
+        // A failure here must not hide the toast and the board; /inflow resume saves again and gives the reason.
+        await save($, s).catch(() => undefined);
         $.ui.status(statusLine(s));
         $.ui.toast(`inflow: run ${s.runId} is paused. Run /inflow resume to continue.`);
         void openBoard($, { silent: true });
