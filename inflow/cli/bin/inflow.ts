@@ -13,6 +13,7 @@ import { claimBead, closeBead, detachBead, dropBead, fetchBead, finishRun, outsi
 import { withOutsideCheck } from '../src/make/outside.ts';
 import { makePreflight } from '../src/make/preflight.ts';
 import { adoptPushed } from '../src/pr/adopt.ts';
+import { completeBead } from '../src/pr/complete.ts';
 import { driveBead } from '../src/pr/drive.ts';
 import { syncIntegration } from '../src/pr/remote.ts';
 import { mergeTicket } from '../src/merge.ts';
@@ -59,13 +60,15 @@ const USAGE = `inflow: deterministic steps for /inflow:plan and /inflow:make. Ev
 
   inflow git start   --run-id ID --bead ID --integration-branch BRANCH
   inflow git gate    --run-id ID --bead ID --gates test,lint [--reuse]
-  inflow git merge   --run-id ID --bead ID --integration-branch BRANCH
+  inflow git merge   --run-id ID --bead ID --integration-branch BRANCH [--pull-request]
+                                 --pull-request: merge only the commit pr drive reported ready, then push BRANCH
   inflow git cleanup --run-id ID --bead ID --integration-branch BRANCH [--keep-branch] [--force]
   inflow git reconcile --run-id ID
 
   inflow pr drive --run-id ID --bead ID --integration-branch BRANCH [--ci-timeout-ms N]
                                  run no-mistakes on the bead, or rejoin it, until: ready | gate | failed | timed_out
   inflow pr adopt --run-id ID --bead ID [--end-run]    bring the pushed commits into the bead's worktree
+  inflow pr complete --run-id ID --bead ID    after the merge: completed (its branch on GitHub is deleted) | waiting
 
 Every command takes --repo PATH (default: the repository containing the current folder).
 Exit code 0 means the command ran; check "status" for outcomes such as conflict or gate_failed.
@@ -91,6 +94,7 @@ const OPTIONS = {
   title: { type: 'string' },
   'body-file': { type: 'string' },
   'ci-timeout-ms': { type: 'string' },
+  'pull-request': { type: 'boolean' },
   'end-run': { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } as const;
@@ -278,7 +282,14 @@ async function main(argv: string[]): Promise<{ code: number; out: unknown; raw?:
 
     case 'git merge': {
       const cfg = requireConfig(repo);
-      const r = await mergeTicket({ repo, cfg, runId: need(values, 'run-id'), ticket: bead(), integrationBranch: need(values, 'integration-branch') });
+      const r = await mergeTicket({
+        repo,
+        cfg,
+        runId: need(values, 'run-id'),
+        ticket: bead(),
+        integrationBranch: need(values, 'integration-branch'),
+        pullRequest: values['pull-request'] ?? false,
+      });
       return { code: 0, out: { ok: true, ...r } };
     }
 
@@ -318,6 +329,11 @@ async function main(argv: string[]): Promise<{ code: number; out: unknown; raw?:
 
     case 'pr adopt': {
       const r = adoptPushed({ repo, cfg: requireConfig(repo), runId: need(values, 'run-id'), bead: bead(), endRun: values['end-run'] ?? false });
+      return { code: 0, out: { ok: true, ...r } };
+    }
+
+    case 'pr complete': {
+      const r = await completeBead({ repo, cfg: requireConfig(repo), runId: need(values, 'run-id'), bead: bead() });
       return { code: 0, out: { ok: true, ...r } };
     }
 

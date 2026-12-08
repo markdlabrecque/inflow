@@ -94,4 +94,14 @@ export class GitHubPullRequestHost implements PullRequestHost {
       checks: readChecks(p.statusCheckRollup ?? []),
     };
   }
+
+  deleteBranch(branch: string): void {
+    const path = `repos/${this.project}/git/refs/heads/${branch.split('/').map(encodeURIComponent).join('/')}`;
+    try {
+      cliApi('gh', this.host, path, { method: 'DELETE', allow404: true });
+    } catch (e) {
+      // GitHub's answer (422) for a branch that is already gone.
+      if (!/Reference does not exist/i.test((e as Error).message)) throw e;
+    }
+  }
 }

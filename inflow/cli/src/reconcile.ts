@@ -2,13 +2,16 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Config } from './config.ts';
 import { InflowError } from './errors.ts';
-import { branchExists, currentBranch, git, resolveCommit } from './git.ts';
+import { branchExists, currentBranch, git, isAncestor, resolveCommit } from './git.ts';
 import { branchName, runDir, worktreePath } from './paths.ts';
+import { compareIntegration } from './pr/remote.ts';
 
 /** The parts of the mod's state.json that inflow reconcile reads. The mod owns the rest of the file. */
 export type RunState = {
   runId: string;
   integration: { root: string; branch: string; startHead: string; lastMergeHead?: string | null };
+  /** The config at the run's start. */
+  config?: { pullRequests?: { enabled?: boolean } };
   /** The mod writes `status`; `state` is accepted from older files. */
   tickets: Record<string, { status?: string; state?: string; step?: { kind?: string } | null }>;
 };
@@ -35,7 +38,8 @@ export function reconcile(repo: string, cfg: Config, runId: string): ReconcileRe
     problems.push(`the integration branch ${branch} no longer exists`);
   }
   const expected = lastMergeHead ?? startHead;
-  if (head && head !== expected) problems.push(`${branch} is at ${head.slice(0, 12)}, expected ${expected.slice(0, 12)}`);
+  if (head && state.config?.pullRequests?.enabled) problems.push(...pullRequestProblems(repo, branch, head, expected));
+  else if (head && head !== expected) problems.push(`${branch} is at ${head.slice(0, 12)}, expected ${expected.slice(0, 12)}`);
 
   const worktrees = git(repo, ['worktree', 'list', '--porcelain'])
     .split('\n')
@@ -53,6 +57,21 @@ export function reconcile(repo: string, cfg: Config, runId: string): ReconcileRe
     if (!existsSync(w) || !worktrees.some((p) => samePath(p, w))) problems.push(`${ticket} is ${status} but its worktree ${w} is missing`);
   }
   return { consistent: problems.length === 0, problems };
+}
+
+/**
+ * With pull requests the integration branch may be ahead of the saved run: others push to it, and the session can die
+ * between a merge and saving it. The next merge brings it level with origin, which it can't when they diverged.
+ */
+function pullRequestProblems(repo: string, branch: string, head: string, expected: string): string[] {
+  if (!isAncestor(repo, expected, head)) return [`${branch} is at ${head.slice(0, 12)}, which does not contain ${expected.slice(0, 12)}`];
+  try {
+    const c = compareIntegration(repo, branch);
+    return c.state === 'diverged' ? [`${branch} and origin/${branch} have each gained different commits (${c.ahead} local, ${c.behind} remote)`] : [];
+  } catch (e) {
+    if (!(e instanceof InflowError)) throw e;
+    return [`${branch} could not be compared with origin: ${e.message}`];
+  }
 }
 
 function samePath(a: string, b: string): boolean {

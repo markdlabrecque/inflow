@@ -24,7 +24,7 @@ export type AdoptResult = {
 const NET_TIMEOUT_MS = 5 * 60_000;
 
 /** Fetch the bead branch and return its commit on origin, or null when origin lacks it. */
-function fetchPushed(worktree: string, branch: string): string | null {
+export function fetchPushed(worktree: string, branch: string): string | null {
   const ref = `refs/heads/${branch}`;
   const listed = gitNet(worktree, ['ls-remote', '--heads', 'origin', ref], NET_TIMEOUT_MS);
   if (listed.code !== 0) throw new InflowError('fetch_failed', `can't reach origin: ${(listed.stderr || listed.stdout).trim()}`);

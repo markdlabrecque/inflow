@@ -46,6 +46,15 @@ first seen; a call never lasts more than 3 hours.
 stops an active no-mistakes run first and takes back its unpushed commits. Those stay when the pull request is still on
 a commit the worktree had before.
 
+`inflow git merge --pull-request` merges the commit `pr drive` reported ready and pushes the integration branch, never
+by force. Besides `merged` and `gate_failed` it prints `pr_changed` (`reason`, and `files` after a conflict) when the
+pull request has to become ready again. It fails with `unseen_work`, `integration_diverged`, or `push_refused` after
+undoing the local merge. Run it again after a crash: it pushes if needed and returns the merge that is already there.
+
+`inflow pr complete` prints `completed` once the merge is on origin, GitHub shows the pull request as merged and the
+no-mistakes run has ended. It then deletes the bead's branch on GitHub (`branchKept` says why if it could not) and
+`refs/inflow/<run>/<bead>/`. After 60 seconds it prints `waiting` with the `reason` and removes nothing.
+
 ## Data
 
 - `${CLAUDE_PLUGIN_DATA}/bd/1.3.4/bd`: inflow's copy of `bd`; `dolt-root/` holds Dolt's config, so nothing goes to `~`.
