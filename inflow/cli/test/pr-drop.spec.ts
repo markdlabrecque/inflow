@@ -66,17 +66,20 @@ test('drop stops a pr drive that still waits, and so does a second drive', async
   saveState(s);
   const busy = { status: statusText({ head: s.head, pr: '', steps: { review: 'running', test: 'pending', pr: 'pending', ci: 'pending' } }), prs: [] };
   s.script({ after: [busy] });
-  const start = async () => {
+  const start = () => {
     const child = spawn(process.execPath, [INFLOW_BIN, 'pr', 'drive', '--run-id', RUN, '--bead', BEAD, '--integration-branch', 'main'], { cwd: s.repo, stdio: ['ignore', 'pipe', 'inherit'] });
     const result = { out: '' };
     child.stdout.on('data', (d) => (result.out += d));
-    const seen = s.calls().length;
-    while (s.calls().length < seen + 5 && child.exitCode === null) await sleep(20);
-    return { result, closed: once(child, 'close') };
+    return { child, result, closed: once(child, 'close') };
   };
-  const first = await start();
-  const second = await start();
+  const first = start();
+  while (s.calls().length < 5 && first.child.exitCode === null) await sleep(20);
+  const second = start();
   await first.closed;
+  // Each look asks no-mistakes, then gh. After its second look the drive sleeps, so it can't read the scene set below.
+  const looks = () => s.calls('gh').filter((c) => c.startsWith('pr list')).length;
+  const seen = looks();
+  while (looks() < seen + 2 && second.child.exitCode === null) await sleep(20);
   assert.equal(JSON.parse(first.result.out).status, 'stopped');
   s.script({ before: busy, after: [{ status: statusText({ ...CANCELLED, head: s.head }), prs: [] }] });
   assert.deepEqual(drop(s).warnings, []);
