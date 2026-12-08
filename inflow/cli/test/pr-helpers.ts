@@ -76,7 +76,7 @@ case "$2" in
     else cat "${bin}/before"; fi ;;
   run) if [ -f "${bin}/refuse" ]; then cat "${bin}/refuse" >&2; exit 1; fi; touch "${bin}/live" ;;
   abort) touch "${bin}/live" ;;
-  rounds) cat "${bin}/rounds" ;;
+  rounds) if [ -f "${bin}/rounds" ]; then cat "${bin}/rounds"; else echo '{"rounds":null}'; fi ;;
   sync) [ -f "${bin}/sync" ] || { echo blocked_diverged >&2; exit 1; }; . "${bin}/sync" ;;
   *) echo "unexpected $*" >&2; exit 1 ;;
 esac
@@ -88,6 +88,7 @@ esac
     `#!/bin/sh
 echo "$*" >> "${bin}/gh.log"
 if [ "$1 $4 $5" = "api -X DELETE" ]; then exec git -C "${bare}" update-ref -d "refs/\${6#repos/owner/app/git/refs/}"; fi
+if [ "$1 $2" = "pr close" ] && [ ! -f "${bin}/refuse-close" ]; then exit 0; fi
 [ "$1 $2" = "pr list" ] || { echo "gh stand-in refuses $*" >&2; exit 1; }
 if [ -f "${bin}/live" ]; then cat "${bin}/prs-$(cat "${bin}/n")"; else cat "${bin}/prs-before"; fi
 `,
@@ -165,5 +166,5 @@ if [ -f "${bin}/live" ]; then cat "${bin}/prs-$(cat "${bin}/n")"; else cat "${bi
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, 'pr.json'), JSON.stringify(r));
   };
-  return { repo, bare, cfg, worktree, dir, head, script, push, unpushedRun, calls, record, writeRecord, args: { repo, cfg, runId: RUN, bead: BEAD } };
+  return { bin, repo, bare, cfg, worktree, dir, head, script, push, unpushedRun, calls, record, writeRecord, args: { repo, cfg, runId: RUN, bead: BEAD } };
 }

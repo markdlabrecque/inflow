@@ -1,7 +1,7 @@
 // The run's state machine. Every function takes the state, changes it in place and returns nothing
 // or the actions the executor must carry out. No engine calls, no clocks: `now` is passed in.
 import type { Config, Stage } from '../../cli/src/config-types.ts';
-import type { Decision, HistoryEntry, Report, RunState, Ticket } from './state.ts';
+import type { Decision, HistoryEntry, PrFinding, PrState, Report, RunState, Ticket } from './state.ts';
 
 export type Action =
   /** label: add the in-progress label to the bead's ticket (its first bead to start). */
@@ -9,6 +9,8 @@ export type Action =
   /** stage null means the built-in resolve_conflicts stage. model undefined: the agent type's own. */
   | { kind: 'agent'; iid: string; stage: string | null; visit: number; nudge: boolean; model?: string }
   | { kind: 'gates'; iid: string; stage: string; gates: string[] }
+  /** Run no-mistakes, or rejoin it, until the pull request is ready or needs a decision. */
+  | { kind: 'pr'; iid: string; visit: number }
   | { kind: 'merge'; iid: string }
   /** label: the ticket to mark done, when this was its last open bead. */
   | { kind: 'finish'; iid: string; label: string | null }
@@ -25,7 +27,18 @@ export type GatesResult = { status: 'pass'; commit?: string } | { status: 'fail'
 export type MergeResult =
   | { status: 'merged'; commit: string }
   | { status: 'conflict'; files: string[] }
+  | { status: 'pr_changed'; reason: string; files?: string[] }
   | { status: 'gate_failed'; failure: { gate: string | null; reason: string; log: string; failed?: string[] } };
+
+type GateFinding = Omit<PrFinding, 'step' | 'round' | 'runId'>;
+/** What "inflow pr drive" prints. unfixed: ask-user findings approved or declined without a fix. */
+export type PrResult =
+  | { status: 'ready'; number: number; url: string; head: string; unfixed?: PrFinding[] }
+  | { status: 'gate'; step: string | null; round: number | null; findings: GateFinding[]; noMistakesRun: string; url: string | null }
+  | { status: 'failed'; reason: string; url: string | null; unfixed?: PrFinding[] }
+  | { status: 'timed_out'; waitingFor: string; url: string | null }
+  /** Another call for the same bead took over. */
+  | { status: 'stopped' };
 
 type Source = HistoryEntry['source'];
 
@@ -36,6 +49,22 @@ export const IMPLEMENT = 'implement';
 export const LADDER = ['haiku', 'sonnet', 'opus'] as const;
 /** Failed attempts on one model before the next implement attempt steps up. */
 export const FAILS_PER_MODEL = 2;
+
+/** The built-in stage that sends a bead through no-mistakes, and how often a bead may enter it without a person. */
+export const PULL_REQUEST = 'pull_request';
+export const PR_MAX_VISITS = 10;
+
+/** Saved runs from before the setting lack it. */
+export const prEnabled = (cfg: Config): boolean => cfg.pullRequests?.enabled === true;
+/** Whether a stage name means the built-in stage. With the setting off, pull_request can be one of the file's own stages. */
+export const isPrStage = (cfg: Config, stage: string | null): boolean => prEnabled(cfg) && stage === PULL_REQUEST;
+
+/** How the agent that answers findings runs: like the stage the pull request replaces. */
+export function prAgentSettings(cfg: Config): { model: string; effort: string; timeoutMs: number } {
+  const st = cfg.pullRequests.replaces ? cfg.stages[cfg.pullRequests.replaces] : undefined;
+  if (st?.kind === 'agent') return { model: st.model, effort: st.effort, timeoutMs: st.timeoutMs };
+  return { model: 'opus', effort: 'high', timeoutMs: cfg.defaults.stageTimeoutMs };
+}
 
 /**
  * The model an agent stage runs on for this bead. For implement: stages.implement.model when the file
@@ -144,6 +173,7 @@ export function findByAgent(s: RunState, agentId: string): Ticket | null {
 export function allowedOutcomes(cfg: Config, t: Ticket): string[] {
   if (t.step?.kind === 'resolve') return ['done', 'escalate'];
   if (t.step?.kind !== 'agent') return [];
+  if (isPrStage(cfg, t.step.stage)) return ['answered', 'ask_person', 'escalate'];
   const stage = cfg.stages[t.step.stage];
   if (!stage || stage.kind !== 'agent') return [];
   return stage.next ? ['done', 'escalate'] : [...Object.keys(stage.outcomes ?? {}), 'escalate'];
@@ -159,6 +189,9 @@ export function goTo(s: RunState, t: Ticket, target: string, now: number, source
     t.stage = null;
     log(t, now, source, 'blocked', { detail });
     return;
+  }
+  if (prEnabled(cfg) && (target === PULL_REQUEST || target === cfg.pullRequests.replaces || (target === 'merge' && !t.pr?.ready))) {
+    return enterPr(s, t, now, source, detail, force);
   }
   if (target === 'merge') {
     leaveStep(s, t);
@@ -183,6 +216,7 @@ export function goTo(s: RunState, t: Ticket, target: string, now: number, source
   }
   leaveStep(s, t);
   if (target === IMPLEMENT) t.gatesPassed = null;
+  if (t.pr) t.pr.ready = false;
   t.visits[target] = visit;
   t.status = 'active';
   t.stage = target;
@@ -191,6 +225,87 @@ export function goTo(s: RunState, t: Ticket, target: string, now: number, source
       ? { kind: 'agent', stage: target, visit, launched: false, agentId: null, nudged: false, startedAt: null }
       : { kind: 'gates', stage: target, visit, launched: false, startedAt: null };
   log(t, now, source, 'entered stage', { stage: target, detail });
+}
+
+/** Wait for no-mistakes. Coming back after a gate's findings were answered counts as an entry too. */
+function enterPr(s: RunState, t: Ticket, now: number, source: Source, detail: string | undefined, force: boolean) {
+  t.pr ??= { number: null, url: null, ready: false, askUser: [], gate: null, decisions: [] };
+  t.pr.ready = false;
+  const visit = (t.visits[PULL_REQUEST] ?? 0) + 1;
+  if (visit > PR_MAX_VISITS && !force) {
+    t.stage = PULL_REQUEST; // So a retry comes back here.
+    return escalate(s, t, `the pull request is still not merged after ${PR_MAX_VISITS} entries to ${PULL_REQUEST}${detail ? ` (${detail})` : ''}. ${prLink(t.pr, null)}`, now, 'scheduler');
+  }
+  leaveStep(s, t);
+  t.visits[PULL_REQUEST] = visit;
+  t.status = 'active';
+  t.stage = PULL_REQUEST;
+  t.step = { kind: 'pr', visit, launched: false, startedAt: null };
+  log(t, now, source, 'entered stage', { stage: PULL_REQUEST, detail });
+}
+
+const prLink = (pr: PrState, url: string | null) => (url ?? pr.url ? `Pull request: ${url ?? pr.url}` : 'There is no pull request yet');
+
+/** Whether the person decided this finding: here, or when an earlier round of the same run raised the same one. */
+const personDecided = (pr: PrState, f: PrFinding) =>
+  pr.decisions.some(
+    (d) => d.by === 'person' && d.runId === f.runId && d.step === f.step && ((d.round === f.round && d.id === f.id) || (d.description === f.description && d.file === f.file)),
+  );
+
+function recordDecisions(pr: PrState, findings: PrFinding[], by: 'agent' | 'person', note: (f: PrFinding) => string) {
+  for (const f of findings) {
+    const { id, step, round, runId, file, description } = f;
+    pr.decisions = pr.decisions.filter((d) => !(d.runId === runId && d.step === step && d.round === round && d.id === id));
+    pr.decisions.push({ id, step, round, runId, ...(file ? { file } : {}), description, by, note: note(f) });
+  }
+}
+
+/** Whether the text names the id on its own: review-1 is not in "review-12". */
+const names = (text: string, id: string) => new RegExp(`(?<![\\w-])${id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`).test(text);
+
+/** "pr drive" returned. A result for an earlier visit, or after the bead left the stage, changes nothing. */
+export function onPrFinished(s: RunState, iid: string, visit: number, r: PrResult, now: number): void {
+  const t = ticket(s, iid);
+  if (t.step?.kind !== 'pr' || t.step.visit !== visit || r.status === 'stopped') return;
+  const pr = t.pr!;
+  if (r.url) pr.url = r.url;
+  if (r.status === 'gate') {
+    const at = { step: r.step ?? 'unknown', round: r.round ?? 0, runId: r.noMistakesRun };
+    pr.gate = { ...at, findings: r.findings.map((f) => ({ ...f, ...at })) };
+    pr.askUser = r.findings.filter((f) => f.action === 'ask-user').map((f) => f.id);
+    t.step = { kind: 'agent', stage: PULL_REQUEST, visit, launched: false, agentId: null, nudged: false, startedAt: null };
+    log(t, now, 'scheduler', 'no-mistakes needs a decision', { stage: PULL_REQUEST, detail: `${at.step}: ${r.findings.map((f) => f.id).join(', ') || 'no findings'}` });
+    return;
+  }
+  pr.gate = null;
+  pr.askUser = [];
+  if (r.status === 'timed_out') return escalate(s, t, `timed out waiting for ${r.waitingFor}. ${prLink(pr, r.url)}`, now, 'scheduler');
+  const open = (r.unfixed ?? []).filter((f) => !personDecided(pr, f));
+  const accept = 'Retry accepts them as they are. To have them fixed, send the bead to a stage that changes code, with guidance';
+  if (r.status === 'failed') return escalate(s, t, `${r.reason}. ${prLink(pr, r.url)}${open.length ? `. ${accept}` : ''}`, now, 'scheduler', open);
+  pr.number = r.number;
+  if (open.length) {
+    return escalate(s, t, `the pull request is ready, but findings for the person were left unfixed without the person's decision. ${prLink(pr, r.url)}. ${accept}`, now, 'scheduler', open);
+  }
+  pr.ready = true;
+  goTo(s, t, 'merge', now, 'scheduler', `pull request #${r.number} is ready`);
+}
+
+/** The agent that answers findings reported answered or ask_person. */
+function onPrAnswer(s: RunState, t: Ticket, report: Report, now: number) {
+  const pr = t.pr!;
+  const gate = pr.gate!;
+  const askUser = gate.findings.filter((f) => pr.askUser.includes(f.id));
+  if (report.outcome === 'answered') {
+    const mine = askUser.filter((f) => !personDecided(pr, f));
+    recordDecisions(pr, mine, 'agent', (f) => (report.summary.split('\n').find((l) => names(l, f.id)) ?? report.summary).trim().slice(0, 1000));
+    return goTo(s, t, PULL_REQUEST, now, 'agent', 'findings answered');
+  }
+  // A failing test can stop a step with no finding for the person, or with none at all.
+  const named = gate.findings.filter((f) => names(report.summary, f.id));
+  const whole: PrFinding = { id: gate.step, action: 'ask-user', severity: 'high', description: `no-mistakes stopped at its ${gate.step} step without a finding.`, step: gate.step, round: gate.round, runId: gate.runId };
+  const open = [named, askUser, gate.findings, [whole]].find((x) => x.length)!;
+  escalate(s, t, report.summary, now, 'agent', open);
 }
 
 function enterResolve(s: RunState, t: Ticket, now: number, files: string[], force = false) {
@@ -220,11 +335,12 @@ function leaveStep(s: RunState, t: Ticket) {
   t.step = null;
 }
 
-export function escalate(s: RunState, t: Ticket, reason: string, now: number, source: Source): void {
+/** needsPerson: findings only the person may decide. The main conversation must ask before it resolves the bead. */
+export function escalate(s: RunState, t: Ticket, reason: string, now: number, source: Source, needsPerson: PrFinding[] = []): void {
   const stage = t.stage;
   leaveStep(s, t);
   t.status = 'escalated';
-  t.escalation = { reason, stage, at: now };
+  t.escalation = { reason, stage, at: now, ...(needsPerson.length ? { needsPerson } : {}) };
   log(t, now, source, 'escalated', { stage: stage ?? undefined, detail: reason });
 }
 
@@ -266,6 +382,10 @@ export function schedule(s: RunState, now: number): Action[] {
       step.launched = true;
       step.startedAt = now;
       actions.push({ kind: 'gates', iid: t.iid, stage: step.stage, gates: stage?.kind === 'gate' ? stage.gates : [] });
+    } else if (step.kind === 'pr') {
+      step.launched = true;
+      step.startedAt = now;
+      actions.push({ kind: 'pr', iid: t.iid, visit: step.visit });
     } else if (step.kind === 'starting') {
       step.launched = true;
       actions.push({ kind: 'start', iid: t.iid, label: startLabel(s, t) });
@@ -351,6 +471,7 @@ export function onAgentFinished(s: RunState, agentId: string, now: number): void
   log(t, now, 'agent', `reported ${report.outcome}`, { stage: stageName, detail: report.summary.slice(0, 300) });
   if (report.outcome === 'escalate') return escalate(s, t, report.summary, now, 'agent');
   if (step.kind === 'resolve') return goTo(s, t, 'merge', now, 'agent');
+  if (isPrStage(s.config, step.stage)) return onPrAnswer(s, t, report, now);
 
   const stage = s.config.stages[step.stage];
   if (!stage || stage.kind !== 'agent') return escalate(s, t, `stage ${step.stage} is not an agent stage`, now, 'scheduler');
@@ -401,6 +522,11 @@ export function onMergeFinished(s: RunState, iid: string, r: MergeResult, now: n
     log(t, now, 'merge', 'merged', { detail: r.commit });
     return;
   }
+  if (r.status === 'pr_changed' || (r.status === 'conflict' && prEnabled(s.config))) {
+    const why = r.status === 'pr_changed' ? r.reason : `conflicts in ${r.files.join(', ')}`;
+    log(t, now, 'merge', 'pull request changed', { detail: why });
+    return goTo(s, t, PULL_REQUEST, now, 'merge', why);
+  }
   if (r.status === 'conflict') return enterResolve(s, t, now, r.files);
   t.lastFailure = r.failure.log;
   t.gatesPassed = null;
@@ -439,7 +565,7 @@ export function prepareResume(s: RunState): void {
   for (const t of Object.values(s.tickets)) {
     const step = t.step;
     if (!step) continue;
-    if (step.kind === 'starting' || step.kind === 'gates' || step.kind === 'merge' || step.kind === 'finishing' || step.kind === 'dropping') step.launched = false;
+    if (step.kind === 'starting' || step.kind === 'gates' || step.kind === 'pr' || step.kind === 'merge' || step.kind === 'finishing' || step.kind === 'dropping') step.launched = false;
   }
   s.status = 'running';
 }
@@ -478,6 +604,10 @@ export function dependentsOf(s: RunState, iid: string): string[] {
 export function resolve(s: RunState, iid: string, d: Decision, now: number, source: Source): Outcome {
   const t = s.tickets[iid];
   if (!t) return { ok: false, message: `${iid} is not in this run.` };
+  const needsPerson = t.status === 'escalated' ? t.escalation?.needsPerson : undefined;
+  if (needsPerson && source === 'main' && d.kind !== 'ask_user' && !t.escalation!.asked) {
+    return { ok: false, message: `${iid} needs the person's decision on ${needsPerson.map((f) => f.id).join(', ')}. Call resolve with ask_user, ask the person, then resolve it with their answer. Nothing changed.` };
+  }
   if (d.kind === 'drop') return drop(s, iid, { dependents: d.dependents, reason: d.reason ?? 'dropped at escalation' }, now, source);
   if (t.status !== 'escalated' && t.status !== 'blocked') {
     const by = t.resolution ? ` by ${SOURCE_NAMES[t.resolution.by]} (${t.resolution.decision})` : '';
@@ -485,6 +615,7 @@ export function resolve(s: RunState, iid: string, d: Decision, now: number, sour
   }
   if (d.kind === 'ask_user') {
     log(t, now, source, 'asked the person', { detail: d.question });
+    if (needsPerson) t.escalation!.asked = true;
     return { ok: true, message: `${iid} stays escalated until the person decides.` };
   }
   const stage = t.escalation?.stage ?? null;
@@ -500,8 +631,9 @@ export function resolve(s: RunState, iid: string, d: Decision, now: number, sour
   }
   let target: string;
   if (d.kind === 'goto') {
-    if (d.stage !== 'merge' && !s.config.stages[d.stage]) {
-      return { ok: false, message: `"${d.stage}" is not a stage. Stages: ${[...Object.keys(s.config.stages), 'merge'].join(', ')}.` };
+    if (d.stage !== 'merge' && !s.config.stages[d.stage] && !isPrStage(s.config, d.stage)) {
+      const builtIn = prEnabled(s.config) ? [PULL_REQUEST, 'merge'] : ['merge'];
+      return { ok: false, message: `"${d.stage}" is not a stage. Stages: ${[...Object.keys(s.config.stages), ...builtIn].join(', ')}.` };
     }
     target = d.stage;
   } else {
@@ -511,6 +643,10 @@ export function resolve(s: RunState, iid: string, d: Decision, now: number, sour
   record();
   t.escalation = null;
   t.guidance = ('guidance' in d && d.guidance?.trim()) || null;
+  // Sent to another stage, the code changes first, so the finding is still open if it comes back.
+  if (needsPerson && t.pr && [PULL_REQUEST, s.config.pullRequests.replaces, 'merge'].includes(target)) {
+    recordDecisions(t.pr, needsPerson, 'person', () => t.guidance ?? 'retry, with no comment');
+  }
   if (!target) {
     leaveStep(s, t);
     t.status = 'waiting';

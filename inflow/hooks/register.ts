@@ -119,8 +119,12 @@ function guardContext(agentId: string | undefined, cwd: string): GuardContext | 
   const s = rt.state;
   if (!s || s.status === 'complete') return null;
   const t = agentId ? m.findByAgent(s, agentId) : null;
-  if (t) return { kind: 'agent', worktree: worktree(s, t.iid), integrationRoot: s.integration.root, cwd: worktree(s, t.iid) };
-  return { kind: 'main', integrationRoot: s.integration.root, cwd };
+  const pullRequests = m.prEnabled(s.config);
+  if (t) {
+    const stage = t.step?.kind === 'agent' ? t.step.stage : 'resolve_conflicts';
+    return { kind: 'agent', worktree: worktree(s, t.iid), integrationRoot: s.integration.root, cwd: worktree(s, t.iid), stage, pullRequests };
+  }
+  return { kind: 'main', integrationRoot: s.integration.root, cwd, endedAgent: pullRequests && !!agentId && s.abandonedAgents.includes(agentId) };
 }
 
 async function handle($: Engine, sub: string, rest: string[]): Promise<string> {

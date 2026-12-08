@@ -1,7 +1,7 @@
 // pr.json in the bead's run folder: the bead's pull request and the commits no-mistakes has seen.
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { beadDir } from '../paths.ts';
+import { beadDir, runDir } from '../paths.ts';
 
 /** A decision on a gate's findings. Only by: 'person', for the same no-mistakes run, lets passed-with-override through. */
 export type PrDecision = { by: 'person' | 'agent'; runId: string; step?: string; at?: string; [key: string]: unknown };
@@ -49,6 +49,15 @@ const prFile = (repo: string, runId: string, bead: string) => join(beadDir(repo,
 export function readPrRecord(repo: string, runId: string, bead: string): PrRecord {
   const file = prFile(repo, runId, bead);
   return { ...structuredClone(EMPTY), ...(existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as Partial<PrRecord>) : {}) };
+}
+
+/** The decisions in the run's state.json, which the mod owns. Null when it has none for this bead. */
+export function savedDecisions(repo: string, runId: string, bead: string): PrDecision[] | null {
+  const file = join(runDir(repo, runId), 'state.json');
+  if (!existsSync(file)) return null;
+  const state = JSON.parse(readFileSync(file, 'utf8')) as { tickets?: Record<string, { pr?: { decisions?: PrDecision[] } | null }> };
+  const decisions = state.tickets?.[bead]?.pr?.decisions;
+  return decisions?.length ? decisions : null;
 }
 
 /** Change some fields. Heads in `known` are added to knownHeads. The file is replaced in one step. */

@@ -4,7 +4,7 @@ import type { EngineInterface as Engine, Timer } from 'claude-code';
 import type { Config } from '../cli/src/config-types.ts';
 import * as m from './core/machine.ts';
 import { bump, closeBoard } from './board-state.ts';
-import { blockReason, completeText, escalationText, haltedText } from './core/summary.ts';
+import { blockReason, completeText, escalationText, haltedText, personLines } from './core/summary.ts';
 import { agentPrompt, agentTypeName, AGENT_SYSTEM_PROMPT, handoffDir, runDir, worktree } from './core/prompt.ts';
 import type { Group } from './core/groups.ts';
 import type { RunState, Ticket, TicketStatus } from './core/state.ts';
@@ -110,6 +110,7 @@ export async function registerAgentTypes($: Engine, cfg: Config) {
   const report = rt.reportTool ?? 'mcp__inflow__report';
   const specs: { stage: string | null; model: string; effort: string; tools: string[] | null }[] = [
     ...Object.values(cfg.stages).flatMap((st) => (st.kind === 'agent' ? [{ stage: st.name, model: st.model, effort: st.effort, tools: st.tools }] : [])),
+    ...(m.prEnabled(cfg) ? [{ stage: m.PULL_REQUEST, ...m.prAgentSettings(cfg), tools: ['Read', 'Grep', 'Glob', 'Bash'] }] : []),
     { stage: null, model: cfg.resolveConflicts.model, effort: cfg.resolveConflicts.effort, tools: null },
   ];
   for (const spec of specs) {
@@ -155,6 +156,7 @@ export function board(s: RunState): string {
     else if (t.stage) where = `${t.status} in ${t.stage}${t.visits[t.stage] ? ` (visit ${t.visits[t.stage]})` : ''}`;
     else where = t.status;
     lines.push(`- ${t.ref} ${t.title}: ${where}`);
+    for (const l of personLines(t)) lines.push(`  ${l}`);
     if (t.model) {
       const ups = t.model.stepUps.map((u) => `${u.from} to ${u.to}`).join(', ');
       lines.push(`  implement model: ${t.model.current}${ups ? ` (stepped up ${ups})` : ''}`);
@@ -238,7 +240,7 @@ async function finishRun($: Engine, s: RunState) {
   // Last try before the message. This runs inside the state queue, so it saves directly instead of calling mutate.
   // It waits only for cleanup calls already running (they never need the queue), then makes its own pass.
   try {
-    const pass = await cleanupPass($, s);
+    const pass = await cleanupPass($, s, { wait: true });
     if (applyPass(s, pass)) await save($, s);
   } catch {
     // Never holds up the run.
@@ -254,17 +256,28 @@ function kept(s: RunState, iid: string, r: InflowOut, keepBranch: boolean): NonN
   return { path: worktree(s, iid), reason: inflowError(r), keepBranch };
 }
 
-type CleanupPass = { runId: string; cleared: string[]; failed: Record<string, string> };
+type CleanupPass = { runId: string; cleared: string[]; failed: Record<string, string>; warnings: Record<string, string> };
+/** wait: give GitHub and no-mistakes up to a minute per bead to show the pull request as merged. */
+type CleanupOptions = { only?: string; except?: string; wait?: boolean };
 
 /**
- * Try every kept worktree again with "inflow git cleanup" (never --force). Only CLI calls: it never touches
+ * Try every kept worktree again with "inflow git cleanup" (never --force). A merged bead with a pull request must be
+ * completed first ("inflow pr complete"). Only CLI calls: it never touches
  * the state queue, and passes run one at a time, so a caller inside the queue can wait for it safely.
  */
-function cleanupPass($: Engine, s: RunState, except?: string): Promise<CleanupPass> {
+function cleanupPass($: Engine, s: RunState, opts: CleanupOptions = {}): Promise<CleanupPass> {
   const run = async (): Promise<CleanupPass> => {
-    const pass: CleanupPass = { runId: s.runId, cleared: [], failed: {} };
-    const todo = Object.values(s.tickets).filter((t) => t.keptWorktree && t.iid !== except);
+    const pass: CleanupPass = { runId: s.runId, cleared: [], failed: {}, warnings: {} };
+    const todo = Object.values(s.tickets).filter((t) => t.keptWorktree && t.iid !== opts.except && (!opts.only || t.iid === opts.only));
     for (const t of todo) {
+      if (t.pr && t.status === 'merged') {
+        const done = await inflow($, s.integration.root, ['pr', 'complete', '--run-id', s.runId, '--bead', t.iid, ...(opts.wait ? [] : ['--no-wait'])]);
+        if (done.code !== 0 || done.out?.status !== 'completed') {
+          pass.failed[t.iid] = done.code !== 0 ? inflowError(done) : String(done.out?.reason ?? 'its pull request is not completed');
+          continue;
+        }
+        if (done.out.branchKept) pass.warnings[t.iid] = `its branch was kept on GitHub: ${done.out.branchKept}`;
+      }
       const args = ['git', 'cleanup', '--run-id', s.runId, '--bead', t.iid, '--integration-branch', s.integration.branch, ...(t.keptWorktree!.keepBranch ? ['--keep-branch'] : [])];
       const r = await inflow($, s.integration.root, args);
       if (r.code === 0) pass.cleared.push(t.iid);
@@ -295,6 +308,13 @@ function applyPass(st: RunState, pass: CleanupPass): boolean {
       changed = true;
     }
   }
+  for (const [iid, warning] of Object.entries(pass.warnings)) {
+    const t = st.tickets[iid];
+    if (t && !t.warnings.includes(warning)) {
+      t.warnings.push(warning);
+      changed = true;
+    }
+  }
   return changed;
 }
 
@@ -302,11 +322,11 @@ function applyPass(st: RunState, pass: CleanupPass): boolean {
  * Try every kept worktree again and record the result through mutate. Never fails and never holds up the run.
  * Not for callers inside the state queue (finishRun does its own pass).
  */
-export async function retryKeptWorktrees($: Engine, opts: { except?: string } = {}): Promise<void> {
+export async function retryKeptWorktrees($: Engine, opts: CleanupOptions = {}): Promise<void> {
   try {
     const s = rt.state;
     if (!s) return;
-    const pass = await cleanupPass($, s, opts.except);
+    const pass = await cleanupPass($, s, opts);
     if (!pass.cleared.length && !Object.keys(pass.failed).length) return;
     await mutate($, (st) => {
       applyPass(st, pass);
@@ -405,6 +425,14 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
         const t = s.tickets[a.iid]!;
         const type = rt.agentTypes[agentTypeName(a.stage)];
         if (!type) throw new Error(`no agent type is registered for ${a.stage ?? 'resolve_conflicts'}`);
+        const isPr = m.isPrStage(s.config, a.stage);
+        if (t.pr && !isPr && !a.nudge) {
+          // The agent may change code, so it starts from no-mistakes' commits, with no run working beside it.
+          const step = t.step;
+          const adopted = await inflow($, root, ['pr', 'adopt', ...run, '--end-run']);
+          if (t.step !== step) return; // Stopped or dropped meanwhile.
+          if (adopted.code !== 0) throw new Error(`no-mistakes' commits could not be brought into the worktree: ${inflowError(adopted)}`);
+        }
         let handoffFiles: string[] = [];
         try {
           handoffFiles = (await $.fs.list(handoffDir(s, a.iid))).map((f: { name: string }) => `${handoffDir(s, a.iid)}/${f.name}`).sort();
@@ -428,7 +456,7 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
         });
         if (spawned.deny || !spawned.agentId) throw new Error(`the agent was not started: ${spawned.deny ?? 'no agent id'}`);
         const agentId = spawned.agentId;
-        const timeoutMs = a.stage === null ? s.config.resolveConflicts.timeoutMs : s.config.stages[a.stage]!.timeoutMs;
+        const timeoutMs = a.stage === null ? s.config.resolveConflicts.timeoutMs : isPr ? m.prAgentSettings(s.config).timeoutMs : s.config.stages[a.stage]!.timeoutMs;
         rt.timers[agentId] = $.clock.after(timeoutMs, () => {
           delete rt.timers[agentId];
           void mutate($, (st, now) => m.onTimeout(st, a.iid, agentId, now));
@@ -448,10 +476,20 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
         return;
       }
 
+      case 'pr': {
+        const r = await inflow($, root, ['pr', 'drive', ...run, '--integration-branch', s.integration.branch, '--ci-timeout-ms', String(s.config.pullRequests.ciTimeoutMs)]);
+        if (r.code !== 0) throw new Error(`the pull request step failed: ${inflowError(r)}`);
+        await mutate($, (st, now) => m.onPrFinished(st, a.iid, a.visit, r.out as m.PrResult, now));
+        return;
+      }
+
       case 'merge': {
-        const r = await inflow($, root, ['git', 'merge', ...run, '--integration-branch', s.integration.branch]);
+        const r = await inflow($, root, ['git', 'merge', ...run, '--integration-branch', s.integration.branch, ...(m.prEnabled(s.config) ? ['--pull-request'] : [])]);
         if (r.code !== 0) throw new Error(`merging failed: ${inflowError(r)}`);
-        await mutate($, (st, now) => m.onMergeFinished(st, a.iid, r.out as m.MergeResult, now));
+        await mutate($, (st, now) => {
+          if (Array.isArray(r.out.warnings)) st.tickets[a.iid]!.warnings.push(...r.out.warnings.map(String));
+          m.onMergeFinished(st, a.iid, r.out as m.MergeResult, now);
+        });
         return;
       }
 
@@ -465,6 +503,19 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
           const label = await inflow($, root, ['tracker', 'label', '--ticket', a.label, '--event', 'merged']);
           doneFailed = label.code !== 0;
           if (doneFailed) warnings.push(`done label not written on ${a.label}: ${inflowError(label)}`);
+        }
+        if (s.tickets[a.iid]!.pr) {
+          // The merge is pushed, so beads that wait for this one start now. The worktree stays until the pull
+          // request is completed; when this ends the run, finishRun makes the same try.
+          await mutate($, (st, now) => {
+            if (doneFailed) (st.tickets[a.iid]!.labelFailures ??= []).push('merged');
+            st.tickets[a.iid]!.keptWorktree = { path: worktree(st, a.iid), reason: 'waiting for its pull request to show as merged', keepBranch: false };
+            m.onFinished(st, a.iid, warnings, now);
+          });
+          if (s.status === 'complete') return;
+          await retryKeptWorktrees($, { only: a.iid, wait: true });
+          await retryKeptWorktrees($, { except: a.iid });
+          return;
         }
         const clean = await inflow($, root, ['git', 'cleanup', ...run, '--integration-branch', s.integration.branch]);
         await mutate($, (st, now) => {
@@ -495,6 +546,11 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
             failedDrop = true;
           }
         }
+        if (t.pr) {
+          const dropped = await inflow($, root, ['pr', 'drop', ...run, '--reason', reason]);
+          if (dropped.code !== 0) warnings.push(`its no-mistakes run and pull request were not stopped: ${inflowError(dropped)}`);
+          else if (Array.isArray(dropped.out.warnings)) warnings.push(...dropped.out.warnings);
+        }
         let keptNow: Ticket['keptWorktree'] = null;
         if (await $.fs.exists(worktree(s, a.iid))) {
           // No --force: a worktree with uncommitted changes stays, so nothing is lost.
@@ -512,6 +568,7 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
   } catch (e) {
     const message = (e as Error).message;
     if (a.kind === 'drop') await mutate($, (st, now) => m.onDropped(st, a.iid, [message], now));
+    else if (a.kind === 'pr') await mutate($, (st, now) => m.onPrFinished(st, a.iid, a.visit, { status: 'failed', reason: message, url: null }, now));
     else await mutate($, (st, now) => m.onStepError(st, a.iid, message, now));
   }
 }

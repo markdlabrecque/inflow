@@ -10,13 +10,15 @@ import type { Bead } from '../plan/model.ts';
 import { adoptPushed } from './adopt.ts';
 import type { PullRequest } from './host.ts';
 import { makePullRequestHost } from './index.ts';
-import { gateStep, isActive, NoMistakes, type Finding, type NoMistakesRun } from './no-mistakes.ts';
-import { readPrRecord, updatePrRecord, type PrRecord } from './record.ts';
+import { gateStep, isActive, NoMistakes, unfixedAskUser, type Finding, type NoMistakesRun, type OpenFinding } from './no-mistakes.ts';
+import { readPrRecord, savedDecisions, updatePrRecord, type PrRecord } from './record.ts';
 
 export type DriveResult =
-  | { status: 'ready'; number: number; url: string; head: string }
+  /** unfixed: ask-user findings approved or declined without a fix, by anyone. Absent when there are none. */
+  | { status: 'ready'; number: number; url: string; head: string; unfixed?: OpenFinding[] }
   | { status: 'gate'; step: string | null; round: number | null; findings: Finding[]; noMistakesRun: string; url: string | null }
-  | { status: 'failed'; reason: string; url: string | null }
+  /** unfixed: what a person has to decide before an override counts. */
+  | { status: 'failed'; reason: string; url: string | null; unfixed?: OpenFinding[] }
   | { status: 'timed_out'; waitingFor: string; url: string | null };
 
 export type DriveOptions = {
@@ -75,7 +77,7 @@ type Verdict =
   | { kind: 'wait'; waitingFor: string }
   /** The pull request conflicts and no run is left to fix it. */
   | { kind: 'stale_conflict' }
-  | { kind: 'failed'; reason: string };
+  | { kind: 'failed'; reason: string; override?: true };
 
 const checksIn = (pr: PullRequest, state: 'fail' | 'pending') => pr.checks.filter((c) => c.state === state).map((c) => c.name);
 
@@ -89,7 +91,7 @@ export function judge(run: NoMistakesRun, pr: PullRequest | null, rec: PrRecord)
   const active = isActive(run);
   const conflict = pr?.mergeable === 'conflict';
   if (!goodOutcome(run, rec)) {
-    if (run.outcome === 'passed-with-override') return { kind: 'failed', reason: 'no-mistakes passed with an override that no person decided' };
+    if (run.outcome === 'passed-with-override') return { kind: 'failed', reason: 'no-mistakes passed with an override that no person decided', override: true };
     if (run.outcome === 'passed-with-skips') return { kind: 'failed', reason: 'no-mistakes passed but skipped steps' };
     if (!active) {
       const failed = run.steps.filter((s) => s.status === 'failed').map((s) => s.step);
@@ -132,6 +134,15 @@ export async function driveBead(opts: DriveOptions): Promise<DriveResult> {
   const host = makePullRequestHost(repo, cfg);
   const nm = new NoMistakes(worktree);
   const update = (change: Parameters<typeof updatePrRecord>[3], known: Parameters<typeof updatePrRecord>[4] = []) => updatePrRecord(repo, runId, bead, change, known);
+
+  const decisions = savedDecisions(repo, runId, bead);
+  if (decisions) update({ decisions });
+
+  /** Ask-user findings of every step that ran, approved or declined without a fix. */
+  const unfixedIn = (run: NoMistakesRun): OpenFinding[] =>
+    run.steps
+      .filter((s) => s.status !== 'pending' && s.status !== 'skipped')
+      .flatMap(({ step }) => unfixedAskUser(nm.rounds(step)).map((f) => ({ ...f, step, runId: run.id })));
 
   const look = () => {
     const { run } = nm.status();
@@ -238,10 +249,17 @@ export async function driveBead(opts: DriveOptions): Promise<DriveResult> {
           const ciDone = pr !== null && goodOutcome(run, rec) && sameCommit(pr.headSha, run.head) && pr.checks.every((c) => c.state === 'pass') && v.kind !== 'settling';
           if (ciDone) update({ ciPassedHead: pr.headSha });
           if (ready) {
+            const unfixed = unfixedIn(run);
             update({ readyHead: pr!.headSha });
-            step = { status: 'ready', number: pr!.number, url: pr!.url, head: pr!.headSha };
+            step = { status: 'ready', number: pr!.number, url: pr!.url, head: pr!.headSha, ...(unfixed.length ? { unfixed } : {}) };
           } else if (v.kind === 'failed') {
             step = { status: 'failed', reason: v.reason, url };
+            if (v.override) {
+              const unfixed = unfixedIn(run);
+              // Such as a failing test that was approved.
+              const override: OpenFinding = { id: 'override', action: 'ask-user', severity: 'high', description: 'A step that did not pass was approved. "no-mistakes axi status" shows which.', step: 'override', round: 0, runId: run.id };
+              step.unfixed = unfixed.length ? unfixed : [override];
+            }
           } else if (v.kind === 'stale_conflict') {
             restart = true;
           } else if (v.kind !== 'settling' && run.steps.some((s) => s.step === 'pr' && s.status === 'completed')) {
