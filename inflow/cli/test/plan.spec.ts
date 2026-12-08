@@ -9,7 +9,7 @@ import { planHash, renderPlan, toBead, type Plan } from '../src/plan/model.ts';
 import { bdPath } from '../src/bd/install.ts';
 import { BD_VERSION } from '../src/bd/pins.ts';
 import { createTicket, droppedLines, readTickets, updateTicket } from '../src/plan/tickets.ts';
-import { checkShape, checkTickets, dryRunPlan, lockedEdgeProblems, planClash, writePlan, type PlanFile } from '../src/plan/write.ts';
+import { checkShape, checkTickets, dryRunPlan, lockedEdgeProblems, metaFor, planClash, writePlan, type PlanFile } from '../src/plan/write.ts';
 import { FakeTracker } from '../src/tracker/fake.ts';
 import { fakeTracker, makeRepo, tmp } from './helpers.ts';
 
@@ -330,7 +330,7 @@ test('visual: screenshot and video are accepted, anything else is a problem', ()
   const ok = checkShape({ title: 't', beads: [bead('a', { visual: 'screenshot' }), bead('b', { visual: 'video' }), bead('c')] });
   assert.deepEqual(ok, []);
   const bad = checkShape({ title: 't', beads: [bead('a', { visual: 'gif' })] }).join('\n');
-  assert.match(bad, /\(a\)|a: visual must be screenshot or video, not "gif"/);
+  assert.match(bad, /\(a\): visual must be screenshot or video, not "gif"/);
   assert.match(checkShape({ title: 't', beads: [bead('a', { visual: null as any })] }).join('\n'), /visual must be/);
 });
 
@@ -338,6 +338,26 @@ test('visual: a dry run reports an invalid value', () => {
   const { repo, tracker } = setup();
   const r = dryRunPlan(repo, { title: 't', beads: [bead('a', { visual: 'photo' })] }, { tracker });
   assert.match(r.problems.join('\n'), /visual must be screenshot or video, not "photo"/);
+});
+
+test('visual: a dry run shows it on the right beads', () => {
+  const { repo, tracker } = setup();
+  const r = dryRunPlan(repo, { title: 't', beads: [bead('a', { visual: 'screenshot' }), bead('b', { visual: 'video' }), bead('c')] }, { tracker });
+  assert.deepEqual(r.problems, []);
+  const sections = r.text.split(/(?=Bead [abc]\b)/).filter((x) => /^Bead [abc]\b/.test(x));
+  assert.equal(sections.length, 3);
+  assert.match(sections[0]!, /visual: needs a screenshot/);
+  assert.match(sections[1]!, /visual: needs a video/);
+  assert.doesNotMatch(sections[2]!, /visual/);
+  assert.equal((r.text.match(/visual:/g) ?? []).length, 2);
+});
+
+test('visual: metadata written for a bead reads back through toBead', () => {
+  const meta = (b: ReturnType<typeof bead>) => JSON.parse(JSON.stringify(metaFor(b as any, null, 0)));
+  const read = (m: unknown) => toBead({ id: 'x', title: 't', status: 'open', labels: ['inflow'], metadata: m } as any).meta;
+  assert.equal(read(meta(bead('a', { visual: 'video' }))).visual, 'video');
+  assert.equal('visual' in meta(bead('a')).inflow, false);
+  assert.equal('visual' in read(meta(bead('a'))), false);
 });
 
 const visualPlan = (visual?: string): Plan => ({

@@ -122,7 +122,6 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
          "files": ["src/blocks/registry.ts"],
          "model": "sonnet",
          "model_reason": "Touches the registry and its tests; normal work.",
-         "visual": "screenshot",
          "ticket": "#12",
          "deps": []
        },
@@ -133,6 +132,15 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
          "model": "haiku", "model_reason": "Mechanical mapping; the import tests cover it.",
          "ticket": "#15",
          "deps": [{ "key": "register-blocks", "type": "blocks", "reason": "Rows reference block types that must be registered first." }]
+       },
+       {
+         "key": "style-hero",
+         "title": "Style the hero block",
+         "scope": "...", "acceptance": "...", "plan": "...", "files": ["src/blocks/hero.css"],
+         "model": "sonnet", "model_reason": "Normal styling work.",
+         "visual": "screenshot",
+         "ticket": "#12",
+         "deps": [{ "key": "register-blocks", "type": "blocks", "reason": "The hero block must exist before it is styled." }]
        }
      ]
    }

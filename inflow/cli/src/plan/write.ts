@@ -252,7 +252,7 @@ function notesFor(b: PlanBeadInput): string {
   return lines.join('\n');
 }
 
-function metaFor(b: PlanBeadInput, ticketKey: string | null, order: number): { inflow: BeadMeta } {
+export function metaFor(b: PlanBeadInput, ticketKey: string | null, order: number): { inflow: BeadMeta } {
   return {
     inflow: {
       key: b.key,
