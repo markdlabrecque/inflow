@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { renderPlan, toBead, type Plan } from '../src/plan/model.ts';
+import { planHash, renderPlan, toBead, type Plan } from '../src/plan/model.ts';
 import { bdPath } from '../src/bd/install.ts';
 import { BD_VERSION } from '../src/bd/pins.ts';
 import { createTicket, droppedLines, readTickets, updateTicket } from '../src/plan/tickets.ts';
@@ -324,4 +324,43 @@ test('a started or finished bead may not depend on a bead new in this write', ()
   assert.match(p[1]!, /b -> n/);
   assert.deepEqual(lockedEdgeProblems(file(bead('a', { deps: [dep('b')] }), bead('b'), bead('c', { deps: [dep('n')] }), bead('n', { deps: [dep('a')] })), existing), []);
   assert.deepEqual(lockedEdgeProblems({ title: 't', beads: [null, { key: 'a' }] } as any, existing), []);
+});
+
+test('visual: screenshot and video are accepted, anything else is a problem', () => {
+  const ok = checkShape({ title: 't', beads: [bead('a', { visual: 'screenshot' }), bead('b', { visual: 'video' }), bead('c')] });
+  assert.deepEqual(ok, []);
+  const bad = checkShape({ title: 't', beads: [bead('a', { visual: 'gif' })] }).join('\n');
+  assert.match(bad, /\(a\)|a: visual must be screenshot or video, not "gif"/);
+  assert.match(checkShape({ title: 't', beads: [bead('a', { visual: null as any })] }).join('\n'), /visual must be/);
+});
+
+test('visual: a dry run reports an invalid value', () => {
+  const { repo, tracker } = setup();
+  const r = dryRunPlan(repo, { title: 't', beads: [bead('a', { visual: 'photo' })] }, { tracker });
+  assert.match(r.problems.join('\n'), /visual must be screenshot or video, not "photo"/);
+});
+
+const visualPlan = (visual?: string): Plan => ({
+  epic: { id: 'e', title: 'P', summary: '', status: 'open', approved: false, approvedHash: null, meta: {} },
+  beads: [
+    toBead({
+      id: 'x-1', title: 'T', status: 'open', description: 's', acceptance_criteria: 'a', design: 'p', external_ref: '', labels: [],
+      metadata: { inflow: { key: 'a', model: 'sonnet', model_reason: 'r', files: ['f.ts'], deps: [], ticket: null, order: 0, ...(visual ? { visual } : {}) } },
+    }),
+  ],
+});
+
+test('visual: read from metadata only when valid, shown in the plan text', () => {
+  assert.equal(visualPlan('video').beads[0]!.meta.visual, 'video');
+  assert.equal('visual' in visualPlan('gif').beads[0]!.meta, false);
+  assert.equal('visual' in visualPlan().beads[0]!.meta, false);
+  assert.match(renderPlan(visualPlan('screenshot')), /^ {3}visual: needs a screenshot$/m);
+  assert.match(renderPlan(visualPlan('video')), /^ {3}visual: needs a video$/m);
+  assert.doesNotMatch(renderPlan(visualPlan()), /visual/);
+});
+
+test('visual: changes the plan hash, and a plan without it keeps the hash it had before', () => {
+  assert.equal(planHash(visualPlan()), '6e004edf271f85539980a6285f042835f055890f9e813a09d224d7aed59da561');
+  assert.notEqual(planHash(visualPlan('screenshot')), planHash(visualPlan()));
+  assert.notEqual(planHash(visualPlan('screenshot')), planHash(visualPlan('video')));
 });
