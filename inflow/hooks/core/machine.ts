@@ -7,7 +7,7 @@ export type Action =
   /** label: add the in-progress label to the bead's ticket (its first bead to start). */
   | { kind: 'start'; iid: string; label: string | null }
   /** stage null means the built-in resolve_conflicts stage. model undefined: the agent type's own. */
-  | { kind: 'agent'; iid: string; stage: string | null; visit: number; nudge: boolean; model?: string }
+  | { kind: 'agent'; iid: string; stage: string | null; visit: number; nudge: boolean; interrupted?: boolean; model?: string }
   | { kind: 'gates'; iid: string; stage: string; gates: string[] }
   /** Run no-mistakes, or rejoin it, until the pull request is ready or needs a decision. */
   | { kind: 'pr'; iid: string; visit: number }
@@ -374,11 +374,11 @@ export function schedule(s: RunState, now: number): Action[] {
     if (step.kind === 'agent') {
       step.launched = true;
       step.startedAt = now;
-      actions.push({ kind: 'agent', iid: t.iid, stage: step.stage, visit: step.visit, nudge: step.nudged, model: stageModel(s, t, step.stage) });
+      actions.push({ kind: 'agent', iid: t.iid, stage: step.stage, visit: step.visit, nudge: step.nudged, ...(step.interrupted ? { interrupted: true } : {}), model: stageModel(s, t, step.stage) });
     } else if (step.kind === 'resolve') {
       step.launched = true;
       step.startedAt = now;
-      actions.push({ kind: 'agent', iid: t.iid, stage: null, visit: step.visit, nudge: step.nudged, model: stageModel(s, t, null) });
+      actions.push({ kind: 'agent', iid: t.iid, stage: null, visit: step.visit, nudge: step.nudged, ...(step.interrupted ? { interrupted: true } : {}), model: stageModel(s, t, null) });
     } else if (step.kind === 'gates') {
       const stage = s.config.stages[step.stage];
       step.launched = true;
@@ -413,7 +413,9 @@ export function schedule(s: RunState, now: number): Action[] {
 
   for (const agentId of s.remindQueue ?? []) {
     const t = findByAgent(s, agentId);
-    if (t) actions.push({ kind: 'remind', iid: t.iid, stage: t.step?.kind === 'agent' ? t.step.stage : null, agentId, outcomes: allowedOutcomes(s.config, t) });
+    if (t?.step?.kind !== 'agent' && t?.step?.kind !== 'resolve') continue;
+    t.step.startedAt = now; // The reminded turn gets the whole time limit again.
+    actions.push({ kind: 'remind', iid: t.iid, stage: t.step.kind === 'agent' ? t.step.stage : null, agentId, outcomes: allowedOutcomes(s.config, t) });
   }
   s.remindQueue = [];
 
@@ -434,10 +436,18 @@ export function onStarted(s: RunState, iid: string, r: StartResult, now: number)
   goTo(s, t, s.config.start, now, 'scheduler');
 }
 
-/** The agent was spawned. */
+/** What the engine's agent list shows for a stage's agent. A resume knows an agent whose id was never saved by it. */
+export const agentDescription = (t: Ticket, stage: string | null, visit: number): string => `${t.ref} ${stage ?? 'resolve_conflicts'}${visit > 1 ? ` (visit ${visit})` : ''}`;
+
+/** The agent was spawned, and has the guidance in its prompt. */
 export function onAgentSpawned(s: RunState, iid: string, agentId: string): void {
-  const step = ticket(s, iid).step;
-  if (step?.kind === 'agent' || step?.kind === 'resolve') step.agentId = agentId;
+  const t = ticket(s, iid);
+  const step = t.step;
+  if (step?.kind === 'agent' || step?.kind === 'resolve') {
+    step.agentId = agentId;
+    if (t.guidance) step.guidance = t.guidance;
+  }
+  t.guidance = null;
 }
 
 /** Validate and store a report-tool call. Returns an error message for the agent, or null. */
@@ -584,17 +594,50 @@ export function onTimeout(s: RunState, iid: string, agentId: string, now: number
   escalate(s, t, `the agent ran past its stage timeout`, now, 'scheduler');
 }
 
+export type LiveAgent = { id: string; type: string; description: string };
+export type KeptAgent = { iid: string; stage: string | null; agentId: string; startedAt: number | null };
+
 /**
- * After a reload or restart: steps that were mid-process are relaunched; agents keep running. `busy` holds the steps
- * whose work is still running in this session: they are left alone, so their work is not started twice.
+ * After a reload or restart: steps that were mid-process are relaunched. `busy` holds the steps whose work is still
+ * running in this session: they are left alone, so their work is not started twice. `agents` are the session's live
+ * agents: a step whose agent is among them keeps it, and is returned. An agent that is gone is replaced within the same
+ * visit, unless it had reported: then its report is used.
  */
-export function prepareResume(s: RunState, busy: ReadonlySet<object> = new Set()): void {
+export function prepareResume(s: RunState, now: number, busy: ReadonlySet<object> = new Set(), agents: LiveAgent[] = []): KeptAgent[] {
+  const kept: KeptAgent[] = [];
   for (const t of Object.values(s.tickets)) {
     const step = t.step;
     if (!step || busy.has(step)) continue;
-    if (step.kind === 'starting' || step.kind === 'gates' || step.kind === 'pr' || step.kind === 'merge' || step.kind === 'finishing' || step.kind === 'dropping') step.launched = false;
+    if (step.kind !== 'agent' && step.kind !== 'resolve') {
+      step.launched = false;
+      continue;
+    }
+    if (!step.launched) continue;
+    const stage = step.kind === 'agent' ? step.stage : null;
+    if (!step.agentId) {
+      const description = agentDescription(t, stage, step.visit);
+      const found = agents.find((a) => a.type.startsWith('inflow:') && a.description === description && !s.abandonedAgents.includes(a.id));
+      if (found) onAgentSpawned(s, t.iid, found.id);
+    }
+    const agentId = step.agentId;
+    if (agentId && agents.some((a) => a.id === agentId)) {
+      kept.push({ iid: t.iid, stage, agentId, startedAt: step.startedAt });
+    } else if (agentId && s.reports[agentId]) {
+      onAgentFinished(s, agentId, now, false);
+    } else {
+      if (agentId) {
+        s.remindQueue = (s.remindQueue ?? []).filter((id) => id !== agentId);
+        s.abandonedAgents.push(agentId);
+      }
+      step.launched = false;
+      step.agentId = null;
+      step.interrupted = true;
+      t.guidance ??= step.guidance ?? null;
+      log(t, now, 'scheduler', 'agent was interrupted; starting a new one', { stage: stage ?? 'resolve_conflicts' });
+    }
   }
   s.status = 'running';
+  return kept;
 }
 
 /**

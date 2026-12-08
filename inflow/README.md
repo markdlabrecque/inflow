@@ -177,6 +177,16 @@ and work already running keeps going. Fix the cause and run `/inflow resume`. In
 says why if it still cannot. In a new session it continues from the last saved state, and a merge already made (pull
 requests off) is not made twice. A bead that has merged is never escalated by a later error.
 
+After a crash or reboot, `/inflow resume` starts a new agent for each bead whose agent died, in the same worktree and
+stage, with the stage's full time limit. It does not count as a visit, and the agent is told that the worktree may hold
+unfinished work. If the dead agent had already reported, its report is used. After a plugin reload, agents still running
+are kept and get the rest of their time. A git merge left half finished in the integration checkout needs you.
+
+A run belongs to the session that started or last resumed it. While that session is open, another session in the same
+checkout changes nothing: `/inflow status` there says the run is live elsewhere, `resume`, `resolve`, `drop`, `stop` and
+`sync-labels` refuse, and the git guardrails apply. Once the first session has closed or crashed, run `/inflow resume` in
+any session in that checkout.
+
 `/inflow resume` rejoins each bead's no-mistakes run and continues; a crash between a merge and its cleanup is repaired.
 Agents never run `git push`. With `pull_requests` on, agents outside the pull request stage may not call no-mistakes at
 all. In that stage an agent may read its status, logs and rounds, answer, and respond with `fix` or `approve`.
@@ -254,6 +264,7 @@ no install step.
 
 - `skills/plan`, `skills/make`: the two phases.
 - `hooks/register.ts`: the mod: `/inflow` controls, the `preview_run`/`show_plan`/`start_run`/`resolve`/`report` tools, guardrails.
+- `hooks/owner.ts`: which session a run belongs to (`owner.json`).
 - `hooks/runtime.ts`: calls `inflow`, spawns agents, saves `state.json`, serializes bead writes, posts notices.
 - `hooks/core/`: the run's state machine, model routing and prompts, pure and tested with Node.
 - `cli/`: the deterministic CLI, `inflow`: bd install, plans, tickets, make preflight, beads, worktrees, gates, merging,

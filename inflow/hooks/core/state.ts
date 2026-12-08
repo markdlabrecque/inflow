@@ -5,13 +5,14 @@ export type TicketStatus = 'waiting' | 'active' | 'escalated' | 'blocked' | 'mer
 
 /**
  * What a ticket is doing right now. `launched` flips when the executor has started the work. `remindedAgent` is the
- * agent already reminded to report; `nudged` says a fresh agent took over from one that still didn't.
+ * agent already reminded to report; `nudged` says a fresh agent took over from one that still didn't; `interrupted`
+ * that one took over from an agent that died with its session. `guidance` is what the agent was given, for that case.
  */
 export type Step =
   | { kind: 'starting'; launched: boolean }
-  | { kind: 'agent'; stage: string; visit: number; launched: boolean; agentId: string | null; nudged: boolean; remindedAgent?: string; startedAt: number | null }
+  | { kind: 'agent'; stage: string; visit: number; launched: boolean; agentId: string | null; nudged: boolean; remindedAgent?: string; interrupted?: boolean; guidance?: string; startedAt: number | null }
   | { kind: 'gates'; stage: string; visit: number; launched: boolean; startedAt: number | null }
-  | { kind: 'resolve'; visit: number; launched: boolean; agentId: string | null; nudged: boolean; remindedAgent?: string; startedAt: number | null }
+  | { kind: 'resolve'; visit: number; launched: boolean; agentId: string | null; nudged: boolean; remindedAgent?: string; interrupted?: boolean; guidance?: string; startedAt: number | null }
   /** Waiting for no-mistakes and the pull request (the pull_request stage). Its decisions are an agent step. */
   | { kind: 'pr'; visit: number; launched: boolean; startedAt: number | null }
   | { kind: 'merge'; launched: boolean }

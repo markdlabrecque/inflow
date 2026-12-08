@@ -411,6 +411,26 @@ for a later cleanup. If the first save of a new run fails, nothing is started an
 having an active run. A save that fails after a run has completed leaves it complete and only shows the reason. Every
 process the plugin starts has its own working folder, so deleting the session's folder does not stop a run.
 
+**Agents after a crash.** Resume asks the engine which agents of this session are alive (pending, running, waiting or
+idle). A live one is kept, with the rest of its stage's time limit (at least a second); one whose id was never saved is
+recognised by its description (bead, stage and visit). For a dead one its saved report is used; without a report a new
+agent starts in the same worktree, stage and visit, with the full time limit and the same guidance. Its prompt says an
+earlier agent was interrupted and the worktree may hold its unfinished work. A merge lock whose process died is removed;
+a live one, or one without a process number, is respected. A half-finished git merge in the integration checkout needs a
+person.
+
+**`state.json` is replaced in one step**: written to `state.json.tmp`, then renamed over the old file. The mod API has no
+fsync, so after a power loss this relies on the filesystem's replace-by-rename.
+
+**One session owns a run**: the one that started it or last resumed it (a decision made in a session that loaded the run
+as paused also takes it). `owner.json` in the run folder holds its process number, session id and the time of writing.
+The owner is live while that process exists and started before that time (60 seconds of slack), so a number reused after
+a reboot does not count; without a usable `ps` only its existence is checked. While the owner is live, another session
+writes no file of the run: status says the run is live elsewhere, and resume, resolve, drop, stop and sync-labels refuse
+and say so. Once it is gone, a new session shows the run as paused without saving, and the first command that changes the
+run claims `owner.json` (only if it is unchanged since it was read, so two sessions can't both win) and reads the state
+from disk.
+
 With pull requests on, the
 pull request step and the merge are relaunched: `pr drive` rejoins the no-mistakes run the bead already has, a merge that
 was made but not pushed is pushed, and worktrees kept while waiting for a pull request to show as merged are retried.
@@ -425,6 +445,9 @@ was made but not pushed is pushed, and worktrees kept while waiting for a pull r
 ## Git guardrails
 
 Unchanged, plus: workflow agents may not run `bd` directly or write under `.beads/`.
+
+A second session opened in the checkout of a run that is live elsewhere gets the main conversation's guardrails, until
+the checkout's `active` file no longer names that run.
 
 The text of `bash -c "..."` is read as commands. When a shell runs text the guard can't fully read (a script file, a
 variable, piped input, `eval`), all quoted text in the line is checked as if it were commands. During a run the main

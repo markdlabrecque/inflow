@@ -13,6 +13,10 @@ export type InflowOut = { code: number; out: any };
 
 export const rt: {
   state: RunState | null;
+  /** This session owns the run in `state` (owner.ts). Without it the run is only shown: nothing changes or saves it. */
+  owned?: boolean;
+  /** The checkout's run, when it is live in another session; `state` is then null. */
+  watched?: { runId: string; root: string; branch: string; pid: number | null } | null;
   nodeBin: string | null;
   reportTool: string | null;
   agentTypes: Record<string, string>;
@@ -94,9 +98,19 @@ export async function inflow($: Engine, root: string, args: string[]): Promise<I
 
 export const inflowError = (r: InflowOut) => r.out?.error?.message ?? `inflow exited with ${r.code}`;
 
-/** $.fs.write creates the folders it needs. */
-export async function save($: Engine, s: RunState) {
-  await $.fs.write(stateFile(s), JSON.stringify(s, null, 2) + '\n');
+let saving: Promise<unknown> = Promise.resolve();
+/**
+ * Replace state.json in one step, so a crash never leaves half a file. One save at a time: they share the temporary
+ * file. $.fs.write creates the folders it needs.
+ */
+export function save($: Engine, s: RunState): Promise<void> {
+  const work = saving.then(async () => {
+    const tmp = `${stateFile(s)}.tmp`;
+    await $.fs.write(tmp, JSON.stringify(s, null, 2) + '\n');
+    await $.fs.rename(tmp, stateFile(s));
+  });
+  saving = work.catch(() => undefined);
+  return work;
 }
 
 /** Save, trying 3 times with waits of 1s and 3s. Null when it worked, else the last error's message. */
@@ -113,9 +127,13 @@ export async function saveWithRetry($: Engine, s: RunState): Promise<string | nu
   }
 }
 
-export async function loadActive($: Engine, root: string): Promise<RunState | null> {
+/** The run the checkout's active file names. */
+export async function activeRunId($: Engine, root: string): Promise<string | null> {
   if (!(await $.fs.exists(activeFile(root)))) return null;
-  const runId = (await $.fs.read(activeFile(root))).trim();
+  return (await $.fs.read(activeFile(root))).trim() || null;
+}
+
+export async function loadRun($: Engine, root: string, runId: string): Promise<RunState | null> {
   const file = `${runsRoot(root)}/${runId}/state.json`;
   if (!(await $.fs.exists(file))) return null;
   return JSON.parse(await $.fs.read(file)) as RunState;
@@ -247,15 +265,15 @@ export function saveFailureReply(s: RunState): string {
  * held: the caller is a command or tool hook, where the engine refuses a prompt. A save failure is then told by
  * the caller's reply (saveFailureReply), or else at the next turn.complete.
  */
-export function mutate<T>($: Engine, fn: (s: RunState, now: number) => T, opts: { held?: boolean } = {}): Promise<T | undefined> {
+export function mutate<T>($: Engine, fn: (s: RunState, now: number) => T | Promise<T>, opts: { held?: boolean } = {}): Promise<T | undefined> {
   const work = rt.chain.then(async () => {
     const s = rt.state;
-    if (!s) return undefined;
+    if (!s || !rt.owned) return undefined;
     const now = await $.clock.now();
     const before = Object.fromEntries(Object.values(s.tickets).map((t) => [t.iid, t.status]));
     const wasComplete = s.status === 'complete';
     const wasHalted = m.isHalted(s);
-    const value = fn(s, now);
+    const value = await fn(s, now);
     const actions = m.schedule(s, now);
     const alreadyFailing = !!rt.saveError;
     const failed = await saveWithRetry($, s);
@@ -426,13 +444,25 @@ async function stopAgent($: Engine, agentId: string): Promise<void> {
   }
 }
 
-/** Escalate the bead if this agent's turn runs past its stage's timeout. */
-function startTimer($: Engine, s: RunState, iid: string, stage: string | null, agentId: string): void {
+/** Escalate the bead if this agent's turn runs past its stage's timeout. usedMs: time it already had, before a reload. */
+function startTimer($: Engine, s: RunState, iid: string, stage: string | null, agentId: string, usedMs = 0): void {
   const timeoutMs = stage === null ? s.config.resolveConflicts.timeoutMs : m.isPrStage(s.config, stage) ? m.prAgentSettings(s.config).timeoutMs : s.config.stages[stage]!.timeoutMs;
-  rt.timers[agentId] = $.clock.after(timeoutMs, () => {
+  rt.timers[agentId] = $.clock.after(usedMs ? Math.max(1000, timeoutMs - usedMs) : timeoutMs, () => {
     delete rt.timers[agentId];
     void mutate($, (st, now) => m.onTimeout(st, iid, agentId, now));
   });
+}
+
+/** Continue the run: keep the agents still running, with the rest of their time, and start a new one for each that died. */
+export function continueRun($: Engine): Promise<void> {
+  return mutate($, async (s, now) => {
+    // Before the list: a reminder in flight wakes an agent the list still shows as ended.
+    const busy = new Set(rt.busy);
+    const agents = (await $.agent.list()).filter((a) => ['pending', 'running', 'waiting', 'idle'].includes(a.status));
+    for (const k of m.prepareResume(s, now, busy, agents)) {
+      if (!rt.timers[k.agentId]) startTimer($, s, k.iid, k.stage, k.agentId, k.startedAt === null ? 0 : now - k.startedAt);
+    }
+  }, { held: true });
 }
 
 /** The text of the notice that something other than the run changed beads. */
@@ -535,11 +565,11 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
         } catch {
           // HEAD unreadable: the passed-gates note is left out.
         }
-        const prompt = agentPrompt({ s, t, stage: a.stage, visit: a.visit, outcomes: m.allowedOutcomes(s.config, t), handoffFiles, nudge: a.nudge, head });
+        const prompt = agentPrompt({ s, t, stage: a.stage, visit: a.visit, outcomes: m.allowedOutcomes(s.config, t), handoffFiles, nudge: a.nudge, interrupted: a.interrupted, head });
         const spawned = await $.agent.spawn({
           subagentType: type,
           prompt,
-          description: `${t.ref} ${a.stage ?? 'resolve_conflicts'}`,
+          description: m.agentDescription(t, a.stage, a.visit),
           cwd: worktree(s, a.iid),
           ...(a.model ? { model: a.model } : {}),
         });
@@ -548,7 +578,6 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
         startTimer($, s, a.iid, a.stage, agentId);
         await mutate($, (st) => {
           m.onAgentSpawned(st, a.iid, agentId);
-          if (st.tickets[a.iid]!.guidance) st.tickets[a.iid]!.guidance = null;
         });
         return;
       }
