@@ -7,7 +7,7 @@
 //   INFLOW_E2E_DATA=<dir> npm run test:e2e reuses a data folder that already holds it
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -19,6 +19,14 @@ import type { RunState } from '../hooks/core/state.ts';
 
 const BIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'cli', 'bin', 'inflow.ts');
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'inflow-e2e-')));
+process.on('exit', () => {
+  if (process.env.INFLOW_KEEP_TMP === '1') return;
+  try {
+    rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+  } catch {
+    // Cleanup never fails a test run.
+  }
+});
 const home = join(scratch, 'home');
 const dataDir = process.env.INFLOW_E2E_DATA ?? join(scratch, 'data');
 mkdirSync(home);
