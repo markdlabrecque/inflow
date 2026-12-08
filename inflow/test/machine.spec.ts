@@ -4,6 +4,7 @@ import { parse } from 'yaml';
 import { validateConfig } from '../cli/src/config.ts';
 import * as m from '../hooks/core/machine.ts';
 import { AGENT_SYSTEM_PROMPT, agentPrompt, beadGates, gateLines } from '../hooks/core/prompt.ts';
+import { escalationText, haltedText } from '../hooks/core/summary.ts';
 import { newTicket, type RunState } from '../hooks/core/state.ts';
 
 const YAML = `version: 1
@@ -340,4 +341,179 @@ test('a multi-line gate command is an indented block in both lists', () => {
   t.gatesPassed = { gates: ['test', 'gone'], commit: 'abc123' };
   const p = agentPrompt({ s, t, stage: 'review', visit: 1, outcomes: ['approve'], handoffFiles: [], nudge: false, head: 'abc123' });
   assert.ok(p.includes(`${block}\n- gone`));
+});
+
+/** The same workflow with pull requests on: review is replaced. */
+function prRun(deps: Record<string, string[]> = { '1': [] }): RunState {
+  const s = run(deps);
+  s.config = validateConfig(parse(`${YAML}pull_requests: { enabled: true }\n`)).config!;
+  assert.equal(s.config.pullRequests.replaces, 'review');
+  return s;
+}
+const URL = 'https://github.com/owner/app/pull/7';
+const F1 = { id: 'f1', action: 'ask-user', severity: 'high', file: 'a.ts', line: 3, description: 'Deletes rows.\nKeep them?' };
+const F12 = { id: 'f12', action: 'ask-user', severity: 'low', description: 'Rename x' };
+const A1 = { id: 'a1', action: 'auto-fix', severity: 'low', description: 'Typo' };
+const at = (f: typeof A1, round = 1) => ({ ...f, step: 'review', round, runId: 'nm-1' });
+const READY = { status: 'ready' as const, number: 7, url: URL, head: 'h' };
+const gateOf = (...findings: (typeof A1)[]): m.PrResult => ({ status: 'gate', step: 'review', round: 1, findings, noMistakesRun: 'nm-1', url: null });
+const finishPr = (s: RunState, r: m.PrResult) => m.onPrFinished(s, '1', s.tickets['1']!.visits.pull_request!, r, 1);
+function atGate(...findings: (typeof A1)[]) {
+  const s = prRun();
+  m.goTo(s, s.tickets['1']!, 'review', 0, 'gates');
+  m.schedule(s, 0);
+  finishPr(s, gateOf(...findings));
+  assert.deepEqual(kinds(m.schedule(s, 0)), ['agent:1:pull_request']);
+  return { s, t: s.tickets['1']! };
+}
+function say(s: RunState, agentId: string, outcome: string, summary: string) {
+  m.onAgentSpawned(s, '1', agentId);
+  assert.equal(m.recordReport(s, agentId, { outcome, summary, file: `/h/${agentId}.md` }), null);
+  m.onAgentFinished(s, agentId, 1);
+}
+
+test('pull requests: the replaced stage and merge go through pull_request, with no agent when nothing is found', () => {
+  for (const target of ['review', 'merge', 'pull_request']) {
+    const s = prRun();
+    const t = s.tickets['1']!;
+    m.goTo(s, t, target, 0, 'gates');
+    assert.deepEqual(m.schedule(s, 0), [{ kind: 'pr', iid: '1', visit: 1 }]);
+    finishPr(s, READY);
+    assert.deepEqual(kinds(m.schedule(s, 0)), ['merge:1']);
+    assert.deepEqual([t.pr!.number, t.pr!.url, t.pr!.ready], [7, URL, true]);
+    m.goTo(s, t, 'implement', 0, 'agent');
+    assert.equal(t.pr!.ready, false);
+  }
+});
+
+test('pull requests off, or a saved run without the setting: routing is unchanged', () => {
+  for (const saved of [false, true]) {
+    const s = run({ '1': [] });
+    if (saved) delete (s.config as any).pullRequests;
+    m.goTo(s, s.tickets['1']!, 'review', 0, 'gates');
+    assert.deepEqual(kinds(m.schedule(s, 0)), ['agent:1:review']);
+    m.goTo(s, s.tickets['1']!, 'merge', 0, 'gates');
+    assert.deepEqual(kinds(m.schedule(s, 0)).slice(0, 1), ['merge:1']);
+    assert.equal(s.tickets['1']!.pr, undefined);
+    m.escalate(s, s.tickets['1']!, 'x', 0, 'agent');
+    assert.match(m.resolve(s, '1', { kind: 'goto', stage: 'pull_request' }, 0, 'main').message, /Stages: implement, verify, review, merge\./);
+  }
+});
+
+test('a gate starts one agent; answered goes back to waiting and records the agent\'s decisions', () => {
+  const { s, t } = atGate(F1, A1);
+  assert.deepEqual(m.allowedOutcomes(s.config, t), ['answered', 'ask_person', 'escalate']);
+  assert.deepEqual(t.pr!.askUser, ['f1']);
+  say(s, 'p1', 'answered', 'a1: fixed\nf1: fixed, the bead says keep rows');
+  assert.deepEqual(m.schedule(s, 0), [{ kind: 'pr', iid: '1', visit: 2 }]);
+  assert.deepEqual(t.pr!.decisions.map((d) => [d.id, d.by, d.note]), [['f1', 'agent', 'f1: fixed, the bead says keep rows']]);
+  m.onPrFinished(s, '1', 1, READY, 1);
+  assert.equal(t.step?.kind, 'pr', 'a result for an older visit changes nothing');
+  finishPr(s, { status: 'stopped' });
+  assert.equal(t.step?.kind, 'pr');
+  // The agent left f1 unfixed: the person has to decide.
+  finishPr(s, { ...READY, unfixed: [at(F1)] });
+  assert.equal(t.status, 'escalated');
+  assert.equal(t.escalation!.stage, 'pull_request');
+  assert.deepEqual(t.escalation!.needsPerson, [at(F1)]);
+  assert.match(t.escalation!.reason, /Retry accepts them/);
+  assert.ok(t.escalation!.reason.includes(URL));
+});
+
+test('ask_person: the main conversation must ask first; the answer is guidance and counts as the person\'s', () => {
+  const { s, t } = atGate(F1, F12, A1);
+  say(s, 'p1', 'ask_person', 'f12 needs a name.');
+  assert.deepEqual(t.escalation!.needsPerson!.map((f) => f.id), ['f12'], 'f1 is not named by f12');
+  for (const d of [{ kind: 'retry' }, { kind: 'goto', stage: 'merge' }, { kind: 'block' }, { kind: 'drop' }] as const) {
+    const r = m.resolve(s, '1', d, 2, 'main');
+    assert.equal(r.ok, false);
+    assert.match(r.message, /needs the person's decision on f12/);
+    assert.equal(t.status, 'escalated');
+  }
+  assert.ok(m.resolve(s, '1', { kind: 'ask_user' }, 2, 'main').ok);
+  assert.ok(m.resolve(s, '1', { kind: 'retry', guidance: 'Leave the name.' }, 3, 'main').ok);
+  assert.deepEqual(m.schedule(s, 3), [{ kind: 'pr', iid: '1', visit: 2 }]);
+  finishPr(s, gateOf(F1, F12, A1));
+  const p = agentPrompt({ s, t, stage: 'pull_request', visit: 2, outcomes: ['answered'], handoffFiles: [], nudge: false });
+  assert.match(p, /Guidance for this attempt:\nLeave the name\./);
+  assert.match(p, /already decided:\n- f12 \(review step, round 1\): Leave the name\./);
+  assert.match(p, /- f1 \(review step, ask-user, high, a\.ts:3\):\n    Deletes rows\.\n    Keep them\?/);
+  assert.match(p, /bead\.md/);
+  m.schedule(s, 3);
+  say(s, 'p2', 'answered', 'f1: fixed\nf12: left');
+  assert.deepEqual(t.pr!.decisions.map((d) => [d.id, d.by]), [['f12', 'person'], ['f1', 'agent']]);
+  // Raised again in a later round with the same text: still the person's decision.
+  finishPr(s, { ...READY, unfixed: [at(F12), at(F12, 2)] });
+  assert.equal(t.status, 'merging');
+});
+
+test('a /inflow command needs no ask_user; a bead sent to another stage leaves the findings open', () => {
+  const a = atGate(F1);
+  say(a.s, 'p1', 'ask_person', 'Please decide.');
+  assert.deepEqual(a.t.escalation!.needsPerson!.map((f) => f.id), ['f1'], 'none named: all of them');
+  assert.ok(m.resolve(a.s, '1', { kind: 'goto', stage: 'implement', guidance: 'Keep rows' }, 2, 'command').ok);
+  assert.deepEqual(a.t.pr!.decisions, []);
+  const b = atGate();
+  say(b.s, 'p1', 'ask_person', 'A test fails.');
+  assert.deepEqual(b.t.escalation!.needsPerson!.map((f) => [f.id, f.runId]), [['review', 'nm-1']]);
+  assert.ok(m.resolve(b.s, '1', { kind: 'retry' }, 2, 'command').ok);
+  assert.deepEqual(b.t.pr!.decisions.map((d) => [d.by, d.runId]), [['person', 'nm-1']]);
+});
+
+test('failed and timed_out escalate with the reason and the link; other beads go on', () => {
+  for (const [r, why] of [
+    [{ status: 'failed', reason: 'no-mistakes ended as failed', url: URL }, /no-mistakes ended as failed\. Pull request: https/],
+    [{ status: 'timed_out', waitingFor: 'CI to pass', url: URL }, /timed out waiting for CI to pass\. Pull request: https/],
+  ] as [m.PrResult, RegExp][]) {
+    const s = prRun({ '1': [], '2': [] });
+    m.goTo(s, s.tickets['1']!, 'review', 0, 'gates');
+    m.schedule(s, 0);
+    finishPr(s, r);
+    const t = s.tickets['1']!;
+    assert.match(t.escalation!.reason, why);
+    assert.equal(t.escalation!.needsPerson, undefined);
+    assert.equal(s.tickets['2']!.status, 'active');
+    assert.ok(m.resolve(s, '1', { kind: 'retry' }, 1, 'main').ok);
+    assert.equal(t.step?.kind, 'pr');
+  }
+});
+
+test('pr_changed waits for no-mistakes again, never resolve_conflicts; the 11th entry escalates; a person may go on', () => {
+  const s = prRun();
+  const t = s.tickets['1']!;
+  m.goTo(s, t, 'merge', 0, 'gates');
+  for (let i = 1; i <= 10; i++) {
+    assert.deepEqual(m.schedule(s, 0), [{ kind: 'pr', iid: '1', visit: i }]);
+    finishPr(s, READY);
+    assert.deepEqual(kinds(m.schedule(s, 0)), ['merge:1']);
+    m.onMergeFinished(s, '1', i % 2 ? { status: 'pr_changed', reason: 'conflicts with main' } : { status: 'conflict', files: ['a'] }, 0);
+  }
+  assert.equal(t.status, 'escalated');
+  assert.match(t.escalation!.reason, /after 10 entries/);
+  assert.equal(t.visits.resolve_conflicts, undefined);
+  assert.ok(m.resolve(s, '1', { kind: 'retry' }, 1, 'main').ok);
+  assert.equal(t.step?.kind, 'pr');
+});
+
+test('with pull requests a gate failure at merge goes to on_gate_fail; resume relaunches the wait', () => {
+  const s = prRun();
+  const t = s.tickets['1']!;
+  m.goTo(s, t, 'merge', 0, 'gates');
+  m.schedule(s, 0);
+  m.prepareResume(s);
+  assert.deepEqual(m.schedule(s, 0), [{ kind: 'pr', iid: '1', visit: 1 }]);
+  finishPr(s, READY);
+  m.onMergeFinished(s, '1', { status: 'gate_failed', failure: { gate: 'test', reason: 'exit_code', log: '/g' } }, 0);
+  assert.equal(t.stage, 'implement');
+  assert.equal(t.pr!.ready, false);
+});
+
+test('escalation and halted texts give the findings word for word and say to ask the person', () => {
+  const { s, t } = atGate(F1);
+  say(s, 'p1', 'ask_person', 'f1: keep or delete?');
+  for (const text of [escalationText(s, t), haltedText(s)]) {
+    assert.ok(text.includes('    Deletes rows.\n    Keep them?'), text);
+    assert.match(text, /resolve tool with ask_user, then ask the person/);
+  }
+  assert.doesNotMatch(escalationText(s, t), /Decide with the resolve tool/);
 });

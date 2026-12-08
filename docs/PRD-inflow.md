@@ -12,7 +12,9 @@ inflow is a Claude Code plugin in two phases, each a skill:
   with the dependencies and the reason for each. The plan is done when the person approves the graph.
 - **`/inflow:make`** does implementation and everything after it. It reads the approved graph from beads and runs each
   bead through the stages in `.claude/inflow.yaml`, each in its own branch and worktree, merging into the session's
-  branch once its gates pass on the exact content being merged. Nothing is pushed.
+  branch once its gates pass on the exact content being merged. By default nothing is pushed. With `pull_requests`
+  enabled, each bead goes through no-mistakes and a GitHub pull request, and the run ends with one final pull request
+  (see "Pull requests").
 
 Make refuses to start without `bd`, a beads database and an approved plan with open work, and says to run
 `/inflow:plan`. The check is code (the `inflow` CLI and the mod), so every way of starting a run goes through it.
@@ -31,7 +33,10 @@ when it may merge. Models do the work inside a stage, and in plan they do the in
 
 ## Non-goals
 
-- Pushing to a remote, or opening MRs and PRs. Rebase-based merging. Batches across repositories.
+- Pushing or opening pull requests by default: both happen only with `pull_requests` enabled, and only on GitHub.
+  GitLab merge requests are the next step: add a host beside `cli/src/pr/github.ts` that implements the
+  `PullRequestHost` interface in `cli/src/pr/host.ts`, and teach `cli/src/pr/index.ts` to choose it.
+- Rebase-based merging. Batches across repositories.
 - Sharing beads between machines. Beads are local by default: not committed, not pushed (see "Beads storage").
 - Agents other than Claude. Windows.
 
@@ -253,6 +258,11 @@ changes nothing.
    never touches a tracker.
 6. Blockers outside the plan must be closed. Beads dropped in an earlier run, and their dependents, are left out and
    listed; re-plan to include them.
+7. Only with `pull_requests.enabled`: `origin` is on GitHub, `gh` is signed in with permission to push, `no-mistakes` is
+   on PATH and `no-mistakes axi` works in the repository (so `no-mistakes init` was run), and the integration branch
+   and origin's have not diverged. The preview says whether starting pushes or fast-forwards the branch, whether a
+   final pull request follows, that the beads' text is published, and warns when branch rules may refuse a push.
+   A repository with no CI needs `no_ci: true` in its no-mistakes configuration, or beads escalate.
 
 ### Run
 
@@ -299,6 +309,56 @@ stage leaves no note for it. If HEAD can't be read the note is left out and the 
 several lines is shown as an indented block under its gate's name, in both this note and the `implement` list; a
 one-line command stays on the gate's line. The passed gates are kept in the run state, so they survive a resume.
 
+### Pull requests
+
+Off unless `pull_requests.enabled: true` (`replaces`, default `review`; `ci_timeout`, default 30 minutes). With it off,
+every behaviour, prompt and message above is unchanged. The block is commented out in the file `/inflow init` writes
+and in `examples/inflow.yaml`.
+
+**The `pull_request` stage.** It is built in and takes the place of the stage named by `replaces` (an agent stage other
+than the start stage and `implement`); the name is reserved. A bead entering it, or reaching `merge` without a ready
+pull request, runs `inflow pr drive`: no-mistakes is started in the bead's worktree (or rejoined) with the bead's text
+as its intent. Its steps run in the order intent, rebase, review, test, document, lint, push, pull request, CI: review and
+test run locally, then it pushes the bead's branch and opens a pull request into the integration branch, then CI runs. `pr drive` polls and
+returns `ready`, `gate` (no-mistakes stopped for a decision), `failed` or `timed_out`. `ci_timeout` counts from when the
+pull request's current head was first seen; one call lasts at most 3 hours. A bead may enter the stage ten times
+without a person before it escalates.
+
+**Findings.** On `gate`, an agent in the stage (run like the replaced stage) answers with `no-mistakes axi respond`
+(`fix` or `approve` only) or `answer`. Findings marked ask-user that need a person are reported with `ask_person`; the
+main conversation asks, and passes the answer on. A ready pull request with ask-user findings approved or declined
+without a person's decision escalates instead of merging.
+
+**Evidence and visual beads.** `inflow pr evidence` writes one inflow comment on the pull request (gates, rounds,
+findings needing a decision, exceptions approved) and, after the merge, adds the merge commit and the gates that passed
+on it. The description is never edited. A bead marked `visual` (`screenshot` or `video`) in the plan is told to include
+one, and before the merge `pr evidence` returns `media_missing` until the description or a comment by someone else has it.
+
+**The merge.** `inflow git merge --pull-request` merges the commit `pr drive` reported ready, with `--no-ff` and the
+gates on the exact tree as before, then pushes the integration branch, never by force. If the pull request changed the
+bead goes back to the stage. If the push is refused the local merge is undone. Running it again after a crash pushes if
+needed and returns the merge already made.
+
+**Completed and worktree cleanup.** A merged bead is completed when its merge is on origin, GitHub shows the pull
+request as merged and the no-mistakes run has ended (`inflow pr complete`, which waits 60 seconds at most). Only then
+are its worktree and local branch removed, its branch on GitHub deleted and `refs/inflow/<run>/<bead>/` dropped. Until
+then the worktree is kept and retried; dependents do not wait for this. A worktree with uncommitted changes is never
+forced out.
+
+**End of the run.** `inflow pr finish` pushes the integration branch if origin lacks commits. On a branch other than the
+default it opens the final pull request into the default branch, or adds the run's marked section to the one that is
+open, and changes nothing else in its description. The section links each bead's pull request, lists dropped beads and
+has a `Closes` line for each ticket whose beads all merged. On the default branch it comments on each finished ticket
+and closes it. Each GitHub step is tried three times; on failure the summary says what was not done and where the title
+and text are saved. With no merged bead it does nothing.
+
+**What stays local.** no-mistakes keeps its own run records, logs and evidence on the machine. Commits replaced by a
+no-mistakes rebase are kept under `refs/inflow/<run>/<bead>/` until the bead completes. A dropped bead keeps its branch,
+here and on GitHub, and `inflow pr drop` closes its open pull request with the reason. What is published to GitHub: the
+beads' text, the evidence comment (with the note of each decision, which for a person is the guidance text typed at
+resolve), the plan and bead titles and drop reasons in the final pull request and closing comments, and what
+no-mistakes writes in each pull request.
+
 ### Mission variables
 
 `{{bead.id}}`, `{{bead.title}}`, `{{bead.url}}` (ticket link, may be empty), `{{bead_file}}`, `{{handoff_dir}}`,
@@ -331,7 +391,9 @@ write). `{{handoff_dir}}` still points at the folder.
 Run state is the authority. On `/inflow resume` the run is reconciled against git as before; then `inflow beads sync`
 sets each bead's status in beads to match the run (claimed for active, escalated and merging; closed for merged; open
 and labelled for dropped), and reports what it corrected. A crash between a merge and the bead's close is repaired this
-way, and the state file is written after every transition, so it is never behind git.
+way, and the state file is written after every transition, so it is never behind git. With pull requests on, the
+pull request step and the merge are relaunched: `pr drive` rejoins the no-mistakes run the bead already has, a merge that
+was made but not pushed is pushed, and worktrees kept while waiting for a pull request to show as merged are retried.
 
 ## Tracker integration
 
@@ -346,7 +408,9 @@ Unchanged, plus: workflow agents may not run `bd` directly or write under `.bead
 
 The text of `bash -c "..."` is read as commands. When a shell runs text the guard can't fully read (a script file, a
 variable, piped input, `eval`), all quoted text in the line is checked as if it were commands. During a run the main
-conversation may still `git push`; agents may not.
+conversation may still `git push`; agents may not. Agents never push. With `pull_requests` on, an agent outside the
+`pull_request` stage may not call `no-mistakes` at all; in that stage it may read status, logs and rounds, answer, and
+respond with `fix` or `approve`; `--yes` is never allowed.
 
 ## CLI
 
@@ -362,6 +426,8 @@ Every command prints JSON; exit 0 means it ran, exit 1 `{ ok: false, error }`.
 | `inflow beads fetch \| claim \| close \| drop \| detach \| sync` | mod |
 | `inflow tracker label` | mod |
 | `inflow git start \| gate \| merge \| cleanup \| reconcile` | mod |
+| `inflow pr drive \| adopt \| complete \| evidence \| finish \| drop` | mod, with `pull_requests` on |
+| `inflow git merge --pull-request` | mod, with `pull_requests` on |
 | `inflow init`, `inflow check` | `/inflow init`, `/inflow check` |
 
 ## Platforms and tests
@@ -375,8 +441,10 @@ Linux and macOS, x64 and arm64. Code uses Node rather than shell tools; the only
 - End-to-end with the real pinned `bd` (`npm run test:e2e`): make refused without a plan and with an unapproved plan,
   a graph of four beads run in dependency order through real git merges, a dropped blocker, resume after a crash, and
   a run from a linked worktree.
+- Pull requests: tests never reach the network, GitHub or the real no-mistakes. They use temporary repositories, a local
+  bare repository as origin, and stand-in `gh` and `no-mistakes` scripts first on PATH.
 - Mod tests (`claude plugin test`): commands, tools, board, preview and start.
-- GitHub Actions runs all of them on Linux and macOS runners.
+- GitHub Actions runs all of them on Linux x64 and arm64 runners for every pull request and every push to main, and also on macOS x64 and arm64 runners for a pull request from this repository's `develop` into `main`.
 
 ## Assumptions
 

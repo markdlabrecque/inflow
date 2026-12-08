@@ -96,7 +96,9 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
    the gates; every bead costs a worktree, gates, a review and a merge, so don't split just to use a cheaper model. A
    small ticket is one bead; a large one can be several. For each bead pick the implementer model with a one-line
    reason: `haiku` for mechanical work the gates fully verify, `sonnet` for the normal case, `opus` for work that
-   can't be split sensibly.
+   can't be split sensibly. Mark a bead that changes how something looks (a page, a component, styling, a layout)
+   with `"visual": "screenshot"`, or `"video"` when the change involves motion or interaction. Leave it out for
+   everything else. It matters only when `pull_requests` is on; otherwise it is only shown in the plan.
 
 8. **Write the plan file** (JSON). First run `inflow plan write --dry-run --file /tmp/inflow-plan.json`: it checks the
    plan like a real write and writes nothing. It returns `text` (what `inflow plan show` will print, new beads shown by
@@ -130,6 +132,15 @@ Below, `inflow <command>` means that line. Never run `bd` yourself: read beads w
          "model": "haiku", "model_reason": "Mechanical mapping; the import tests cover it.",
          "ticket": "#15",
          "deps": [{ "key": "register-blocks", "type": "blocks", "reason": "Rows reference block types that must be registered first." }]
+       },
+       {
+         "key": "style-hero",
+         "title": "Style the hero block",
+         "scope": "...", "acceptance": "...", "plan": "...", "files": ["src/blocks/hero.css"],
+         "model": "sonnet", "model_reason": "Normal styling work.",
+         "visual": "screenshot",
+         "ticket": "#12",
+         "deps": [{ "key": "register-blocks", "type": "blocks", "reason": "The hero block must exist before it is styled." }]
        }
      ]
    }

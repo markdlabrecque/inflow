@@ -61,6 +61,24 @@ function preview(p: any, root: string): string {
     const model = own ? ` [${b.model}]` : '';
     lines.push(`- ${b.id} ${b.title}${model}${after}${b.ticketUrl ? ` (${b.ticketUrl})` : ''}`);
   }
+  if (p.pullRequests) {
+    const n = p.pullRequests.sync.commits;
+    const b = p.integration.branch;
+    const sync: Record<string, string> = {
+      nothing: `Starting does nothing to ${b}: it already matches origin.`,
+      push_new: `Starting pushes ${b} to origin as a new branch.`,
+      push: `Starting pushes ${n} commit${n === 1 ? '' : 's'} on ${b} to origin.`,
+      fast_forward: `Starting fast-forwards ${b} by ${n} commit${n === 1 ? '' : 's'} from origin.`,
+    };
+    lines.push('', 'Pull requests:', `- ${sync[p.pullRequests.sync.action]}`, `- Each bead's branch is pushed with a pull request into ${b}.`);
+    lines.push(
+      p.pullRequests.finalPr
+        ? `- A final pull request from ${b} into ${p.pullRequests.defaultBranch} follows.`
+        : `- ${b} is the default branch, so there is no final pull request.`,
+    );
+    lines.push("- The beads' text (titles and descriptions) is published in the pull requests.");
+    if (p.pullRequests.branchWarning) lines.push(`Warning: ${p.pullRequests.branchWarning}`);
+  }
   lines.push('', `Starts now: ${p.ready.join(', ')}`);
   for (const x of p.excluded) lines.push(`Left out: ${x.id} ${x.title}: ${x.reason}`);
   for (const w of p.warnings) lines.push(`Warning: ${w}`);
@@ -101,8 +119,12 @@ function guardContext(agentId: string | undefined, cwd: string): GuardContext | 
   const s = rt.state;
   if (!s || s.status === 'complete') return null;
   const t = agentId ? m.findByAgent(s, agentId) : null;
-  if (t) return { kind: 'agent', worktree: worktree(s, t.iid), integrationRoot: s.integration.root, cwd: worktree(s, t.iid) };
-  return { kind: 'main', integrationRoot: s.integration.root, cwd };
+  const pullRequests = m.prEnabled(s.config);
+  if (t) {
+    const stage = t.step?.kind === 'agent' ? t.step.stage : 'resolve_conflicts';
+    return { kind: 'agent', worktree: worktree(s, t.iid), integrationRoot: s.integration.root, cwd: worktree(s, t.iid), stage, pullRequests };
+  }
+  return { kind: 'main', integrationRoot: s.integration.root, cwd, endedAgent: pullRequests && !!agentId && s.abandonedAgents.includes(agentId) };
 }
 
 async function handle($: Engine, sub: string, rest: string[]): Promise<string> {

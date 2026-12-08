@@ -1,7 +1,7 @@
 // Paths and prompts for a bead. Pure: the engine layer does the file reads and spawns.
 import type { Config } from '../../cli/src/config-types.ts';
 import { renderTemplate } from '../../cli/src/template.ts';
-import type { RunState, Ticket } from './state.ts';
+import type { PrFinding, RunState, Ticket } from './state.ts';
 
 export const REPORT_TOOL = 'report';
 
@@ -56,6 +56,43 @@ export function gateLines(name: string, run: string): string[] {
   return [`- ${name}:`, ...lines.map((l) => `    ${l}`)];
 }
 
+/** A finding with its full text. */
+export function findingLines(f: PrFinding): string[] {
+  const where = f.file ? `, ${f.file}${f.line ? `:${f.line}` : ''}` : '';
+  return [`- ${f.id} (${f.step} step, ${f.action}, ${f.severity}${where}):`, ...f.description.split('\n').map((l) => `    ${l}`)];
+}
+
+/** The mission of the built-in pull_request stage: answer the findings no-mistakes stopped for. */
+function pullRequestMission(s: RunState, t: Ticket): string {
+  const gate = t.pr?.gate;
+  const decided = (t.pr?.decisions ?? []).filter((d) => d.by === 'person');
+  return [
+    `no-mistakes checks this bead before its pull request merges. It stopped at its ${gate?.step ?? 'current'} step and waits for an answer. Give that answer. Do not edit files or commit: no-mistakes makes the fixes itself.`,
+    '',
+    `Read the bead first: ${join(beadDir(s, t.iid), 'bead.md')}`,
+    '',
+    gate?.findings.length ? 'Findings:' : 'There are no findings listed. See "no-mistakes axi status" and "no-mistakes axi logs" for why it stopped.',
+    ...(gate?.findings ?? []).flatMap(findingLines),
+    ...(decided.length ? ['', 'The person already decided:', ...decided.map((d) => `- ${d.id} (${d.step} step, round ${d.round}): ${d.note}`)] : []),
+    '',
+    'How to decide:',
+    '- auto-fix: have it fixed.',
+    '- ask-user: have it fixed when the fix is clear, has low impact and follows from the bead. Follow the person\'s decision when there is one.',
+    '- Every other ask-user finding needs the person: several reasonable answers, a change in scope or behaviour the bead does not settle, or leaving it unfixed.',
+    '- no-op: leave it.',
+    "- Approve a failing test only on the person's decision.",
+    '',
+    'If any finding needs the person, do not answer no-mistakes: one answer covers the whole gate. Report ask_person, with the id of each finding the person must decide, the choice to make and what you suggest. Name no other ids.',
+    '',
+    'Otherwise answer once, from the worktree:',
+    "    no-mistakes axi respond --action fix --findings <ids to fix> --ignore <ids to leave> --instructions - --wait 10s <<'EOF'",
+    '    <how to fix them>',
+    '    EOF',
+    'Use --action approve when nothing is left to fix, and "no-mistakes axi answer" when it asks a question. --instructions-file <file> also works. Only axi status, logs, rounds, answer and respond are allowed, and never --yes.',
+    'Then report answered, with one line per finding: its id, what was decided, and why. Do not wait for the result or answer a later gate. If "no-mistakes axi status" shows it no longer waits at this gate, report answered and say so.',
+  ].join('\n');
+}
+
 /** The task prompt for one agent visit. stage null is the built-in resolve_conflicts stage. */
 export function agentPrompt(opts: {
   s: RunState;
@@ -70,12 +107,13 @@ export function agentPrompt(opts: {
 }): string {
   const { s, t, stage, visit } = opts;
   const cfg: Config = s.config;
-  const template = stage === null ? cfg.resolveConflicts.mission : (cfg.stages[stage] as { mission: string }).mission;
+  const isPr = stage !== null && !cfg.stages[stage] && !!t.pr;
+  const template = stage === null ? cfg.resolveConflicts.mission : isPr ? '' : (cfg.stages[stage] as { mission: string }).mission;
   const parts = [
     `Bead ${t.ref}: ${t.title}`,
     `Stage: ${stage ?? 'resolve_conflicts'} (visit ${visit})`,
     '',
-    renderTemplate(template, missionVars(s, t, visit)).trim(),
+    isPr ? pullRequestMission(s, t) : renderTemplate(template, missionVars(s, t, visit)).trim(),
   ];
   const gates = stage === 'implement' ? beadGates(cfg) : [];
   if (gates.length) {
@@ -94,7 +132,7 @@ export function agentPrompt(opts: {
       ...passed.gates.flatMap((g) => (byName.has(g) ? gateLines(g, byName.get(g)!) : [`- ${g}`])),
     );
   }
-  if (t.lastFailure) parts.push('', `Read this first; it explains why the bead came back to this stage: ${t.lastFailure}`);
+  if (t.lastFailure && !isPr) parts.push('', `Read this first; it explains why the bead came back to this stage: ${t.lastFailure}`);
   if (t.guidance) parts.push('', `Guidance for this attempt:\n${t.guidance}`);
   if (opts.handoffFiles.length) parts.push('', 'Notes from earlier stages:', ...opts.handoffFiles.map((f) => `- ${f}`));
   parts.push('', `Allowed outcomes for the ${REPORT_TOOL} tool: ${opts.outcomes.join(', ')}.`);

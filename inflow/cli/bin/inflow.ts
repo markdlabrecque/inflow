@@ -12,6 +12,14 @@ import { applyLabelEvent, LABEL_EVENTS, type LabelEvent } from '../src/labels.ts
 import { claimBead, closeBead, detachBead, dropBead, fetchBead, finishRun, outsideFields, runBeadIds, startRun, syncBeads } from '../src/make/beads.ts';
 import { withOutsideCheck } from '../src/make/outside.ts';
 import { makePreflight } from '../src/make/preflight.ts';
+import { adoptPushed } from '../src/pr/adopt.ts';
+import { completeBead } from '../src/pr/complete.ts';
+import { driveBead } from '../src/pr/drive.ts';
+import { finishRun as finishPullRequests } from '../src/pr/finish.ts';
+import { publishEvidence } from '../src/pr/evidence.ts';
+import { dropPullRequest } from '../src/pr/drop.ts';
+import { asOnlyDrive, stopDrive } from '../src/pr/stop-drive.ts';
+import { syncIntegration } from '../src/pr/remote.ts';
 import { mergeTicket } from '../src/merge.ts';
 import { checkBead } from '../src/paths.ts';
 import { planApprove, planContext, planShow } from '../src/plan/commands.ts';
@@ -43,6 +51,7 @@ const USAGE = `inflow: deterministic steps for /inflow:plan and /inflow:make. Ev
   inflow tracker label --ticket group/repo#12 --event start|merged|dropped
 
   inflow make preflight [--epic ID]
+  inflow make sync   --integration-branch BRANCH    pull_requests only: push or fast-forward it to match origin
   inflow make start  --run-id ID --epic ID
   inflow make finish --run-id ID [--epic ID]
 
@@ -55,9 +64,21 @@ const USAGE = `inflow: deterministic steps for /inflow:plan and /inflow:make. Ev
 
   inflow git start   --run-id ID --bead ID --integration-branch BRANCH
   inflow git gate    --run-id ID --bead ID --gates test,lint [--reuse]
-  inflow git merge   --run-id ID --bead ID --integration-branch BRANCH
+  inflow git merge   --run-id ID --bead ID --integration-branch BRANCH [--pull-request]
+                                 --pull-request: merge only the commit pr drive reported ready, then push BRANCH
   inflow git cleanup --run-id ID --bead ID --integration-branch BRANCH [--keep-branch] [--force]
   inflow git reconcile --run-id ID
+
+  inflow pr drive --run-id ID --bead ID --integration-branch BRANCH [--ci-timeout-ms N]
+                                 run no-mistakes on the bead, or rejoin it, until: ready | gate | failed | timed_out
+                                 (stopped when another call for the bead replaced it)
+  inflow pr adopt --run-id ID --bead ID [--end-run]    bring the pushed commits into the bead's worktree
+  inflow pr complete --run-id ID --bead ID [--no-wait]    after the merge: completed (its branch on GitHub is deleted) | waiting
+  inflow pr evidence --run-id ID --bead ID [--merge-commit SHA]    write or update the bead's one inflow comment on its pull request
+                                 ok | media_missing (a screenshot or video bead whose pull request has none; checked before the merge only)
+  inflow pr finish --run-id ID    after the run: open (or add this run's section to) the one final pull request, or comment on and close the finished tickets
+                                 pull_request | closed | nothing (no bead merged) | failed (what was not done, and the file with the text to use)
+  inflow pr drop --run-id ID --bead ID --reason TEXT    stop its no-mistakes run and close its pull request; the branch stays
 
 Every command takes --repo PATH (default: the repository containing the current folder).
 Exit code 0 means the command ran; check "status" for outcomes such as conflict or gate_failed.
@@ -82,6 +103,11 @@ const OPTIONS = {
   file: { type: 'string' },
   title: { type: 'string' },
   'body-file': { type: 'string' },
+  'ci-timeout-ms': { type: 'string' },
+  'pull-request': { type: 'boolean' },
+  'end-run': { type: 'boolean' },
+  'no-wait': { type: 'boolean' },
+  'merge-commit': { type: 'string' },
   help: { type: 'boolean', short: 'h' },
 } as const;
 
@@ -223,6 +249,13 @@ async function main(argv: string[]): Promise<{ code: number; out: unknown; raw?:
       return { code: r.ok ? 0 : 1, out: r };
     }
 
+    case 'make sync': {
+      const cfg = requireConfig(repo);
+      if (!cfg.pullRequests.enabled) throw new InflowError('pr_disabled', 'pull_requests is not enabled in .claude/inflow.yaml, so there is nothing to sync');
+      const r = syncIntegration(repo, need(values, 'integration-branch'));
+      return { code: 0, out: { ok: true, ...r } };
+    }
+
     case 'make start':
       return { code: 0, out: { ok: true, ...startRun(repo, need(values, 'run-id'), need(values, 'epic')) } };
 
@@ -261,7 +294,14 @@ async function main(argv: string[]): Promise<{ code: number; out: unknown; raw?:
 
     case 'git merge': {
       const cfg = requireConfig(repo);
-      const r = await mergeTicket({ repo, cfg, runId: need(values, 'run-id'), ticket: bead(), integrationBranch: need(values, 'integration-branch') });
+      const r = await mergeTicket({
+        repo,
+        cfg,
+        runId: need(values, 'run-id'),
+        ticket: bead(),
+        integrationBranch: need(values, 'integration-branch'),
+        pullRequest: values['pull-request'] ?? false,
+      });
       return { code: 0, out: { ok: true, ...r } };
     }
 
@@ -282,6 +322,50 @@ async function main(argv: string[]): Promise<{ code: number; out: unknown; raw?:
     case 'git reconcile': {
       const cfg = requireConfig(repo);
       return { code: 0, out: { ok: true, ...reconcile(repo, cfg, need(values, 'run-id')) } };
+    }
+
+    // The pr commands take pull_requests values as flags: a merge can change the workflow file during a run.
+    case 'pr drive': {
+      const ms = values['ci-timeout-ms'];
+      if (ms !== undefined && !/^[1-9]\d*$/.test(ms)) throw new InflowError('bad_argument', '--ci-timeout-ms must be a whole number of milliseconds above 0');
+      const drive = {
+        repo,
+        cfg: requireConfig(repo),
+        runId: need(values, 'run-id'),
+        bead: bead(),
+        integrationBranch: need(values, 'integration-branch'),
+        ...(ms === undefined ? {} : { ciTimeoutMs: Number(ms) }),
+      };
+      const r = await asOnlyDrive(repo, drive.runId, drive.bead, () => driveBead(drive));
+      return { code: 0, out: { ok: true, ...r } };
+    }
+
+    case 'pr adopt': {
+      if (values['end-run']) stopDrive(repo, need(values, 'run-id'), bead());
+      const r = adoptPushed({ repo, cfg: requireConfig(repo), runId: need(values, 'run-id'), bead: bead(), endRun: values['end-run'] ?? false });
+      return { code: 0, out: { ok: true, ...r } };
+    }
+
+    case 'pr complete': {
+      const r = await completeBead({ repo, cfg: requireConfig(repo), runId: need(values, 'run-id'), bead: bead(), ...(values['no-wait'] ? { maxMs: 0 } : {}) });
+      return { code: 0, out: { ok: true, ...r } };
+    }
+
+    case 'pr evidence': {
+      const mergeCommit = values['merge-commit'];
+      if (mergeCommit !== undefined && !/^[0-9a-f]{7,64}$/.test(mergeCommit)) throw new InflowError('bad_argument', '--merge-commit must be a commit id');
+      const r = publishEvidence({ repo, cfg: requireConfig(repo), runId: need(values, 'run-id'), bead: bead(), ...(mergeCommit ? { mergeCommit } : {}) });
+      return { code: 0, out: { ok: true, ...r } };
+    }
+
+    case 'pr finish': {
+      const r = finishPullRequests({ repo, cfg: requireConfig(repo), runId: need(values, 'run-id') });
+      return { code: 0, out: { ok: true, ...r } };
+    }
+
+    case 'pr drop': {
+      const r = dropPullRequest({ repo, cfg: requireConfig(repo), runId: need(values, 'run-id'), bead: bead(), reason: need(values, 'reason') });
+      return { code: 0, out: { ok: true, ...r } };
     }
 
     default:

@@ -295,3 +295,25 @@ test('malformed or deeply nested commands are still checked, and neither crash n
     for (const ctx of [agent, main]) assert.doesNotThrow(() => checkBash(odd, ctx), odd);
   }
 });
+
+test('no-mistakes: only the pull_request stage answers it, only with fix or approve, never --yes', () => {
+  const stage: GuardContext = { ...agent, stage: 'pull_request', pullRequests: true };
+  const implement: GuardContext = { ...agent, stage: 'implement', pullRequests: true };
+  const off: GuardContext = { ...agent, stage: 'pull_request', pullRequests: false };
+  const ended: GuardContext = { ...main, endedAgent: true };
+  const reads = ['axi status', 'axi logs --step test', 'axi rounds --step review --json'];
+  const answers = ['axi answer q1 yes', 'axi respond --action fix --findings f1 --ignore f2 --instructions-file /tmp/x --wait 10s', 'axi respond --action=approve', "axi respond --action fix --instructions - <<'EOF'\nuse --yes; no-mistakes axi abort\nEOF"];
+  const acts = ['axi run --base-branch main', 'axi abort --run x', 'axi sync --recover', 'axi respond --action skip', 'axi respond', 'axi respond --action fix --action skip', 'axi respond --action "$A"', 'init', 'axi'];
+  const yes = ['axi respond --action fix --yes', 'axi respond --yes=true --action approve', 'axi answer q1 -y'];
+  for (const c of [...reads, ...answers]) {
+    assert.equal(checkBash(`no-mistakes ${c}`, stage), null, c);
+    for (const ctx of [implement, ended]) assert.match(checkBash(`no-mistakes ${c}`, ctx)!, /not allowed here/, c);
+  }
+  for (const c of reads) assert.equal(checkBash(`no-mistakes ${c}`, off), null, c);
+  for (const c of [...acts, ...yes]) for (const ctx of [stage, implement, off, ended]) assert.ok(checkBash(`no-mistakes ${c}`, ctx), c);
+  for (const c of answers) assert.ok(checkBash(`no-mistakes ${c}`, off), c);
+  for (const c of ['/x/bin/no-mistakes axi abort', 'FOO=1 timeout 5 no-mistakes axi abort', 'bash -c "no-mistakes axi abort"', 'echo "$(no-mistakes axi abort)"', 'if no-mistakes axi abort; then ls; fi']) assert.ok(checkBash(c, stage), c);
+  for (const c of ['which no-mistakes', 'grep -r no-mistakes src', 'echo "no-mistakes axi abort"']) assert.equal(checkBash(c, implement), null, c);
+  assert.equal(checkBash('no-mistakes axi abort', main), null, 'the person\'s conversation is not limited');
+  assert.doesNotMatch(checkBash('git push', implement)!, /pushes nothing/);
+});

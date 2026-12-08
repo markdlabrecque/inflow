@@ -9,6 +9,8 @@ export type Step =
   | { kind: 'agent'; stage: string; visit: number; launched: boolean; agentId: string | null; nudged: boolean; startedAt: number | null }
   | { kind: 'gates'; stage: string; visit: number; launched: boolean; startedAt: number | null }
   | { kind: 'resolve'; visit: number; launched: boolean; agentId: string | null; nudged: boolean; startedAt: number | null }
+  /** Waiting for no-mistakes and the pull request (the pull_request stage). Its decisions are an agent step. */
+  | { kind: 'pr'; visit: number; launched: boolean; startedAt: number | null }
   | { kind: 'merge'; launched: boolean }
   | { kind: 'finishing'; launched: boolean }
   /**
@@ -43,6 +45,25 @@ export type ModelState = {
   stepUps: { from: string; to: string; at: number }[];
 };
 
+/** A no-mistakes finding and where it was raised: ids are only unique within a round. */
+export type PrFinding = { id: string; action: string; severity: string; file?: string; line?: number; description: string; step: string; round: number; runId: string };
+
+/** Who decided a finding. runId is the no-mistakes run. "pr drive" copies these to pr.json. */
+export type PrDecision = Pick<PrFinding, 'id' | 'step' | 'round' | 'runId' | 'file' | 'description'> & { by: 'agent' | 'person'; note: string };
+
+/** A bead's pull request. Set when the bead first enters the pull_request stage. */
+export type PrState = {
+  number: number | null;
+  url: string | null;
+  /** The pull request may merge. False again as soon as the bead enters any stage. */
+  ready: boolean;
+  /** ids of the ask-user findings at the current gate. */
+  askUser: string[];
+  /** The gate no-mistakes stopped at last, with every finding. */
+  gate: { step: string; round: number; runId: string; findings: PrFinding[] } | null;
+  decisions: PrDecision[];
+};
+
 /**
  * One bead in the run. The names (`Ticket`, `iid`, `tickets`) are kept from the ticket-run design:
  * `iid` holds the bead id, and `ticket` the tracker ticket the bead came from, if any.
@@ -71,7 +92,10 @@ export type Ticket = {
   lastFailure: string | null;
   /** Text from a person or the main conversation, added to the next agent prompt once. */
   guidance: string | null;
-  escalation: { reason: string; stage: string | null; at: number } | null;
+  /** needsPerson: findings only the person may decide. asked: the main conversation has called ask_user for them. */
+  escalation: { reason: string; stage: string | null; at: number; needsPerson?: PrFinding[]; asked?: boolean } | null;
+  /** Only with pull requests on, once the bead has been in the pull_request stage. */
+  pr?: PrState | null;
   lastSummary: string | null;
   mergeCommit: string | null;
   /** The last decision on an escalation, and who made it. Optional: runs saved before milestone 3 lack it. */
@@ -81,6 +105,8 @@ export type Ticket = {
   /** Gates that passed in gate stages on this commit. Cleared when a gate run fails or the bead goes back to implement or conflict resolution. Absent in older runs. */
   gatesPassed?: { gates: string[]; commit: string } | null;
   warnings: string[];
+  /** A worktree cleanup left in place (changes in it, or git refused). inflow retries it. Optional: older runs lack it. */
+  keptWorktree?: { path: string; reason: string; keepBranch: boolean } | null;
   /** Label writes that failed after their retries, for /inflow sync-labels. Optional: older runs lack it. */
   labelFailures?: Array<'start' | 'merged' | 'dropped'>;
   history: HistoryEntry[];
@@ -98,6 +124,8 @@ export type RunState = {
   config: Config;
   /** The plan this run makes. */
   epic?: { id: string; title: string } | null;
+  /** Set when pull_requests is enabled. Optional: runs saved before it lack it. */
+  pullRequests?: { project: string; defaultBranch: string } | null;
   /** Tickets with beads in this run; openElsewhere means a bead of the ticket is outside the run and still open. */
   trackerTickets?: { key: string; beads: string[]; openElsewhere: boolean }[];
   /** Bead ids in dependency order. */

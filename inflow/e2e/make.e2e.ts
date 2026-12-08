@@ -7,7 +7,7 @@
 //   INFLOW_E2E_DATA=<dir> npm run test:e2e reuses a data folder that already holds it
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -19,6 +19,14 @@ import type { RunState } from '../hooks/core/state.ts';
 
 const BIN = join(dirname(fileURLToPath(import.meta.url)), '..', 'cli', 'bin', 'inflow.ts');
 const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'inflow-e2e-')));
+process.on('exit', () => {
+  if (process.env.INFLOW_KEEP_TMP === '1') return;
+  try {
+    rmSync(scratch, { recursive: true, force: true, maxRetries: 3 });
+  } catch {
+    // Cleanup never fails a test run.
+  }
+});
 const home = join(scratch, 'home');
 const dataDir = process.env.INFLOW_E2E_DATA ?? join(scratch, 'data');
 mkdirSync(home);
@@ -355,6 +363,142 @@ test('nothing leaked: main untouched, merges only on feature, beads never in git
   assert.equal(readFileSync(join(home, '.gitconfig'), 'utf8'), '');
 });
 
+// Pull requests: a bare repository is origin, and stand-ins for gh and no-mistakes work on it.
+const FINDING = { id: 'f1', action: 'ask-user', severity: 'high', file: 'one.txt', description: 'Keep the old name?' };
+
+/** no-mistakes: one run per branch in runs.json. A branch listed in "ask" stops with FINDING until it is told to fix it. */
+const NO_MISTAKES = (dir: string) => `#!${process.execPath}
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const git = (...a) => execFileSync('git', a, { encoding: 'utf8' }).trim();
+const args = process.argv.slice(2);
+fs.appendFileSync('${dir}/nm.log', args.join(' ') + '\\n');
+if (args.length < 2) process.exit(0);
+const branch = git('symbolic-ref', '--short', 'HEAD');
+const runs = fs.existsSync('${dir}/runs.json') ? JSON.parse(fs.readFileSync('${dir}/runs.json', 'utf8')) : {};
+const run = runs[branch];
+const save = () => fs.writeFileSync('${dir}/runs.json', JSON.stringify(runs));
+const merged = (sha) => { try { git('--git-dir', '${dir}/origin.git', 'merge-base', '--is-ancestor', sha, 'main'); return true; } catch { return false; } };
+switch (args[1]) {
+  case 'run': {
+    const asks = fs.existsSync('${dir}/ask') && branch.endsWith(fs.readFileSync('${dir}/ask', 'utf8'));
+    const head = git('rev-parse', 'HEAD');
+    if (!asks) git('push', '-q', 'origin', 'HEAD:refs/heads/' + branch);
+    runs[branch] = { id: 'nm-' + branch, head, asks, selected: null };
+    save();
+    break;
+  }
+  case 'status': {
+    if (!run) { console.log('help[1]:'); break; }
+    const steps = ['review', 'test', 'pr'].map((s) => '    ' + s + ',' + (run.asks ? (s === 'review' ? 'awaiting_approval' : 'pending') : 'completed'));
+    console.log(['run:', '  id: "' + run.id + '"', '  status: ' + (merged(run.head) ? 'completed' : 'running'), '  head_sha: ' + run.head, ...(run.asks ? ['  awaiting_agent: parked 1s'] : []), '  steps[3]{step,status}:', ...steps, ...(run.asks ? [] : ['outcome: checks-passed'])].join('\\n'));
+    break;
+  }
+  case 'rounds': {
+    const asked = args[3] === 'review' && (run.asks || run.selected);
+    console.log(JSON.stringify({ rounds: asked ? [{ round: 1, findings: [${JSON.stringify(FINDING)}], selected_finding_ids: run.selected ?? [], selection_source: 'user' }] : null }));
+    break;
+  }
+  case 'respond': {
+    // A fix commit the worktree doesn't have yet.
+    run.head = git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'no-mistakes fix');
+    git('push', '-q', 'origin', run.head + ':refs/heads/' + branch);
+    run.asks = false;
+    run.selected = ['f1'];
+    save();
+    break;
+  }
+  default:
+    console.error('refused');
+    process.exit(1);
+}
+`;
+
+const GH = (dir: string) => `#!${process.execPath}
+const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
+const git = (...a) => { try { return execFileSync('git', ['--git-dir', '${dir}/origin.git', ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { return null; } };
+const args = process.argv.slice(2);
+fs.appendFileSync('${dir}/gh.log', args.join(' ') + '\\n');
+const path = args.at(-1);
+if (args[0] === 'auth') process.exit(0);
+if (args.includes('DELETE')) git('update-ref', '-d', 'refs/' + path.split('/git/refs/')[1]);
+else if (args[0] === 'api') console.log(/rules/.test(path) ? '[]' : /branches/.test(path) ? '{"protected":false}' : '{"default_branch":"main","permissions":{"push":true}}');
+else if (args[1] === 'list') {
+  const sha = git('rev-parse', '--verify', 'refs/heads/' + args[args.indexOf('--head') + 1]);
+  const state = sha && git('merge-base', '--is-ancestor', sha, 'main') !== null ? 'MERGED' : 'OPEN';
+  console.log(JSON.stringify(sha ? [{ number: 7, url: 'https://github.com/owner/app/pull/7', state, headRefOid: sha, mergeable: 'MERGEABLE', statusCheckRollup: [], isCrossRepository: false }] : []));
+} else process.exit(1);
+`;
+
+test('with pull requests: two beads go through no-mistakes, the person decides one finding, and a resume rejoins the open pull request', () => {
+  const dir = join(scratch, 'pr');
+  const repo = join(dir, 'repo');
+  mkdirSync(join(repo, '.claude'), { recursive: true });
+  mkdirSync(join(dir, 'bin'));
+  writeFileSync(join(dir, 'bin', 'no-mistakes'), NO_MISTAKES(dir), { mode: 0o755 });
+  writeFileSync(join(dir, 'bin', 'gh'), GH(dir), { mode: 0o755 });
+  writeFileSync(join(dir, 'ssh'), `#!/bin/sh\nfor a; do cmd="$a"; done\ncmd=$(printf '%s' "$cmd" | sed "s#'owner/app.git'#'${dir}/origin.git'#")\neval "$cmd"\n`, { mode: 0o755 });
+  process.env.PATH = `${join(dir, 'bin')}:${process.env.PATH}`;
+  sh(dir, 'init', '-q', '--bare', '-b', 'main', 'origin.git');
+  sh(repo, 'init', '-q', '-b', 'main');
+  writeFileSync(join(repo, '.claude', 'inflow.yaml'), `${YAML}pull_requests: { enabled: true }\n`);
+  writeFileSync(join(repo, '.gitignore'), '.claude/inflow-runs/\n.claude/worktrees/\n');
+  writeFileSync(join(repo, 'check.sh'), 'test ! -f FAIL\n');
+  sh(repo, 'add', '-A');
+  sh(repo, 'commit', '-q', '-m', 'initial');
+  sh(repo, 'config', 'core.sshCommand', join(dir, 'ssh'));
+  sh(repo, 'remote', 'add', 'origin', 'git@github.com:owner/app.git');
+
+  const beads = [{ ...PLAN.beads[0]!, key: 'one', title: 'One' }, { ...PLAN.beads[0]!, key: 'two', title: 'Two', deps: [{ key: 'one', reason: 'needs it' }] }];
+  writeFileSync(join(dir, 'plan.json'), JSON.stringify({ ...PLAN, epic: null, beads }));
+  ({ epic, ids } = ok(repo, 'plan', 'write', '--file', join(dir, 'plan.json')));
+  ok(repo, 'plan', 'approve');
+  ok(repo, 'make', 'preflight');
+  ok(repo, 'make', 'sync', '--integration-branch', 'main');
+  const runId = runIdAt(now());
+  s = buildRunState(ok(repo, 'make', 'preflight'), runId, now());
+  ok(repo, 'make', 'start', '--run-id', runId, '--epic', epic);
+  const one = ids.one!;
+  const two = ids.two!;
+  writeFileSync(join(dir, 'ask'), one);
+  merged.length = 0;
+
+  // The agent asks the person; the main conversation can't decide for them.
+  drive({});
+  assert.deepEqual(s.tickets[one]!.escalation!.needsPerson!.map((f) => f.description), [FINDING.description]);
+  assert.equal(m.resolve(s, one, { kind: 'retry' }, now(), 'main').ok, false);
+  assert.ok(m.resolve(s, one, { kind: 'ask_user' }, now(), 'main').ok);
+  assert.ok(m.resolve(s, one, { kind: 'retry', guidance: 'Rename it.' }, now(), 'main').ok);
+
+  // The session dies while the pull request is open and the bead waits for it.
+  drive({ stopWhen: (x) => x.tickets[one]!.step?.kind === 'pr' && x.tickets[one]!.visits.pull_request === 3 });
+  assert.equal(JSON.parse(spawnSync('gh', ['pr', 'list', '--head', `inflow/${runId}/${one}`], { encoding: 'utf8' }).stdout)[0].state, 'OPEN');
+  s = JSON.parse(readFileSync(stateFile(), 'utf8'));
+  const rec = ok(repo, 'git', 'reconcile', '--run-id', runId);
+  assert.equal(rec.consistent, true, JSON.stringify(rec.problems));
+  m.prepareResume(s);
+  drive({});
+
+  assert.equal(s.status, 'complete');
+  assert.deepEqual(merged, [one, two]);
+  const calls = readFileSync(join(dir, 'nm.log'), 'utf8').split('\n');
+  assert.equal(calls.filter((c) => c.startsWith('axi run')).length, 2, 'one run, so one pull request, per bead');
+  assert.equal(s.tickets[two]!.visits.pull_request, 1);
+  assert.deepEqual(s.tickets[one]!.pr!.decisions.map((d) => [d.id, d.by, d.note]), [['f1', 'person', 'Rename it.']]);
+  const origin = join(dir, 'origin.git');
+  assert.equal(sh(origin, 'rev-parse', 'main'), sh(repo, 'rev-parse', 'main'));
+  assert.ok(sh(repo, 'log', '--format=%s', 'main').includes('no-mistakes fix'));
+  assert.equal(sh(origin, 'for-each-ref', '--format=%(refname)'), 'refs/heads/main');
+  for (const id of [one, two]) assert.equal(existsSync(worktreeOf(s, id)), false);
+
+  // The run works on the default branch: no final pull request is opened, and no ticket needs closing.
+  assert.deepEqual([finalStep.status, finalStep.branch, finalStep.closed], ['closed', 'main', []]);
+  assert.ok(existsSync(finalStep.file));
+  const ghCalls = readFileSync(join(dir, 'gh.log'), 'utf8').split('\n');
+  assert.equal(ghCalls.some((c) => /pr create|\/pulls( |$)/.test(c) && !c.startsWith('pr list')), false);
+});
+
 function writePlan(): string {
   const f = join(scratch, 'plan.json');
   writeFileSync(f, JSON.stringify(PLAN));
@@ -369,6 +513,8 @@ function save() {
 }
 
 let agents = 0;
+/** What "pr finish" answered when the run completed with pull requests on. */
+let finalStep: any = null;
 
 /** Carry out the schedule's actions one at a time, the way the mod's executor does, with stand-in agents. */
 function drive(opts: { skipClose?: Set<string>; stopWhen?: (s: RunState) => boolean }) {
@@ -389,6 +535,16 @@ function drive(opts: { skipClose?: Set<string>; stopWhen?: (s: RunState) => bool
       case 'agent': {
         const t = s.tickets[a.iid]!;
         const wt = worktreeOf(s, a.iid);
+        if (a.stage === m.PULL_REQUEST) {
+          const id = `ag-${++agents}`;
+          m.onAgentSpawned(s, a.iid, id);
+          if (t.guidance) assert.equal(spawnSync('no-mistakes', ['axi', 'respond', '--action', 'fix', '--findings', 'f1', '--wait', '10s'], { cwd: wt }).status, 0);
+          const report = t.guidance ? { outcome: 'answered', summary: 'f1: fixed, the person said so' } : { outcome: 'ask_person', summary: 'f1: keep the name?' };
+          t.guidance = null;
+          assert.equal(m.recordReport(s, id, { ...report, file: join(beadDir(s, a.iid), 'x.md') }), null);
+          m.onAgentFinished(s, id, now());
+          break;
+        }
         seenModels[a.iid] = a.model;
         // The bead it works from holds the plan, and everything it waits for is already merged in.
         assert.match(readFileSync(join(beadDir(s, a.iid), 'bead.md'), 'utf8'), /## Acceptance criteria/);
@@ -412,14 +568,19 @@ function drive(opts: { skipClose?: Set<string>; stopWhen?: (s: RunState) => bool
         m.onGatesFinished(s, a.iid, r.status === 'pass' ? { status: 'pass' } : { status: 'fail', failure: r.failure }, now());
         break;
       }
+      case 'pr': {
+        m.onPrFinished(s, a.iid, a.visit, ok(root, 'pr', 'drive', ...run, '--integration-branch', s.integration.branch), now());
+        break;
+      }
       case 'merge': {
-        const r = ok(root, 'git', 'merge', ...run, '--integration-branch', s.integration.branch);
+        const r = ok(root, 'git', 'merge', ...run, '--integration-branch', s.integration.branch, ...(m.prEnabled(s.config) ? ['--pull-request'] : []));
         if (r.status === 'merged') merged.push(a.iid);
         m.onMergeFinished(s, a.iid, r, now());
         break;
       }
       case 'finish': {
         if (!opts.skipClose?.has(a.iid)) assert.equal(ok(root, 'beads', 'close', '--bead', a.iid, '--reason', `merged as ${s.tickets[a.iid]!.mergeCommit}`).changedOutside, undefined);
+        if (s.tickets[a.iid]!.pr) assert.equal(ok(root, 'pr', 'complete', ...run).status, 'completed');
         ok(root, 'git', 'cleanup', ...run, '--integration-branch', s.integration.branch);
         m.onFinished(s, a.iid, [], now());
         break;
@@ -437,7 +598,10 @@ function drive(opts: { skipClose?: Set<string>; stopWhen?: (s: RunState) => bool
     const wasComplete = s.status === 'complete';
     actions.push(...m.schedule(s, now()));
     save();
-    if (s.status === 'complete' && !wasComplete) ok(root, 'make', 'finish', '--run-id', s.runId, '--epic', epic);
+    if (s.status === 'complete' && !wasComplete) {
+      ok(root, 'make', 'finish', '--run-id', s.runId, '--epic', epic);
+      if (m.prEnabled(s.config)) finalStep = ok(root, 'pr', 'finish', '--run-id', s.runId);
+    }
     if (opts.stopWhen?.(s)) return;
   }
 }

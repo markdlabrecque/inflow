@@ -4,8 +4,10 @@
 // procedure moves the integration branch.
 
 export type GuardContext =
-  | { kind: 'agent'; worktree: string; integrationRoot: string; cwd: string }
-  | { kind: 'main'; integrationRoot: string; cwd: string };
+  /** stage: the workflow stage the agent works in. pullRequests: whether the run uses them, which adds the pull_request stage. */
+  | { kind: 'agent'; worktree: string; integrationRoot: string; cwd: string; stage?: string; pullRequests?: boolean }
+  /** endedAgent: a workflow agent the run stopped waiting for, which may still be running. */
+  | { kind: 'main'; integrationRoot: string; cwd: string; endedAgent?: boolean };
 
 /** Normalize a path: resolve against cwd, fold `.` and `..`, drop a trailing slash. */
 export function normalize(path: string, cwd: string): string {
@@ -575,7 +577,7 @@ const has = (args: string[], ...flags: string[]) => args.some((a) => flags.inclu
 function agentGit({ sub, args }: GitCall): string | null {
   switch (sub) {
     case 'push':
-      return 'git push is not allowed: the run merges locally and pushes nothing.';
+      return 'git push is not allowed: the run itself merges the work, and pushes it if it needs pushing.';
     case 'merge':
     case 'rebase':
     case 'pull':
@@ -620,9 +622,46 @@ export function runsBd(command: string): boolean {
   return readings(command).flat().some(({ words }) => /(^|\/)bd$/.test(words[commandIndex(words, SKIP_WORDS)] ?? ''));
 }
 
+/** The arguments of each no-mistakes call in a shell command, found like bd calls and also after a shell keyword. */
+function noMistakesCalls(command: string): string[][] {
+  return readings(command).flat().flatMap(({ words }) => {
+    const i = commandIndex(words, [...SKIP_WORDS, ...KEYWORDS]);
+    return /(^|\/)no-mistakes$/.test(words[i] ?? '') ? [words.slice(i + 1)] : [];
+  });
+}
+
+const NM_READS = ['status', 'logs', 'rounds'];
+const NM_READ_FLAGS = ['--help', '-h', '--version'];
+
+/** Why an agent may not make this no-mistakes call, or null. */
+function agentNoMistakes(args: string[], stage: string | undefined, pullRequests: boolean): string | null {
+  const [group, sub = '', ...rest] = args;
+  const reads = group === 'axi' && NM_READS.includes(sub);
+  const inStage = pullRequests && stage === 'pull_request';
+  if (!inStage) {
+    if (!pullRequests && (reads || (args.length === 1 && NM_READ_FLAGS.includes(group!)))) return null;
+    return 'no-mistakes is not allowed here: only the run starts it, and only the pull_request stage answers it.';
+  }
+  if (rest.some((a) => /^--yes(=|$)/.test(a) || /^-[A-Za-z]*y[A-Za-z]*$/.test(a))) return 'no-mistakes --yes is not allowed: it answers findings nobody looked at.';
+  if (reads || (group === 'axi' && sub === 'answer')) return null;
+  if (group === 'axi' && sub === 'respond') {
+    const actions = rest.flatMap((a, i) => (a === '--action' ? [rest[i + 1] ?? ''] : a.startsWith('--action=') ? [a.slice('--action='.length)] : []));
+    if (actions.length && actions.every((a) => a === 'fix' || a === 'approve')) return null;
+    return 'no-mistakes axi respond is allowed only with --action fix or --action approve.';
+  }
+  return 'In this stage only no-mistakes axi status, logs, rounds, answer and respond are allowed.';
+}
+
 /** A Bash command: every git call in it, and every file it writes, as far as can be told. */
 export function checkBash(command: string, ctx: GuardContext): string | null {
   if (ctx.kind === 'agent' && runsBd(command)) return BEADS_DENIED;
+  if (ctx.kind === 'agent' || ctx.endedAgent) {
+    const [stage, pullRequests] = ctx.kind === 'agent' ? [ctx.stage, ctx.pullRequests ?? false] : [undefined, true];
+    for (const args of noMistakesCalls(command)) {
+      const reason = agentNoMistakes(args, stage, pullRequests);
+      if (reason) return reason;
+    }
+  }
   const calls = gitCalls(command);
   for (const c of calls) {
     const reason = ctx.kind === 'agent' ? agentGit(c) : mainGit(c);

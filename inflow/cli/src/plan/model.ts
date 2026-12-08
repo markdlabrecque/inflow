@@ -9,6 +9,8 @@ export const BEAD_LABEL = 'inflow';
 export const DROPPED_LABEL = 'inflow:dropped';
 export const MODELS = ['haiku', 'sonnet', 'opus'] as const;
 export type BeadModel = (typeof MODELS)[number];
+export const VISUALS = ['screenshot', 'video'] as const;
+export type BeadVisual = (typeof VISUALS)[number];
 export type EdgeType = 'blocks' | 'related';
 
 export type DepMeta = { key: string; type: EdgeType; reason: string };
@@ -24,6 +26,8 @@ export type BeadMeta = {
   ticket: string | null;
   /** Where the bead stood in the plan file, so beads with no ordering between them always list the same way. Absent in older plans. */
   order?: number;
+  /** Set when the bead changes how something looks: the proof a pull request needs. */
+  visual?: BeadVisual;
 };
 
 export type Bead = {
@@ -61,6 +65,7 @@ export function parseMeta(raw: unknown, id: string): BeadMeta {
       ? (m!.deps as any[]).filter((d) => d && typeof d.key === 'string').map((d) => ({ key: d.key, type: d.type === 'related' ? 'related' : 'blocks', reason: str(d.reason) }))
       : [],
     ticket: str(m?.ticket) || null,
+    ...(VISUALS.includes(m?.visual as BeadVisual) ? { visual: m!.visual as BeadVisual } : {}),
     ...(typeof m?.order === 'number' && Number.isFinite(m.order) ? { order: m.order } : {}),
   };
 }
@@ -130,6 +135,7 @@ export function planHash(p: Plan): string {
       model: b.meta.model,
       files: [...b.meta.files].sort(),
       deps: [...b.meta.deps].sort((x, y) => `${x.key}${x.type}`.localeCompare(`${y.key}${y.type}`)),
+      ...(b.meta.visual ? { visual: b.meta.visual } : {}),
     }))
     .sort((x, y) => x.key.localeCompare(y.key));
   return createHash('sha256').update(JSON.stringify({ title: p.epic.title, beads })).digest('hex');
@@ -226,6 +232,7 @@ export function renderPlan(p: Plan): string {
     const status = b.labels.includes(DROPPED_LABEL) ? 'dropped' : b.status;
     lines.push(`${n + 1}. ${b.id} ${b.title} [${status}]`);
     lines.push(`   model: ${b.meta.model}${b.meta.model_reason ? `, ${b.meta.model_reason}` : ''}`);
+    if (b.meta.visual) lines.push(`   visual: needs a ${b.meta.visual}`);
     if (b.ticketUrl) lines.push(`   ticket: ${b.ticketUrl}`);
     for (const d of b.meta.deps) {
       const o = byKey.get(d.key);

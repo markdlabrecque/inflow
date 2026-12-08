@@ -13,7 +13,7 @@ import { activeRun } from '../run-marker.ts';
 import { trackerFor } from '../tracker/for-repo.ts';
 import { parseRef } from '../tracker/refs.ts';
 import { refKey, type Tracker } from '../tracker/types.ts';
-import { BEAD_LABEL, DROPPED_LABEL, findCycle, listPlans, loadPlan, MODELS, PLAN_LABEL, renderPlan, type Bead, type BeadMeta, type BeadModel, type DepMeta, type Plan } from './model.ts';
+import { BEAD_LABEL, DROPPED_LABEL, findCycle, listPlans, loadPlan, MODELS, PLAN_LABEL, VISUALS, renderPlan, type Bead, type BeadMeta, type BeadModel, type BeadVisual, type DepMeta, type Plan } from './model.ts';
 import { readRecords, textHash } from './tickets.ts';
 
 export type TicketUpdate = 'none' | 'updated' | 'created' | 'refused' | 'failed';
@@ -27,6 +27,8 @@ export type PlanBeadInput = {
   files?: string[];
   model: string;
   model_reason: string;
+  /** "screenshot", or "video" for motion or interaction, when the bead changes how something looks. */
+  visual?: string;
   ticket?: string | null;
   deps?: { key: string; type?: string; reason: string }[];
 };
@@ -102,6 +104,7 @@ export function checkShape(p: PlanFile, existingKeys: Set<string> = new Set()): 
       if (!nonEmpty(b[f])) problems.push(`${at}: ${f} is required`);
     }
     if (!MODELS.includes(b.model as BeadModel)) problems.push(`${at}: model must be ${MODELS.join(', ')}, not "${b.model}"`);
+    if (b.visual !== undefined && !VISUALS.includes(b.visual as BeadVisual)) problems.push(`${at}: visual must be ${VISUALS.join(' or ')}, not ${JSON.stringify(b.visual)}`);
     if (b.files !== undefined && (!Array.isArray(b.files) || b.files.some((f) => !nonEmpty(f)))) problems.push(`${at}: files must be a list of paths`);
     if (b.deps && !Array.isArray(b.deps)) problems.push(`${at}: deps must be a list`);
   }
@@ -249,7 +252,7 @@ function notesFor(b: PlanBeadInput): string {
   return lines.join('\n');
 }
 
-function metaFor(b: PlanBeadInput, ticketKey: string | null, order: number): { inflow: BeadMeta } {
+export function metaFor(b: PlanBeadInput, ticketKey: string | null, order: number): { inflow: BeadMeta } {
   return {
     inflow: {
       key: b.key,
@@ -258,6 +261,7 @@ function metaFor(b: PlanBeadInput, ticketKey: string | null, order: number): { i
       files: b.files ?? [],
       deps: (b.deps ?? []).map((d): DepMeta => ({ key: d.key, type: d.type === 'related' ? 'related' : 'blocks', reason: d.reason })),
       ticket: ticketKey,
+      ...(b.visual ? { visual: b.visual as BeadVisual } : {}),
       order,
     },
   };

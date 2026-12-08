@@ -1,7 +1,7 @@
 {
   "name": "inflow",
-  "version": "0.2.0",
-  "description": "/inflow:plan writes an approved beads task graph from an idea or tickets; /inflow:make runs it, each bead in its own worktree, merging into the session branch once its gates pass",
+  "version": "0.3.0",
+  "description": "/inflow:plan writes an approved beads task graph from an idea or tickets; /inflow:make runs it, each bead in its own worktree, merging into the session branch once its gates pass; with pull_requests turned on, it also pushes and opens GitHub pull requests",
   "license": "Apache-2.0",
   "homepage": "https://github.com/markdlabrecque/inflow",
   "repository": "https://github.com/markdlabrecque/inflow",

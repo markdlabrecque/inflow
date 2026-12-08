@@ -17,6 +17,7 @@ const CONFIG = {
     verify: { kind: 'gate', name: 'verify', gates: ['test'], outcomes: { pass: 'merge', fail: 'implement' }, timeoutMs: 1_800_000, maxVisits: 3, onExhausted: 'escalate' },
   },
   merge: { requiredGates: ['test'], onGateFail: 'implement', message: 'Merge {{bead.id}}' },
+  pullRequests: { enabled: false, replaces: null, ciTimeoutMs: 1_800_000 },
   resolveConflicts: { model: 'sonnet', effort: 'high', mission: 'Resolve', timeoutMs: 1_800_000, maxVisits: 2 },
 }
 
@@ -83,6 +84,8 @@ type Harness = {
   opened: number
   /** What `git rev-parse HEAD` answers in a worktree; undefined keeps the default answer. */
   head?: string
+  /** Milliseconds a call waits before it answers, keyed like inflowCalls (`git cleanup app-1`). */
+  delays?: Record<string, number>
 }
 
 /** Stand-ins for everything beneath the mod. inflow answers come from `answers`, keyed by command. */
@@ -151,6 +154,8 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
     const id = flag ? ` ${args[args.indexOf(flag) + 1]}` : ''
     h.inflowCalls.push(`${cmd}${id}`)
     h.inflowArgv.push(args)
+    const wait = h.delays?.[`${cmd}${id}`]
+    if (wait) await new Promise<void>((r) => setTimeout(() => r(), wait))
     const defaults: Record<string, unknown> = {
       'make preflight': PREFLIGHT,
       'make start': { ok: true },
@@ -168,9 +173,12 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
       'git gate': { ok: true, status: 'pass', results: [], failure: null },
       'git cleanup': { ok: true },
       'git reconcile': { ok: true, consistent: true, problems: [] },
+      'pr evidence': { ok: true, status: 'ok', number: 7, commentId: 1, created: true },
     }
-    const out = cmd === 'git merge' && !answers[cmd] ? { ok: true, status: 'merged', commit: `c${++merges}` } : (answers[cmd] ?? defaults[cmd])
-    const code = out ? 0 : 1
+    // An array answers call by call (the last one repeats).
+    const given = Array.isArray(answers[cmd]) ? (answers[cmd] as unknown[])[Math.min(h.inflowCalls.filter((c) => c === cmd || c.startsWith(`${cmd} `)).length - 1, (answers[cmd] as unknown[]).length - 1)] : answers[cmd]
+    const out = cmd === 'git merge' && !answers[cmd] ? { ok: true, status: 'merged', commit: `c${++merges}` } : (given ?? defaults[cmd])
+    const code = out && !(['git cleanup', 'pr evidence'].includes(cmd) && (out as any).ok === false) ? 0 : 1
     yield { stream: 'stdout', text: JSON.stringify(out ?? { ok: false, error: { kind: 'x', message: `unexpected ${cmd}` } }) }
     return { value: { code, signal: null } }
   })
@@ -1023,4 +1031,379 @@ test('after completion /inflow status returns text and does not open the board',
   const r = await $.command.run({ command: 'inflow', args: 'status' })
   expect(r.text).toContain('Run r1 into main, complete')
   expect(h.opened).toBe(openedBefore)
+})
+
+const PR_PREFLIGHT = (sync: { action: string; commits: number }, finalPr: boolean, branchWarning: string | null = null) => ({
+  ...PREFLIGHT,
+  pullRequests: { project: 'owner/app', defaultBranch: finalPr ? 'trunk' : 'main', finalPr, sync, branchWarning },
+})
+
+test('the preview says what starting does to the integration branch, the pull requests, and branch rules', async ($: any, on: any) => {
+  engine(on, { 'make preflight': PR_PREFLIGHT({ action: 'push', commits: 2 }, true, 'GitHub may refuse a direct push to main: the branch is protected.') })
+  await $.session.start(start())
+  const text = (await preview($)).result
+  expect(text).toContain('Starting pushes 2 commits on main to origin.')
+  expect(text).toContain("Each bead's branch is pushed with a pull request into main.")
+  expect(text).toContain('A final pull request from main into trunk follows.')
+  expect(text).toContain("The beads' text")
+  expect(text).toContain('Warning: GitHub may refuse a direct push to main')
+})
+
+test('the preview says there is no final pull request when the integration branch is the default', async ($: any, on: any) => {
+  engine(on, { 'make preflight': PR_PREFLIGHT({ action: 'nothing', commits: 0 }, false) })
+  await $.session.start(start())
+  const text = (await preview($)).result
+  expect(text).toContain('Starting does nothing to main')
+  expect(text).toContain('so there is no final pull request')
+  expect(text).not.toContain('Warning:')
+})
+
+test('the preview with pull requests off says nothing about them', async ($: any, on: any) => {
+  engine(on)
+  await $.session.start(start())
+  expect((await preview($)).result).not.toContain('pull request')
+})
+
+test('start_run preflights, syncs, preflights again, and only then starts', async ($: any, on: any) => {
+  const h = engine(on, { 'make preflight': PR_PREFLIGHT({ action: 'fast_forward', commits: 1 }, false), 'make sync': { ok: true, state: 'behind' } })
+  await $.session.start(start())
+  await preview($)
+  const started = await startRun($)
+  expect(started.result).toContain('Started run')
+  expect(h.inflowCalls.slice(0, 5)).toEqual(['make preflight', 'make preflight', 'make sync', 'make preflight', 'make start'])
+  expect(h.inflowArgv.find((a) => a[1] === 'sync')).toEqual(['make', 'sync', '--integration-branch', 'main'])
+  await settle()
+})
+
+test('start_run starts nothing when the sync fails', async ($: any, on: any) => {
+  const h = engine(on, { 'make preflight': PR_PREFLIGHT({ action: 'push', commits: 1 }, false) })  // no answer for make sync: the stand-in fails it
+  await $.session.start(start())
+  await preview($)
+  const started = await startRun($)
+  expect(started.result).toContain('Nothing was started')
+  expect(h.inflowCalls).not.toContain('make start')
+})
+
+test('start_run starts nothing when the sync succeeds but the second preflight fails', async ($: any, on: any) => {
+  const ready = PR_PREFLIGHT({ action: 'fast_forward', commits: 1 }, false)
+  const h = engine(on, { 'make preflight': [ready, ready, { ok: false, problems: ['the checkout has uncommitted changes to 1 tracked file(s)'], warnings: [] }], 'make sync': { ok: true, state: 'behind' } })
+  await $.session.start(start())
+  await preview($)
+  const started = await startRun($)
+  expect(started.result).toContain('not ready after that')
+  expect(h.inflowCalls).toContain('make sync')
+  expect(h.inflowCalls).not.toContain('make start')
+})
+
+const KEPT = { ok: false, error: { kind: 'worktree_dirty', message: '/repo/.claude/worktrees/r1/app-1 has changes git does not ignore, so it was kept: ?? scratch.txt' } }
+
+/** A run whose last bead, app-1, is about to report; app-2 has already merged. */
+function lastBead(h: Harness) {
+  const saved = savedRun()
+  saved.tickets['app-2'] = { ...saved.tickets['app-2'], status: 'merged', mergeCommit: 'c0' } as any
+  saved.tickets['app-1']!.dependsOn = []
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
+}
+const finishLast = async ($: any) => {
+  await $.session.start(start())
+  await $.command.run({ command: 'inflow', args: 'resume' })
+  await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'Done.', agentId: 'ag-1' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
+  await settle()
+}
+
+test('a kept worktree is tried again before the completion message, and its note goes once it is removed', async ($: any, on: any) => {
+  const h = engine(on, { 'git cleanup': [KEPT, { ok: true }] })
+  lastBead(h)
+  await finishLast($)
+  expect(h.inflowCalls.filter((c) => c === 'git cleanup app-1').length).toBe(2)
+  const state = JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!)
+  expect(state.tickets['app-1'].keptWorktree).toBeNull()
+  const final = h.prompts.find((n) => n.includes('Workflow run r1 is complete'))!
+  expect(final).not.toContain('worktree kept')
+})
+
+test('a worktree still kept at the end is listed in the completion message with its path and files', async ($: any, on: any) => {
+  const h = engine(on, { 'git cleanup': KEPT })
+  lastBead(h)
+  await finishLast($)
+  const state = JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!)
+  expect(state.status).toBe('complete')
+  expect(state.tickets['app-1'].keptWorktree.path).toBe('/repo/.claude/worktrees/r1/app-1')
+  expect(state.tickets['app-1'].keptWorktree.keepBranch).toBe(false)
+  const final = h.prompts.find((n) => n.includes('Workflow run r1 is complete'))!
+  expect(final).toContain('app-1: worktree kept at /repo/.claude/worktrees/r1/app-1')
+  expect(final).toContain('scratch.txt')
+})
+
+test('a resume tries kept worktrees again, clears the ones that are removed, and keeps the rest on the board', async ($: any, on: any) => {
+  const h = engine(on, { 'git cleanup': [{ ok: true }, KEPT] })
+  const saved: any = savedRun()
+  saved.tickets['app-1'] = { ...saved.tickets['app-1'], status: 'merged', step: null, stage: null, mergeCommit: 'c1', keptWorktree: { path: '/repo/.claude/worktrees/r1/app-1', reason: 'dirty', keepBranch: false } }
+  saved.tickets['app-2'] = { ...saved.tickets['app-2'], status: 'dropped', keptWorktree: { path: '/repo/.claude/worktrees/r1/app-2', reason: 'dirty', keepBranch: true } }
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
+  await $.session.start(start())
+  const r = await $.command.run({ command: 'inflow', args: 'resume' })
+  expect(h.inflowArgv.filter((a) => a[0] === 'git' && a[1] === 'cleanup').map((a) => [a[a.indexOf('--bead') + 1], a.includes('--keep-branch'), a.includes('--force')])).toEqual([
+    ['app-1', false, false],
+    ['app-2', true, false],
+    ['app-2', true, false], // the run is complete, so it tries once more before the message
+  ])
+  expect(r.text).not.toContain('app-1: worktree')
+  const state = JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!)
+  expect(state.tickets['app-1'].keptWorktree).toBeNull()
+  expect(state.tickets['app-2'].keptWorktree.path).toBe('/repo/.claude/worktrees/r1/app-2')
+  expect((await $.command.run({ command: 'inflow', args: 'status' })).text).toContain('worktree kept at /repo/.claude/worktrees/r1/app-2')
+})
+
+test('a slow retry of a kept worktree does not hold up the completion of the run', async ($: any, on: any) => {
+  const h = engine(on)
+  const saved: any = savedRun()
+  saved.tickets['app-1'] = { ...saved.tickets['app-1'], status: 'merged', step: null, stage: null, mergeCommit: 'c1', keptWorktree: { path: '/repo/.claude/worktrees/r1/app-1', reason: 'dirty', keepBranch: false } }
+  saved.tickets['app-2'] = { ...saved.tickets['app-2'], status: 'merging', step: { kind: 'finishing', launched: false }, stage: null, mergeCommit: 'c2' }
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
+  h.delays = { 'git cleanup app-1': 100 }
+  await $.session.start(start())
+  await $.command.run({ command: 'inflow', args: 'resume' })
+  for (let i = 0; i < 3; i++) await settle()
+  expect(h.inflowCalls).toContain('make finish')
+  const state = JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!)
+  expect(state.status).toBe('complete')
+  expect(state.tickets['app-1'].keptWorktree).toBeNull()
+})
+
+test('a failed retry stores the new reason', async ($: any, on: any) => {
+  const h = engine(on, { 'git cleanup': { ok: false, error: { kind: 'worktree_dirty', message: 'now it is other.txt' } } })
+  const saved: any = savedRun()
+  saved.tickets['app-1'] = { ...saved.tickets['app-1'], status: 'merged', step: null, stage: null, mergeCommit: 'c1', keptWorktree: { path: '/repo/.claude/worktrees/r1/app-1', reason: 'old.txt', keepBranch: false } }
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
+  await $.session.start(start())
+  await $.command.run({ command: 'inflow', args: 'resume' })
+  await settle()
+  const state = JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!)
+  expect(state.tickets['app-1'].keptWorktree.reason).toContain('other.txt')
+  expect((await $.command.run({ command: 'inflow', args: 'status' })).text).toContain('other.txt')
+})
+
+const PR_URL = 'https://github.com/owner/app/pull/7'
+const PR_READY = { ok: true, status: 'ready', number: 7, url: PR_URL, head: 'h1' }
+const PR_FINDING = { id: 'f1', action: 'ask-user', severity: 'high', file: 'a.ts', line: 3, description: 'Deletes old rows. Keep them?' }
+const PR_GATE = { ok: true, status: 'gate', step: 'review', round: 1, findings: [PR_FINDING], noMistakesRun: 'nm-1', url: null }
+
+/** The saved run with pull requests on, replacing review. */
+function prSaved(ticket: object = {}): any {
+  const saved: any = savedRun()
+  saved.config = { ...withReview(), pullRequests: { enabled: true, replaces: 'review', ciTimeoutMs: 60_000 } }
+  saved.tickets['app-1'] = { ...saved.tickets['app-1'], ...ticket }
+  return saved
+}
+const PR_STATE = { number: 7, url: PR_URL, ready: false, askUser: ['f1'], gate: { step: 'review', round: 1, runId: 'nm-1', findings: [{ ...PR_FINDING, step: 'review', round: 1, runId: 'nm-1' }] }, decisions: [] }
+/** app-1 in the pull_request stage, with agent ag-1 answering findings. */
+const answering = () => prSaved({ stage: 'pull_request', visits: { implement: 1, pull_request: 1 }, pr: PR_STATE, step: { kind: 'agent', stage: 'pull_request', visit: 1, launched: true, agentId: 'ag-1', nudged: false, startedAt: 0 } })
+const finishAgent = async ($: any, outcome: string, summary: string) => {
+  await $.tool.call({ tool: 'mcp__inflow__report', outcome, summary, agentId: 'ag-1' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
+  await settle()
+}
+const stateOf = (h: Harness) => JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!)
+
+test('with pull requests a bead goes through pr drive instead of review, and its worktree goes once it is completed', async ($: any, on: any) => {
+  const h = engine(on, { 'pr drive': PR_READY, 'pr complete': { ok: true, status: 'completed', branchKept: 'it has more commits', deletedRefs: [] } })
+  h.delays = { 'pr complete app-1': 150 }
+  await resumeSaved($, h, prSaved())
+  const type = h.registeredAgents.find((a) => a.name === 'stage-pull_request')
+  expect(type.tools).toEqual(['Read', 'Grep', 'Glob', 'Bash', 'mcp__inflow__report'])
+  expect([type.model, type.effort]).toEqual(['sonnet', 'high'])
+  await finishAgent($, 'done', 'Done.')
+  await settle()
+  const own = h.inflowCalls.filter((c) => c.endsWith(' app-1'))
+  expect(own).toEqual(['git gate app-1', 'pr drive app-1', 'pr evidence app-1', 'git merge app-1', 'beads close app-1', 'pr evidence app-1', 'pr complete app-1', 'git cleanup app-1'])
+  // app-2 depends on app-1 and starts once the merge is pushed, without waiting for GitHub.
+  expect(h.inflowCalls.indexOf('git start app-2')).toBeLessThan(h.inflowCalls.indexOf('git cleanup app-1'))
+  expect(h.inflowArgv.find((a) => a[1] === 'drive')).toEqual(['pr', 'drive', '--run-id', 'r1', '--bead', 'app-1', '--integration-branch', 'main', '--ci-timeout-ms', '60000'])
+  expect(h.inflowArgv.find((a) => a[1] === 'merge')).toContain('--pull-request')
+  expect(h.spawned.every((x) => x.subagentType === 'inflow:stage-implement')).toBe(true)
+  const t = stateOf(h).tickets['app-1']
+  expect([t.status, t.keptWorktree]).toEqual(['merged', null])
+  expect(t.warnings).toEqual(['its branch was kept on GitHub: it has more commits'])
+})
+
+test('the evidence comment is asked for before the merge and again with the merge commit', async ($: any, on: any) => {
+  const h = engine(on, { 'pr drive': PR_READY, 'pr complete': { ok: true, status: 'completed', branchKept: null, deletedRefs: [] } })
+  await resumeSaved($, h, prSaved())
+  await finishAgent($, 'done', 'Done.')
+  await settle()
+  const calls = h.inflowArgv.filter((a) => a[1] === 'evidence')
+  expect(calls.map((a) => a.includes('--merge-commit'))).toEqual([false, true])
+  expect(calls[1]![calls[1]!.indexOf('--merge-commit') + 1]).toBe(stateOf(h).tickets['app-1'].mergeCommit)
+})
+
+test('a pull request without its screenshot escalates the bead before the merge, and says what to add', async ($: any, on: any) => {
+  const message = `pull request #7 has no screenshot. Add a screenshot (an image or a video) to the pull request's description, or as a comment from someone other than inflow, then retry. ${PR_URL}`
+  const h = engine(on, { 'pr drive': PR_READY, 'pr evidence': { ok: true, status: 'media_missing', needed: 'screenshot', url: PR_URL, message } })
+  await resumeSaved($, h, prSaved({ stage: 'pull_request', visits: { pull_request: 1 }, pr: PR_STATE, step: { kind: 'pr', visit: 1, launched: true, startedAt: 0 } }))
+  const t = stateOf(h).tickets['app-1']
+  expect([t.status, t.escalation.stage]).toEqual(['escalated', 'pull_request'])
+  expect(t.escalation.reason).toContain('has no screenshot')
+  expect(h.inflowCalls).not.toContain('git merge app-1')
+})
+
+test('an evidence comment that cannot be written escalates before the merge', async ($: any, on: any) => {
+  const h = engine(on, { 'pr drive': PR_READY, 'pr evidence': { ok: false, error: { kind: 'tracker_failed', message: 'gh api failed' } } })
+  await resumeSaved($, h, prSaved({ stage: 'pull_request', visits: { pull_request: 1 }, pr: PR_STATE, step: { kind: 'pr', visit: 1, launched: true, startedAt: 0 } }))
+  const t = stateOf(h).tickets['app-1']
+  expect(t.status).toBe('escalated')
+  expect(t.escalation.reason).toContain('evidence comment could not be written')
+  expect(h.inflowCalls).not.toContain('git merge app-1')
+})
+
+test('an evidence comment that cannot be updated after the merge is a warning', async ($: any, on: any) => {
+  const h = engine(on, { 'pr evidence': { ok: false, error: { kind: 'tracker_failed', message: 'gh api failed' } }, 'pr complete': { ok: true, status: 'completed', branchKept: null, deletedRefs: [] } })
+  await resumeSaved($, h, prSaved({ status: 'merging', stage: 'merge', pr: { ...PR_STATE, ready: true }, step: { kind: 'finishing', launched: false }, mergeCommit: 'c1' }))
+  const t = stateOf(h).tickets['app-1']
+  expect(t.status).toBe('merged')
+  expect(t.warnings.join()).toContain('evidence comment was not updated after the merge: gh api failed')
+})
+
+test('a worktree is kept while pr complete says waiting, and a resume asks again before cleaning up', async ($: any, on: any) => {
+  const answers: Record<string, unknown> = { 'pr complete': { ok: true, status: 'waiting', reason: 'GitHub shows pull request #7 as open' } }
+  const h = engine(on, answers)
+  await resumeSaved($, h, prSaved({ status: 'merging', stage: 'merge', pr: { ...PR_STATE, ready: true }, step: { kind: 'finishing', launched: false }, mergeCommit: 'c1' }))
+  const t = stateOf(h).tickets['app-1']
+  expect(t.status).toBe('merged')
+  expect(t.keptWorktree.reason).toContain('#7 as open')
+  expect(h.inflowCalls).not.toContain('git cleanup app-1')
+  answers['pr complete'] = { ok: true, status: 'completed', branchKept: null, deletedRefs: [] }
+  await $.command.run({ command: 'inflow', args: 'resume' })
+  await settle()
+  expect(h.inflowArgv.filter((a) => a[1] === 'complete').at(-1)).toContain('--no-wait')
+  expect(h.inflowCalls).toContain('git cleanup app-1')
+  expect(stateOf(h).tickets['app-1'].keptWorktree).toBeNull()
+})
+
+test('findings start one agent with their text', async ($: any, on: any) => {
+  const h = engine(on, { 'pr drive': PR_GATE })
+  await resumeSaved($, h, prSaved())
+  await finishAgent($, 'done', 'Done.')
+  expect(h.spawned.map((x) => x.subagentType)).toEqual(['inflow:stage-pull_request'])
+  expect(h.spawned[0]!.prompt).toContain('Deletes old rows. Keep them?')
+  expect(h.spawned[0]!.prompt).toContain('Allowed outcomes for the report tool: answered, ask_person, escalate.')
+  expect(h.inflowCalls).not.toContain('pr adopt app-1')
+})
+
+test('ask_person reaches the person before the resolve tool works, and their answer reaches the next agent', async ($: any, on: any) => {
+  const h = engine(on, { 'pr drive': PR_GATE })
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('tool.call', { tool: 'Bash' }, () => ({ result: 'ran' }))
+  await resumeSaved($, h, answering())
+  expect((await $.tool.call({ tool: 'Bash', command: 'no-mistakes axi respond --action fix --yes', agentId: 'ag-1' })).deny).toContain('--yes')
+  expect((await $.tool.call({ tool: 'Bash', command: 'no-mistakes axi respond --action fix', agentId: 'ag-1' })).deny).toBeUndefined()
+  await finishAgent($, 'ask_person', 'f1: keep the rows or not?')
+  expect(h.prompts.at(-1)).toContain('Deletes old rows. Keep them?')
+  expect((await $.command.run({ command: 'inflow', args: 'status' })).text).toContain('Deletes old rows. Keep them?')
+  const resolve = (decision: string, more: object = {}) => $.tool.call({ tool: 'mcp__inflow__resolve', ticket: 'app-1', decision, ...more })
+  expect((await resolve('retry')).result).toContain("needs the person's decision")
+  expect((await resolve('ask_user')).result).toContain('Ask the person now')
+  await resolve('retry', { guidance: 'Keep the rows.' })
+  await settle()
+  expect(h.spawned.at(-1)!.subagentType).toBe('inflow:stage-pull_request')
+  expect(h.spawned.at(-1)!.prompt).toContain('Guidance for this attempt:\nKeep the rows.')
+  expect(stateOf(h).tickets['app-1'].pr.decisions.map((d: any) => [d.id, d.by])).toEqual([['f1', 'person']])
+})
+
+for (const works of [true, false]) {
+  test(`before implement starts again the pushed commits are adopted${works ? '' : '; a failure escalates'}`, async ($: any, on: any) => {
+    const h = engine(on, {
+      'git merge': { ok: true, status: 'gate_failed', failure: { gate: 'test', reason: 'exit_code', log: '/g' } },
+      ...(works ? { 'pr adopt': { ok: true, status: 'moved' } } : {}),
+    })
+    const merging = prSaved({ status: 'merging', stage: 'merge', pr: { ...PR_STATE, ready: true }, step: { kind: 'merge', launched: false } })
+    await resumeSaved($, h, { ...merging, mergeQueue: ['app-1'] })
+    const saved = stateOf(h)
+    expect(h.inflowArgv.find((a) => a[1] === 'adopt')).toContain('--end-run')
+    expect(h.spawned.length).toBe(works ? 1 : 0)
+    if (!works) expect(saved.tickets['app-1'].escalation.reason).toContain('could not be brought into the worktree')
+  })
+}
+
+test('a pr drive that cannot run escalates the bead', async ($: any, on: any) => {
+  const h = engine(on)
+  await resumeSaved($, h, prSaved({ stage: 'pull_request', visits: { pull_request: 1 }, pr: PR_STATE, step: { kind: 'pr', visit: 1, launched: true, startedAt: 0 } }))
+  const t = stateOf(h).tickets['app-1']
+  expect([t.status, t.escalation.stage]).toEqual(['escalated', 'pull_request'])
+  expect(t.escalation.reason).toContain('unexpected pr drive')
+  expect(t.escalation.reason).toContain(PR_URL)
+})
+
+test('dropping a bead with a pull request calls pr drop before the worktree is removed, and its warnings are kept', async ($: any, on: any) => {
+  const h = engine(on, { 'pr drop': { ok: true, status: 'dropped', adopted: null, closed: 7, warnings: ['not adopted'] } })
+  h.files.set('/repo/.claude/worktrees/r1/app-1', '')
+  await resumeSaved($, h, answering())
+  await $.command.run({ command: 'inflow', args: 'drop app-1 --dependents=drop out of scope' })
+  await settle()
+  const own = h.inflowCalls.filter((c) => /^(pr|git) /.test(c) && c.endsWith('app-1'))
+  expect(own).toEqual(['pr drop app-1', 'git cleanup app-1'])
+  expect(h.inflowCalls).not.toContain('pr drop app-2')
+  expect(h.inflowArgv.find((a) => a[0] === 'pr')).toEqual(['pr', 'drop', '--run-id', 'r1', '--bead', 'app-1', '--reason', 'out of scope'])
+  expect(h.inflowArgv.find((a) => a[1] === 'cleanup')).toContain('--keep-branch')
+  expect(stateOf(h).tickets['app-1'].warnings).toEqual(['not adopted'])
+})
+
+/** The last bead of a run with pull requests on merges; pr finish answers as given. */
+async function lastBeadWithPullRequests($: any, on: any, answer: unknown) {
+  const h = engine(on, { 'pr drive': PR_READY, 'pr complete': { ok: true, status: 'completed', branchKept: null, deletedRefs: [] }, 'pr finish': answer })
+  const saved = prSaved()
+  saved.tickets['app-2'] = { ...saved.tickets['app-2'], status: 'merged', mergeCommit: 'c0' }
+  saved.tickets['app-1'].dependsOn = []
+  await resumeSaved($, h, saved)
+  await finishAgent($, 'done', 'Done.')
+  await settle()
+  return h
+}
+
+test('with pull requests on, the last bead merging opens the final pull request and the message names it', async ($: any, on: any) => {
+  const h = await lastBeadWithPullRequests($, on, { ok: true, status: 'pull_request', branch: 'main', number: 20, url: 'https://github.com/owner/app/pull/20', created: true, closes: ['group/app#1'] })
+  expect(h.inflowCalls.filter((c) => c === 'make finish' || c === 'pr finish')).toEqual(['make finish', 'pr finish'])
+  expect(h.inflowArgv.find((a) => a[0] === 'pr' && a[1] === 'finish')).toEqual(['pr', 'finish', '--run-id', 'r1'])
+  const final = h.prompts.filter((n) => n.includes('is complete'))
+  expect(final.length).toBe(1)
+  expect(final[0]).toContain('main has been pushed to origin.')
+  expect(final[0]).not.toContain('nothing was pushed')
+  expect(final[0]).toContain('Final pull request: https://github.com/owner/app/pull/20 (opened)')
+})
+
+test('with pull requests on, a failed final step is named with the file to use, and so is a command that cannot run', async ($: any, on: any) => {
+  const failed = await lastBeadWithPullRequests($, on, { ok: true, status: 'failed', branch: 'main', notDone: 'the final pull request was not opened: HTTP 502', file: '/repo/.claude/inflow-runs/r1/final-pr.md', closed: [] })
+  const text = failed.prompts.find((n) => n.includes('is complete'))!
+  expect(text).toContain('Not done after three tries: the final pull request was not opened: HTTP 502')
+  expect(text).toContain('The title and text to use are in /repo/.claude/inflow-runs/r1/final-pr.md')
+})
+
+test('with pull requests on, a pr finish that cannot run still ends the run with a message', async ($: any, on: any) => {
+  const h = await lastBeadWithPullRequests($, on, { ok: false, error: { kind: 'x', message: 'gh is not signed in' } })
+  const text = h.prompts.find((n) => n.includes('is complete'))!
+  expect(text).toContain('inflow pr finish could not run: gh is not signed in')
+  expect(text).toContain('no text was saved')
+  expect(text).not.toContain('nothing was pushed')
+  expect(text).toContain('main has been pushed to origin.')
+})
+
+test('with the setting off the run never calls pr finish and still says nothing was pushed', async ($: any, on: any) => {
+  const h = engine(on)
+  const saved = savedRun()
+  saved.tickets['app-2'] = { ...saved.tickets['app-2'], status: 'merged', mergeCommit: 'c0' } as any
+  saved.tickets['app-1']!.dependsOn = []
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
+  await $.session.start(start())
+  await $.command.run({ command: 'inflow', args: 'resume' })
+  await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'Done.', agentId: 'ag-1' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
+  await settle()
+  expect(h.inflowCalls).not.toContain('pr finish')
+  expect(h.prompts[0]).toContain('nothing was pushed')
 })
