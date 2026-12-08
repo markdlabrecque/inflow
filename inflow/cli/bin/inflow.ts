@@ -15,6 +15,7 @@ import { makePreflight } from '../src/make/preflight.ts';
 import { adoptPushed } from '../src/pr/adopt.ts';
 import { completeBead } from '../src/pr/complete.ts';
 import { driveBead } from '../src/pr/drive.ts';
+import { publishEvidence } from '../src/pr/evidence.ts';
 import { dropPullRequest } from '../src/pr/drop.ts';
 import { asOnlyDrive, stopDrive } from '../src/pr/stop-drive.ts';
 import { syncIntegration } from '../src/pr/remote.ts';
@@ -72,6 +73,8 @@ const USAGE = `inflow: deterministic steps for /inflow:plan and /inflow:make. Ev
                                  (stopped when another call for the bead replaced it)
   inflow pr adopt --run-id ID --bead ID [--end-run]    bring the pushed commits into the bead's worktree
   inflow pr complete --run-id ID --bead ID [--no-wait]    after the merge: completed (its branch on GitHub is deleted) | waiting
+  inflow pr evidence --run-id ID --bead ID [--merge-commit SHA]    write or update the bead's one inflow comment on its pull request
+                                 ok | media_missing (a screenshot or video bead whose pull request has none; checked before the merge only)
   inflow pr drop --run-id ID --bead ID --reason TEXT    stop its no-mistakes run and close its pull request; the branch stays
 
 Every command takes --repo PATH (default: the repository containing the current folder).
@@ -101,6 +104,7 @@ const OPTIONS = {
   'pull-request': { type: 'boolean' },
   'end-run': { type: 'boolean' },
   'no-wait': { type: 'boolean' },
+  'merge-commit': { type: 'string' },
   help: { type: 'boolean', short: 'h' },
 } as const;
 
@@ -341,6 +345,13 @@ async function main(argv: string[]): Promise<{ code: number; out: unknown; raw?:
 
     case 'pr complete': {
       const r = await completeBead({ repo, cfg: requireConfig(repo), runId: need(values, 'run-id'), bead: bead(), ...(values['no-wait'] ? { maxMs: 0 } : {}) });
+      return { code: 0, out: { ok: true, ...r } };
+    }
+
+    case 'pr evidence': {
+      const mergeCommit = values['merge-commit'];
+      if (mergeCommit !== undefined && !/^[0-9a-f]{7,64}$/.test(mergeCommit)) throw new InflowError('bad_argument', '--merge-commit must be a commit id');
+      const r = publishEvidence({ repo, cfg: requireConfig(repo), runId: need(values, 'run-id'), bead: bead(), ...(mergeCommit ? { mergeCommit } : {}) });
       return { code: 0, out: { ok: true, ...r } };
     }
 

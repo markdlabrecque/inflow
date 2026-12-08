@@ -58,6 +58,13 @@ no-mistakes run has ended. It then deletes the bead's branch on GitHub (`branchK
 `refs/inflow/<run>/<bead>/`. After 60 seconds, or at once with `--no-wait`, it prints `waiting` with the `reason`
 and removes nothing.
 
+`inflow pr evidence --run-id ID --bead ID [--merge-commit SHA]` writes the bead's one inflow comment on its pull request,
+or updates it: the gates, the no-mistakes rounds, the findings that needed a decision, and the exceptions approved. With
+`--merge-commit` it adds the merge commit and the gates that passed on it, and leaves the rest of the comment as it was. Before the merge it prints `media_missing`
+(`needed`, `message`) when a bead marked `screenshot` or `video` has none in the description or in a comment by someone
+other than inflow; it writes nothing then. It fails, so the bead escalates, if the comment can't be written or, before
+the merge, the no-mistakes run or its rounds can't be read.
+
 `inflow pr drop --reason TEXT` stops the bead's no-mistakes run, brings its commits into the bead's branch when that is
 safe, and closes an open pull request with the reason as a comment. The branch stays, here and on GitHub. What could not
 be done is in `warnings`.

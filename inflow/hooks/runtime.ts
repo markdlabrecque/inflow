@@ -479,7 +479,14 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
       case 'pr': {
         const r = await inflow($, root, ['pr', 'drive', ...run, '--integration-branch', s.integration.branch, '--ci-timeout-ms', String(s.config.pullRequests.ciTimeoutMs)]);
         if (r.code !== 0) throw new Error(`the pull request step failed: ${inflowError(r)}`);
-        await mutate($, (st, now) => m.onPrFinished(st, a.iid, a.visit, r.out as m.PrResult, now));
+        let result = r.out as m.PrResult;
+        if (result.status === 'ready') {
+          // Before the merge: the evidence comment, and a picture or video where the bead needs one. Either failing sends the bead back to a person.
+          const ev = await inflow($, root, ['pr', 'evidence', ...run]);
+          const why = ev.code !== 0 ? `the evidence comment could not be written on the pull request: ${inflowError(ev)}` : ev.out?.status === 'media_missing' ? String(ev.out.message ?? 'the pull request has no screenshot or video') : null;
+          if (why) result = { status: 'failed', reason: why, url: result.url, ...(result.unfixed ? { unfixed: result.unfixed } : {}) };
+        }
+        await mutate($, (st, now) => m.onPrFinished(st, a.iid, a.visit, result, now));
         return;
       }
 
@@ -505,6 +512,12 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
           if (doneFailed) warnings.push(`done label not written on ${a.label}: ${inflowError(label)}`);
         }
         if (s.tickets[a.iid]!.pr) {
+          // The comment gets the merge commit and the gates that passed on it. The pull request is merged, so a failure is a warning.
+          const mergeCommit = s.tickets[a.iid]!.mergeCommit;
+          if (mergeCommit) {
+            const ev = await inflow($, root, ['pr', 'evidence', ...run, '--merge-commit', mergeCommit]).catch((e: Error) => ({ code: 1, out: { error: { message: e.message } } }) as InflowOut);
+            if (ev.code !== 0) warnings.push(`the evidence comment was not updated after the merge: ${inflowError(ev)}`);
+          }
           // The merge is pushed, so beads that wait for this one start now. The worktree stays until the pull
           // request is completed; when this ends the run, finishRun makes the same try.
           await mutate($, (st, now) => {

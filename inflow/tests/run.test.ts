@@ -173,11 +173,12 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
       'git gate': { ok: true, status: 'pass', results: [], failure: null },
       'git cleanup': { ok: true },
       'git reconcile': { ok: true, consistent: true, problems: [] },
+      'pr evidence': { ok: true, status: 'ok', number: 7, commentId: 1, created: true },
     }
     // An array answers call by call (the last one repeats).
     const given = Array.isArray(answers[cmd]) ? (answers[cmd] as unknown[])[Math.min(h.inflowCalls.filter((c) => c === cmd || c.startsWith(`${cmd} `)).length - 1, (answers[cmd] as unknown[]).length - 1)] : answers[cmd]
     const out = cmd === 'git merge' && !answers[cmd] ? { ok: true, status: 'merged', commit: `c${++merges}` } : (given ?? defaults[cmd])
-    const code = out && !(cmd === 'git cleanup' && (out as any).ok === false) ? 0 : 1
+    const code = out && !(['git cleanup', 'pr evidence'].includes(cmd) && (out as any).ok === false) ? 0 : 1
     yield { stream: 'stdout', text: JSON.stringify(out ?? { ok: false, error: { kind: 'x', message: `unexpected ${cmd}` } }) }
     return { value: { code, signal: null } }
   })
@@ -1220,7 +1221,7 @@ test('with pull requests a bead goes through pr drive instead of review, and its
   await finishAgent($, 'done', 'Done.')
   await settle()
   const own = h.inflowCalls.filter((c) => c.endsWith(' app-1'))
-  expect(own).toEqual(['git gate app-1', 'pr drive app-1', 'git merge app-1', 'beads close app-1', 'pr complete app-1', 'git cleanup app-1'])
+  expect(own).toEqual(['git gate app-1', 'pr drive app-1', 'pr evidence app-1', 'git merge app-1', 'beads close app-1', 'pr evidence app-1', 'pr complete app-1', 'git cleanup app-1'])
   // app-2 depends on app-1 and starts once the merge is pushed, without waiting for GitHub.
   expect(h.inflowCalls.indexOf('git start app-2')).toBeLessThan(h.inflowCalls.indexOf('git cleanup app-1'))
   expect(h.inflowArgv.find((a) => a[1] === 'drive')).toEqual(['pr', 'drive', '--run-id', 'r1', '--bead', 'app-1', '--integration-branch', 'main', '--ci-timeout-ms', '60000'])
@@ -1229,6 +1230,43 @@ test('with pull requests a bead goes through pr drive instead of review, and its
   const t = stateOf(h).tickets['app-1']
   expect([t.status, t.keptWorktree]).toEqual(['merged', null])
   expect(t.warnings).toEqual(['its branch was kept on GitHub: it has more commits'])
+})
+
+test('the evidence comment is asked for before the merge and again with the merge commit', async ($: any, on: any) => {
+  const h = engine(on, { 'pr drive': PR_READY, 'pr complete': { ok: true, status: 'completed', branchKept: null, deletedRefs: [] } })
+  await resumeSaved($, h, prSaved())
+  await finishAgent($, 'done', 'Done.')
+  await settle()
+  const calls = h.inflowArgv.filter((a) => a[1] === 'evidence')
+  expect(calls.map((a) => a.includes('--merge-commit'))).toEqual([false, true])
+  expect(calls[1]![calls[1]!.indexOf('--merge-commit') + 1]).toBe(stateOf(h).tickets['app-1'].mergeCommit)
+})
+
+test('a pull request without its screenshot escalates the bead before the merge, and says what to add', async ($: any, on: any) => {
+  const message = `pull request #7 has no screenshot. Add a screenshot (an image or a video) to the pull request's description, or as a comment from someone other than inflow, then retry. ${PR_URL}`
+  const h = engine(on, { 'pr drive': PR_READY, 'pr evidence': { ok: true, status: 'media_missing', needed: 'screenshot', url: PR_URL, message } })
+  await resumeSaved($, h, prSaved({ stage: 'pull_request', visits: { pull_request: 1 }, pr: PR_STATE, step: { kind: 'pr', visit: 1, launched: true, startedAt: 0 } }))
+  const t = stateOf(h).tickets['app-1']
+  expect([t.status, t.escalation.stage]).toEqual(['escalated', 'pull_request'])
+  expect(t.escalation.reason).toContain('has no screenshot')
+  expect(h.inflowCalls).not.toContain('git merge app-1')
+})
+
+test('an evidence comment that cannot be written escalates before the merge', async ($: any, on: any) => {
+  const h = engine(on, { 'pr drive': PR_READY, 'pr evidence': { ok: false, error: { kind: 'tracker_failed', message: 'gh api failed' } } })
+  await resumeSaved($, h, prSaved({ stage: 'pull_request', visits: { pull_request: 1 }, pr: PR_STATE, step: { kind: 'pr', visit: 1, launched: true, startedAt: 0 } }))
+  const t = stateOf(h).tickets['app-1']
+  expect(t.status).toBe('escalated')
+  expect(t.escalation.reason).toContain('evidence comment could not be written')
+  expect(h.inflowCalls).not.toContain('git merge app-1')
+})
+
+test('an evidence comment that cannot be updated after the merge is a warning', async ($: any, on: any) => {
+  const h = engine(on, { 'pr evidence': { ok: false, error: { kind: 'tracker_failed', message: 'gh api failed' } }, 'pr complete': { ok: true, status: 'completed', branchKept: null, deletedRefs: [] } })
+  await resumeSaved($, h, prSaved({ status: 'merging', stage: 'merge', pr: { ...PR_STATE, ready: true }, step: { kind: 'finishing', launched: false }, mergeCommit: 'c1' }))
+  const t = stateOf(h).tickets['app-1']
+  expect(t.status).toBe('merged')
+  expect(t.warnings.join()).toContain('evidence comment was not updated after the merge: gh api failed')
 })
 
 test('a worktree is kept while pr complete says waiting, and a resume asks again before cleaning up', async ($: any, on: any) => {
