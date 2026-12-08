@@ -376,7 +376,7 @@ Linux and macOS, x64 and arm64. Code uses Node rather than shell tools; the only
   a graph of four beads run in dependency order through real git merges, a dropped blocker, resume after a crash, and
   a run from a linked worktree.
 - Mod tests (`claude plugin test`): commands, tools, board, preview and start.
-- GitHub Actions runs all of them on Linux and macOS runners.
+- GitHub Actions runs all of them on Linux x64 and arm64 runners for every pull request and every push to main, and also on macOS x64 and arm64 runners for a pull request from this repository's `develop` into `main`.
 
 ## Assumptions
 

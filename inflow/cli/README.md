@@ -33,13 +33,26 @@ run changed the project's beads since the run's last bead write, the output also
 `changedOutside: [{ id, change: 'added' | 'deleted' | 'changed', fields }]`, reported once. If the check itself fails,
 the write still counts and the output has `outsideCheckError`, next to any changes found before the write. Beads the run wrote are left out of the next check. The run's own writes are never reported.
 
+## Pull requests
+
+`inflow pr drive` starts no-mistakes on a bead, or rejoins the run or pull request it already has, and polls until one
+`status`: `ready` (`number`, `url`, `head`), `gate` (`step`, `findings`), `failed` (`reason`) or `timed_out`
+(`waitingFor`, `url`). `--ci-timeout-ms` (default 30 minutes) counts from when the pull request's current head was
+first seen; a call never lasts more than 3 hours.
+
+`inflow pr adopt` brings the pushed commits into the bead's worktree and prints `current`, `fast_forwarded` or
+`moved`. After a rebase it moves the branch and keeps the old commit under `refs/inflow/<run>/<bead>/`. It fails with
+`unseen_work`, changing nothing, when uncommitted changes or commits no-mistakes never saw would be lost. `--end-run`
+stops an active no-mistakes run first and takes back its unpushed commits. Those stay when the pull request is still on
+a commit the worktree had before.
+
 ## Data
 
 - `${CLAUDE_PLUGIN_DATA}/bd/1.3.4/bd`: inflow's copy of `bd`; `dolt-root/` holds Dolt's config, so nothing goes to `~`.
 - `<main worktree>/.beads/`: the beads database, excluded through `.git/info/exclude`.
 - `<git common dir>/inflow/`: `tickets.json` (what plan read and wrote on each ticket), `active-run.json`, and `beads-seen.json` (the beads the run last saw, removed with the marker).
 - `.claude/inflow-runs/<run-id>/<bead>/`: `bead.json`, `bead.md`, `gates.json` (gate records by tree hash),
-  `gates/<gate>-<n>.log` (plus `gates/failed-<n>.log`, the combined log when several gates fail in one run), `setup.log`, `teardown.log`, and the mod's `state.json`. Worktrees go under `worktree.root`.
+  `gates/<gate>-<n>.log` (plus `gates/failed-<n>.log`, the combined log when several gates fail in one run), `setup.log`, `teardown.log`, with pull requests `intent.md` (what no-mistakes is told) and `pr.json` (the pull request and every commit no-mistakes has seen), and the mod's `state.json`. Worktrees go under `worktree.root`.
   Both folders should be gitignored; `inflow check` warns if not.
 
 ## Tests

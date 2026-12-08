@@ -12,6 +12,8 @@ import { applyLabelEvent, LABEL_EVENTS, type LabelEvent } from '../src/labels.ts
 import { claimBead, closeBead, detachBead, dropBead, fetchBead, finishRun, outsideFields, runBeadIds, startRun, syncBeads } from '../src/make/beads.ts';
 import { withOutsideCheck } from '../src/make/outside.ts';
 import { makePreflight } from '../src/make/preflight.ts';
+import { adoptPushed } from '../src/pr/adopt.ts';
+import { driveBead } from '../src/pr/drive.ts';
 import { syncIntegration } from '../src/pr/remote.ts';
 import { mergeTicket } from '../src/merge.ts';
 import { checkBead } from '../src/paths.ts';
@@ -61,6 +63,10 @@ const USAGE = `inflow: deterministic steps for /inflow:plan and /inflow:make. Ev
   inflow git cleanup --run-id ID --bead ID --integration-branch BRANCH [--keep-branch] [--force]
   inflow git reconcile --run-id ID
 
+  inflow pr drive --run-id ID --bead ID --integration-branch BRANCH [--ci-timeout-ms N]
+                                 run no-mistakes on the bead, or rejoin it, until: ready | gate | failed | timed_out
+  inflow pr adopt --run-id ID --bead ID [--end-run]    bring the pushed commits into the bead's worktree
+
 Every command takes --repo PATH (default: the repository containing the current folder).
 Exit code 0 means the command ran; check "status" for outcomes such as conflict or gate_failed.
 Exit code 1 means it could not run: { ok: false, error: { kind, message, details } }.`;
@@ -84,6 +90,8 @@ const OPTIONS = {
   file: { type: 'string' },
   title: { type: 'string' },
   'body-file': { type: 'string' },
+  'ci-timeout-ms': { type: 'string' },
+  'end-run': { type: 'boolean' },
   help: { type: 'boolean', short: 'h' },
 } as const;
 
@@ -291,6 +299,26 @@ async function main(argv: string[]): Promise<{ code: number; out: unknown; raw?:
     case 'git reconcile': {
       const cfg = requireConfig(repo);
       return { code: 0, out: { ok: true, ...reconcile(repo, cfg, need(values, 'run-id')) } };
+    }
+
+    // The pr commands take pull_requests values as flags: a merge can change the workflow file during a run.
+    case 'pr drive': {
+      const ms = values['ci-timeout-ms'];
+      if (ms !== undefined && !/^[1-9]\d*$/.test(ms)) throw new InflowError('bad_argument', '--ci-timeout-ms must be a whole number of milliseconds above 0');
+      const r = await driveBead({
+        repo,
+        cfg: requireConfig(repo),
+        runId: need(values, 'run-id'),
+        bead: bead(),
+        integrationBranch: need(values, 'integration-branch'),
+        ...(ms === undefined ? {} : { ciTimeoutMs: Number(ms) }),
+      });
+      return { code: 0, out: { ok: true, ...r } };
+    }
+
+    case 'pr adopt': {
+      const r = adoptPushed({ repo, cfg: requireConfig(repo), runId: need(values, 'run-id'), bead: bead(), endRun: values['end-run'] ?? false });
+      return { code: 0, out: { ok: true, ...r } };
     }
 
     default:
