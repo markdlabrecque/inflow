@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { isOtherRepo } from '../hooks/core/other-repo.ts';
@@ -71,16 +71,17 @@ test('a clone whose working tree is the checkout, or the folder above it, is ref
   }
 });
 
-test('a folder whose .git/refs links into the checkout is refused', async () => {
+test('a folder whose .git/refs or .git/refs/heads links into the checkout is refused', async () => {
   const repo = makeRepo();
   const base = tmp();
-  const clone = join(base, 'clone');
-  sh(base, 'clone', '-q', repo, clone);
-  assert.equal(await isOtherRepo(engine, repo, [clone]), true);
-  rmSync(join(clone, '.git', 'refs'), { recursive: true });
-  symlinkSync(join(repo, '.git', 'refs'), join(clone, '.git', 'refs'));
-  writeFileSync(join(clone, 'x'), '');
-  assert.equal(await isOtherRepo(engine, repo, [clone]), false);
+  for (const [name, linked] of [['a', 'refs'], ['b', 'refs/heads']] as const) {
+    const clone = join(base, `clone-${name}`);
+    sh(base, 'clone', '-q', repo, clone);
+    assert.equal(await isOtherRepo(engine, repo, [clone]), true);
+    rmSync(join(clone, '.git', linked), { recursive: true });
+    symlinkSync(join(repo, '.git', linked), join(clone, '.git', linked));
+    assert.equal(await isOtherRepo(engine, repo, [clone]), false, linked);
+  }
 });
 
 test('a failing engine is not another repository', async () => {

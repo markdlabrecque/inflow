@@ -457,7 +457,7 @@ test('git checkout in another repository is allowed when git says it is another 
   // Scripted git: the run's repository is /repo; a folder named in a -C chain ending in `target` is wherever `answers` puts it.
   let target = '/clone'
   const asked: string[][] = []
-  const where = (top: string) => `${top}\n${top}/.git\n${top}/.git/refs\n`
+  const where = (top: string) => `${top}\n${top}/.git\n${top}/.git/refs/heads\n`
   h.git = (argv) => {
     if (argv[0] !== 'git') return undefined
     if (argv.includes('worktree')) return 'worktree /repo\n'
