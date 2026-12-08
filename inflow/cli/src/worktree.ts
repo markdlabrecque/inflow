@@ -1,9 +1,9 @@
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, rmdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Config } from './config.ts';
 import { InflowError } from './errors.ts';
 import { runShell } from './exec.ts';
-import { branchExists, git, gitRaw, isAncestor, resolveCommit } from './git.ts';
+import { allChanges, branchExists, git, gitRaw, isAncestor, resolveCommit } from './git.ts';
 import { hookEnv } from './hooks-env.ts';
 import { branchName, beadDir, worktreePath } from './paths.ts';
 
@@ -64,6 +64,17 @@ export async function cleanupTicket(opts: {
   const branch = branchName(cfg, runId, ticket);
   const worktree = worktreePath(repo, cfg, runId, ticket);
   let teardown: CleanupResult['teardown'] = null;
+  // Check before teardown: nothing is run against a worktree that will be kept.
+  if (!opts.force && existsSync(worktree)) {
+    const changes = allChanges(worktree);
+    if (changes.length) {
+      throw new InflowError(
+        'worktree_dirty',
+        `${worktree} has changes git does not ignore, so it was kept: ${changes.join('; ')}`,
+        { path: worktree, files: changes },
+      );
+    }
+  }
   if (cfg.worktree.teardown && existsSync(worktree)) {
     const dir = beadDir(repo, runId, ticket);
     mkdirSync(dir, { recursive: true });
@@ -85,6 +96,11 @@ export async function cleanupTicket(opts: {
     worktreeRemoved = true;
   }
   gitRaw(repo, ['worktree', 'prune']);
+  try {
+    rmdirSync(join(worktree, '..')); // only succeeds when empty
+  } catch {
+    // Not empty, or already gone.
+  }
   let branchDeleted = false;
   if (!opts.keepBranch && branchExists(repo, branch)) {
     if (!isAncestor(repo, branch, opts.integrationBranch)) {

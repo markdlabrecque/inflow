@@ -6,7 +6,7 @@ import { buildRunState, runIdAt } from './core/start.ts';
 import type { Group } from './core/groups.ts';
 import { type Decision, type RunState } from './core/state.ts';
 import { bump, openBoard } from './board-state.ts';
-import { activeFile, beadWrite, board, loadActive, mutate, registerAgentTypes, rt, save, inflow, inflowError } from './runtime.ts';
+import { activeFile, beadWrite, board, loadActive, mutate, registerAgentTypes, retryKeptWorktrees, rt, save, inflow, inflowError } from './runtime.ts';
 
 /** Apply a decision from a command or the resolve tool: the one resolver. */
 export async function decide($: Engine, iid: string, d: Decision, source: 'command' | 'main'): Promise<string> {
@@ -134,6 +134,7 @@ export async function resume($: Engine): Promise<string> {
   rt.planned = null;
   await registerAgentTypes($, s.config);
   await mutate($, (st) => m.prepareResume(st));
+  await retryKeptWorktrees($);
   const fixed = corrected.length ? ['Corrected in beads to match the run:', ...corrected.map((c) => `- ${c.id}: ${c.from} to ${c.to}`)].join('\n') : '';
   return [`Resumed run ${s.runId}.`, fixed, board(s), needsDecision(s)].filter(Boolean).join('\n\n');
 }

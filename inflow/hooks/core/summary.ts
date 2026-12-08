@@ -15,6 +15,11 @@ function lastStage(t: Ticket): string | undefined {
   return undefined;
 }
 
+/** Lines for worktrees that cleanup left in place, one per bead. */
+export function keptLines(ts: Ticket[]): string[] {
+  return ts.filter((t) => t.keptWorktree).map((t) => `${t.ref}: worktree kept at ${t.keptWorktree!.path}: ${t.keptWorktree!.reason}`);
+}
+
 const ordered = (s: RunState) => s.order.map((i) => s.tickets[i]!);
 
 export function escalationText(s: RunState, t: Ticket): string {
@@ -34,7 +39,7 @@ export function haltedText(s: RunState): string {
   const dropped = ts.filter((t) => t.status === 'dropped');
   const stuck = ts.filter((t) => t.status === 'escalated' || t.status === 'blocked');
   const waiting = ts.filter((t) => t.status === 'waiting');
-  const warnings = ts.flatMap((t) => t.warnings.map((w) => `${t.ref}: ${w}`));
+  const warnings = [...ts.flatMap((t) => t.warnings.map((w) => `${t.ref}: ${w}`)), ...keptLines(ts)];
   return [
     `Workflow run ${s.runId} has halted: nothing is running and nothing else can start.`,
     ...merged.map((t) => `- merged ${t.ref} ${t.title} as ${t.mergeCommit?.slice(0, 10)}`),
@@ -56,7 +61,7 @@ export function completeText(s: RunState, epicNote: string): string {
   const ts = ordered(s);
   const merged = ts.filter((t) => t.status === 'merged');
   const dropped = ts.filter((t) => t.status === 'dropped');
-  const warnings = merged.flatMap((t) => t.warnings.map((w) => `${t.ref}: ${w}`));
+  const warnings = [...merged.flatMap((t) => t.warnings.map((w) => `${t.ref}: ${w}`)), ...keptLines(ts)];
   return [
     `Workflow run ${s.runId} is complete. ${s.integration.branch} has been updated locally and nothing was pushed.`,
     ...merged.map((t) => `- merged ${t.ref} ${t.title} as ${t.mergeCommit?.slice(0, 10)}`),

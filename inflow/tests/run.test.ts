@@ -171,9 +171,9 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
       'git reconcile': { ok: true, consistent: true, problems: [] },
     }
     // An array answers call by call (the last one repeats).
-    const given = Array.isArray(answers[cmd]) ? (answers[cmd] as unknown[])[Math.min(h.inflowCalls.filter((c) => c === cmd).length - 1, (answers[cmd] as unknown[]).length - 1)] : answers[cmd]
+    const given = Array.isArray(answers[cmd]) ? (answers[cmd] as unknown[])[Math.min(h.inflowCalls.filter((c) => c === cmd || c.startsWith(`${cmd} `)).length - 1, (answers[cmd] as unknown[]).length - 1)] : answers[cmd]
     const out = cmd === 'git merge' && !answers[cmd] ? { ok: true, status: 'merged', commit: `c${++merges}` } : (given ?? defaults[cmd])
-    const code = out ? 0 : 1
+    const code = out && !(cmd === 'git cleanup' && (out as any).ok === false) ? 0 : 1
     yield { stream: 'stdout', text: JSON.stringify(out ?? { ok: false, error: { kind: 'x', message: `unexpected ${cmd}` } }) }
     return { value: { code, signal: null } }
   })
@@ -1088,4 +1088,67 @@ test('start_run starts nothing when the sync succeeds but the second preflight f
   expect(started.result).toContain('not ready after that')
   expect(h.inflowCalls).toContain('make sync')
   expect(h.inflowCalls).not.toContain('make start')
+})
+
+const KEPT = { ok: false, error: { kind: 'worktree_dirty', message: '/repo/.claude/worktrees/r1/app-1 has changes git does not ignore, so it was kept: ?? scratch.txt' } }
+
+/** A run whose last bead, app-1, is about to report; app-2 has already merged. */
+function lastBead(h: Harness) {
+  const saved = savedRun()
+  saved.tickets['app-2'] = { ...saved.tickets['app-2'], status: 'merged', mergeCommit: 'c0' } as any
+  saved.tickets['app-1']!.dependsOn = []
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
+}
+const finishLast = async ($: any) => {
+  await $.session.start(start())
+  await $.command.run({ command: 'inflow', args: 'resume' })
+  await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'Done.', agentId: 'ag-1' })
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
+  await settle()
+}
+
+test('a kept worktree is tried again before the completion message, and its note goes once it is removed', async ($: any, on: any) => {
+  const h = engine(on, { 'git cleanup': [KEPT, { ok: true }] })
+  lastBead(h)
+  await finishLast($)
+  expect(h.inflowCalls.filter((c) => c === 'git cleanup app-1').length).toBe(2)
+  const state = JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!)
+  expect(state.tickets['app-1'].keptWorktree).toBeNull()
+  const final = h.prompts.find((n) => n.includes('Workflow run r1 is complete'))!
+  expect(final).not.toContain('worktree kept')
+})
+
+test('a worktree still kept at the end is listed in the completion message with its path and files', async ($: any, on: any) => {
+  const h = engine(on, { 'git cleanup': KEPT })
+  lastBead(h)
+  await finishLast($)
+  const state = JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!)
+  expect(state.status).toBe('complete')
+  expect(state.tickets['app-1'].keptWorktree.path).toBe('/repo/.claude/worktrees/r1/app-1')
+  expect(state.tickets['app-1'].keptWorktree.keepBranch).toBe(false)
+  const final = h.prompts.find((n) => n.includes('Workflow run r1 is complete'))!
+  expect(final).toContain('app-1: worktree kept at /repo/.claude/worktrees/r1/app-1')
+  expect(final).toContain('scratch.txt')
+})
+
+test('a resume tries kept worktrees again, clears the ones that are removed, and keeps the rest on the board', async ($: any, on: any) => {
+  const h = engine(on, { 'git cleanup': [{ ok: true }, KEPT] })
+  const saved: any = savedRun()
+  saved.tickets['app-1'] = { ...saved.tickets['app-1'], status: 'merged', step: null, stage: null, mergeCommit: 'c1', keptWorktree: { path: '/repo/.claude/worktrees/r1/app-1', reason: 'dirty', keepBranch: false } }
+  saved.tickets['app-2'] = { ...saved.tickets['app-2'], status: 'dropped', keptWorktree: { path: '/repo/.claude/worktrees/r1/app-2', reason: 'dirty', keepBranch: true } }
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
+  await $.session.start(start())
+  const r = await $.command.run({ command: 'inflow', args: 'resume' })
+  expect(h.inflowArgv.filter((a) => a[0] === 'git' && a[1] === 'cleanup').map((a) => [a[a.indexOf('--bead') + 1], a.includes('--keep-branch'), a.includes('--force')])).toEqual([
+    ['app-1', false, false],
+    ['app-2', true, false],
+    ['app-2', true, false], // the run is complete, so it tries once more before the message
+  ])
+  expect(r.text).not.toContain('app-1: worktree')
+  const state = JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!)
+  expect(state.tickets['app-1'].keptWorktree).toBeNull()
+  expect(state.tickets['app-2'].keptWorktree.path).toBe('/repo/.claude/worktrees/r1/app-2')
+  expect((await $.command.run({ command: 'inflow', args: 'status' })).text).toContain('worktree kept at /repo/.claude/worktrees/r1/app-2')
 })

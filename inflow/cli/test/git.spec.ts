@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { requireConfig } from '../src/config.ts';
@@ -235,6 +235,82 @@ test('cleanup removes worktree and merged branch, and keeps unmerged branches on
   const kept = await cleanupTicket({ repo, cfg, runId: RUN, ticket: '2', integrationBranch: 'main', keepBranch: true, force: false });
   assert.equal(kept.branchDeleted, false);
   assert.equal(sh(repo, 'rev-parse', '--verify', '-q', 'inflow/run1/2').length, 40);
+});
+
+test('cleanup keeps a worktree with an untracked file, never forces, and says which file', async () => {
+  const { repo, cfg, start, merge } = await setup();
+  const a = await start('1');
+  commitFile(a.worktree, 'a.txt', 'a\n');
+  await merge('1');
+  writeFileSync(join(a.worktree, 'scratch.txt'), 'mine\n');
+  const args = { repo, cfg, runId: RUN, ticket: '1', integrationBranch: 'main', keepBranch: false, force: false };
+  await assert.rejects(cleanupTicket(args), (e: any) => e.kind === 'worktree_dirty' && /scratch\.txt/.test(e.message) && e.details.path === a.worktree);
+  assert.ok(existsSync(join(a.worktree, 'scratch.txt')));
+  // Once the file is gone, a later try removes it.
+  rmSync(join(a.worktree, 'scratch.txt'));
+  const r = await cleanupTicket(args);
+  assert.deepEqual([r.worktreeRemoved, r.branchDeleted], [true, true]);
+});
+
+test('cleanup keeps a worktree with a modified tracked file', async () => {
+  const { repo, cfg, start, merge } = await setup();
+  const a = await start('1');
+  commitFile(a.worktree, 'a.txt', 'a\n');
+  await merge('1');
+  writeFileSync(join(a.worktree, 'a.txt'), 'changed\n');
+  await assert.rejects(
+    cleanupTicket({ repo, cfg, runId: RUN, ticket: '1', integrationBranch: 'main', keepBranch: true, force: false }),
+    /a\.txt/,
+  );
+  assert.ok(existsSync(a.worktree));
+});
+
+test('cleanup removes ignored files and the then-empty run folder', async () => {
+  const { repo, cfg, start, merge } = await setup();
+  const a = await start('1');
+  commitFile(a.worktree, 'a.txt', 'a\n');
+  await merge('1');
+  writeFileSync(join(a.worktree, '.gitignore'), 'out/\n');
+  sh(a.worktree, 'add', '.gitignore');
+  sh(a.worktree, 'commit', '-q', '-m', 'ignore');
+  await merge('1');
+  mkdirSync(join(a.worktree, 'out'));
+  writeFileSync(join(a.worktree, 'out', 'x.log'), 'x');
+  const r = await cleanupTicket({ repo, cfg, runId: RUN, ticket: '1', integrationBranch: 'main', keepBranch: false, force: false });
+  assert.equal(r.worktreeRemoved, true);
+  assert.ok(!existsSync(join(repo, '.claude/worktrees', RUN)), 'empty run folder removed');
+});
+
+test('cleanup leaves the run folder while another worktree is in it', async () => {
+  const { repo, cfg, start, merge } = await setup();
+  const a = await start('1');
+  const b = await start('2');
+  commitFile(a.worktree, 'a.txt', 'a\n');
+  await merge('1');
+  await cleanupTicket({ repo, cfg, runId: RUN, ticket: '1', integrationBranch: 'main', keepBranch: false, force: false });
+  assert.ok(existsSync(b.worktree));
+});
+
+test('a bead that depends on a merged one starts from a commit containing it', async () => {
+  const { repo, start, merge } = await setup();
+  const a = await start('1');
+  commitFile(a.worktree, 'a.txt', 'a\n');
+  await merge('1');
+  const b = await start('2');
+  assert.ok(existsSync(join(b.worktree, 'a.txt')));
+  assert.equal(b.base, sh(repo, 'rev-parse', 'main'));
+});
+
+test('reconcile: a bead finishing after a crash that removed its branch and worktree is not a problem', async () => {
+  const { repo, cfg } = await setup();
+  const head = sh(repo, 'rev-parse', 'main');
+  const stateFile = join(repo, '.claude/inflow-runs', RUN, 'state.json');
+  mkdirSync(join(repo, '.claude/inflow-runs', RUN), { recursive: true });
+  writeFileSync(
+    stateFile,
+    JSON.stringify({ runId: RUN, integration: { root: repo, branch: 'main', startHead: head, lastMergeHead: null }, tickets: { '1': { status: 'merging', step: { kind: 'finishing' } } } }),
+  );
+  assert.deepEqual(reconcile(repo, cfg, RUN), { consistent: true, problems: [] });
 });
 
 test('reconcile compares the saved run to git', async () => {
