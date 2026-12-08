@@ -8,12 +8,13 @@ export type ExecResult = { code: number; stdout: string; stderr: string };
 export function exec(
   cmd: string,
   args: string[],
-  opts: { cwd?: string; env?: NodeJS.ProcessEnv; input?: string } = {},
+  opts: { cwd?: string; env?: NodeJS.ProcessEnv; input?: string; timeoutMs?: number } = {},
 ): ExecResult {
   const r = spawnSync(cmd, args, {
     cwd: opts.cwd,
     env: opts.env ?? process.env,
     input: opts.input,
+    timeout: opts.timeoutMs,
     encoding: 'utf8',
     maxBuffer: 256 * 1024 * 1024,
   });
