@@ -98,6 +98,8 @@ export type RunState = {
   config: Config;
   /** The plan this run makes. */
   epic?: { id: string; title: string } | null;
+  /** Set when pull_requests is enabled. Optional: runs saved before it lack it. */
+  pullRequests?: { project: string; defaultBranch: string } | null;
   /** Tickets with beads in this run; openElsewhere means a bead of the ticket is outside the run and still open. */
   trackerTickets?: { key: string; beads: string[]; openElsewhere: boolean }[];
   /** Bead ids in dependency order. */

@@ -11,6 +11,7 @@ export type PreflightForRun = {
   epic: { id: string; title: string };
   beads: { id: string; title: string; dependsOn: string[]; model: 'haiku' | 'sonnet' | 'opus'; ticket: string | null; ticketUrl: string }[];
   tickets: { key: string; beads: string[]; openElsewhere: boolean }[];
+  pullRequests?: { project: string; defaultBranch: string } | null;
 };
 
 export const runIdAt = (now: number) => new Date(now).toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);
@@ -24,6 +25,7 @@ export function buildRunState(pf: PreflightForRun, runId: string, now: number): 
     integration: { root: pf.integration.root, branch: pf.integration.branch, startHead: pf.integration.head, lastMergeHead: null },
     config: pf.config,
     epic: pf.epic,
+    pullRequests: pf.pullRequests ? { project: pf.pullRequests.project, defaultBranch: pf.pullRequests.defaultBranch } : null,
     trackerTickets: pf.tickets.map((t) => ({ key: t.key, beads: t.beads, openElsewhere: t.openElsewhere })),
     order: pf.beads.map((b) => b.id),
     tickets: Object.fromEntries(

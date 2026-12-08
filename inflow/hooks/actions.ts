@@ -44,7 +44,18 @@ export async function startRun($: Engine): Promise<string> {
   if (fresh.out?.error || !fresh.out?.ok) {
     return ['Things changed since the preview.', refusal(fresh.out), '', 'Fix these, then run /inflow:make again.'].join('\n');
   }
-  const pf = fresh.out;
+  let pf = fresh.out;
+  if (pf.pullRequests) {
+    // Bring the integration branch level with origin, then check everything again on the result.
+    // Only this step writes to the remote, and it never forces.
+    const synced = await inflow($, p.root, ['make', 'sync', '--integration-branch', pf.integration.branch]);
+    if (synced.code !== 0) return `Nothing was started: the integration branch could not be synced with origin: ${inflowError(synced)}`;
+    const after = await preflightRun($, p.root, p.epic);
+    if (after.out?.error || !after.out?.ok) {
+      return ['The integration branch was synced, but things are not ready after that.', refusal(after.out), '', 'Fix these, then run /inflow:make again.'].join('\n');
+    }
+    pf = after.out;
+  }
   p.preflight = pf;
   const now = await $.clock.now();
   const runId = runIdAt(now);
