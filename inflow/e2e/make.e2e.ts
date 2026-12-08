@@ -7,10 +7,10 @@
 //   INFLOW_E2E_DATA=<dir> npm run test:e2e reuses a data folder that already holds it
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { after, test } from 'node:test';
+import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as m from '../hooks/core/machine.ts';
 import { beadDir, worktree as worktreeOf } from '../hooks/core/prompt.ts';
@@ -42,11 +42,6 @@ Object.assign(process.env, {
   CLAUDE_PLUGIN_DATA: dataDir,
 });
 delete process.env.INFLOW_FAKE_TRACKER;
-
-// The downloaded bd is about 150 MB, and /tmp is often memory with a quota. The small test repository stays, to look into a failure.
-after(() => {
-  if (!process.env.INFLOW_E2E_DATA) rmSync(dataDir, { recursive: true, force: true });
-});
 
 function sh(cwd: string, ...args: string[]): string {
   const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
