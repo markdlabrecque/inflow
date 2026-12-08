@@ -363,7 +363,9 @@ no-mistakes writes in each pull request.
 
 `{{bead.id}}`, `{{bead.title}}`, `{{bead.url}}` (ticket link, may be empty), `{{bead_file}}`, `{{handoff_dir}}`,
 `{{branch}}`, `{{worktree}}`, `{{integration_branch}}`, `{{visit}}`, `{{last_failure}}`. Merge messages take
-`{{bead.id}}`, `{{bead.title}}`, `{{bead.url}}`, `{{branch}}`, `{{integration_branch}}`.
+`{{bead.id}}`, `{{bead.title}}`, `{{bead.url}}`, `{{branch}}`, `{{integration_branch}}`. There, ticket references and
+@names in `{{bead.title}}` are broken with a zero-width space, so a title can't close a ticket or notify anyone. The
+rest of the message is used as written.
 
 ### Implementer model
 
