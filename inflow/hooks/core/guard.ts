@@ -4,8 +4,11 @@
 // procedure moves the integration branch.
 
 export type GuardContext =
-  /** stage: the workflow stage the agent works in. pullRequests: whether the run uses them, which adds the pull_request stage. */
-  | { kind: 'agent'; worktree: string; integrationRoot: string; cwd: string; stage?: string; pullRequests?: boolean }
+  /**
+   * stage: the workflow stage the agent works in. pullRequests: whether the run uses them, which adds the pull_request
+   * stage. mayApprove: no-mistakes is at its review step, or the person approved the failed step it stopped at.
+   */
+  | { kind: 'agent'; worktree: string; integrationRoot: string; cwd: string; stage?: string; pullRequests?: boolean; mayApprove?: boolean }
   /** endedAgent: a workflow agent the run stopped waiting for, which may still be running. */
   | { kind: 'main'; integrationRoot: string; cwd: string; endedAgent?: boolean };
 
@@ -636,7 +639,7 @@ const NM_READS = ['status', 'logs', 'rounds'];
 const NM_READ_FLAGS = ['--help', '-h', '--version'];
 
 /** Why an agent may not make this no-mistakes call, or null. */
-function agentNoMistakes(args: string[], stage: string | undefined, pullRequests: boolean): string | null {
+function agentNoMistakes(args: string[], stage: string | undefined, pullRequests: boolean, mayApprove: boolean): string | null {
   const [group, sub = '', ...rest] = args;
   const reads = group === 'axi' && NM_READS.includes(sub);
   const inStage = pullRequests && stage === 'pull_request';
@@ -648,6 +651,9 @@ function agentNoMistakes(args: string[], stage: string | undefined, pullRequests
   if (reads || (group === 'axi' && sub === 'answer')) return null;
   if (group === 'axi' && sub === 'respond') {
     const actions = rest.flatMap((a, i) => (a === '--action' ? [rest[i + 1] ?? ''] : a.startsWith('--action=') ? [a.slice('--action='.length)] : []));
+    if (actions.includes('approve') && !mayApprove) {
+      return 'no-mistakes axi respond --action approve is refused at this step: only the person can accept a step that did not pass. Have it fixed, or report ask_person.';
+    }
     if (actions.length && actions.every((a) => a === 'fix' || a === 'approve')) return null;
     return 'no-mistakes axi respond is allowed only with --action fix or --action approve.';
   }
@@ -660,7 +666,7 @@ export function checkBash(command: string, ctx: GuardContext): string | null {
   if (ctx.kind === 'agent' || ctx.endedAgent) {
     const [stage, pullRequests] = ctx.kind === 'agent' ? [ctx.stage, ctx.pullRequests ?? false] : [undefined, true];
     for (const args of noMistakesCalls(command)) {
-      const reason = agentNoMistakes(args, stage, pullRequests);
+      const reason = agentNoMistakes(args, stage, pullRequests, ctx.kind === 'agent' && ctx.mayApprove === true);
       if (reason) return reason;
     }
   }

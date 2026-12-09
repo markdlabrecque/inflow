@@ -1,7 +1,8 @@
 // The run's state machine. Every function takes the state, changes it in place and returns nothing
 // or the actions the executor must carry out. No engine calls, no clocks: `now` is passed in.
 import type { Config, Stage } from '../../cli/src/config-types.ts';
-import type { Decision, HistoryEntry, PrFinding, PrState, Report, RunState, Ticket } from './state.ts';
+import { sameCommit } from '../../cli/src/pr/commit.ts';
+import type { Decision, FailedStep, HistoryEntry, PrFinding, PrState, Report, RunState, Ticket } from './state.ts';
 
 export type Action =
   /** label: add the in-progress label to the bead's ticket (its first bead to start). */
@@ -29,14 +30,16 @@ export type GatesResult = { status: 'pass'; commit?: string } | { status: 'fail'
 export type MergeResult =
   | { status: 'merged'; commit: string }
   | { status: 'conflict'; files: string[] }
-  | { status: 'pr_changed'; reason: string; files?: string[] }
+  | { status: 'pr_changed'; reason: string }
   | { status: 'gate_failed'; failure: { gate: string | null; reason: string; log: string; failed?: string[] } };
 
 type GateFinding = Omit<PrFinding, 'step' | 'round' | 'runId'>;
-/** What "inflow pr drive" prints. unfixed: ask-user findings approved or declined without a fix. */
+type Override = FailedStep & { reason: string | null; description: string };
+/** What "inflow pr drive" prints. unfixed: ask-user findings approved or declined without a fix. overrides: failed steps that were let through. */
 export type PrResult =
-  | { status: 'ready'; number: number; url: string; head: string; unfixed?: PrFinding[] }
-  | { status: 'gate'; step: string | null; round: number | null; findings: GateFinding[]; noMistakesRun: string; url: string | null }
+  | { status: 'ready'; number: number; url: string; head: string; unfixed?: PrFinding[]; overrides?: Override[] }
+  | { status: 'gate'; step: string | null; round: number | null; findings: GateFinding[]; noMistakesRun: string; head?: string | null; url: string | null }
+  | { status: 'recheck'; reason: string; url: string | null }
   | { status: 'failed'; reason: string; url: string | null; unfixed?: PrFinding[] }
   | { status: 'timed_out'; waitingFor: string; url: string | null }
   /** Another call for the same bead took over. */
@@ -55,6 +58,8 @@ export const FAILS_PER_MODEL = 2;
 /** The built-in stage that sends a bead through no-mistakes, and how often a bead may enter it without a person. */
 export const PULL_REQUEST = 'pull_request';
 export const PR_MAX_VISITS = 10;
+/** How often a bead is checked by a new no-mistakes run without a person, after a branch moved or CI was repaired. */
+export const MAX_RECHECKS = 3;
 
 /** Saved runs from before the setting lack it. */
 export const prEnabled = (cfg: Config): boolean => cfg.pullRequests?.enabled === true;
@@ -150,6 +155,29 @@ export function waitingFor(s: RunState, t: Ticket): string {
   return on.length ? `waiting on ${on.join(', ')}` : 'waiting for a free slot';
 }
 
+const hasTurn = (s: RunState, t: Ticket) => s.prQueue?.[0]?.iid === t.iid;
+
+/** The beads ahead of one that waits for its turn at no-mistakes and the merge. Empty when it waits for none. */
+export function waitsBehind(s: RunState, t: Ticket): string[] {
+  if (!prEnabled(s.config) || (t.step?.kind !== 'pr' && t.step?.kind !== 'merge')) return [];
+  const queue = (s.prQueue ?? []).map((q) => q.iid);
+  return queue.slice(0, Math.max(queue.indexOf(t.iid), 0));
+}
+
+/** Join the queue, or keep the place in it. A person's decision puts the bead behind the current one and those answered earlier. */
+function joinTurn(s: RunState, t: Ticket, answered: boolean) {
+  const queue = (s.prQueue ??= []);
+  if (queue.some((q) => q.iid === t.iid)) return;
+  let at = queue.length;
+  if (answered && at) for (at = 1; queue[at]?.answered; ) at++;
+  queue.splice(at, 0, { iid: t.iid, answered });
+}
+
+/** Give up the turn, or the place in the queue. */
+function leaveTurn(s: RunState, t: Ticket) {
+  if (s.prQueue) s.prQueue = s.prQueue.filter((q) => q.iid !== t.iid);
+}
+
 /**
  * Whether a running run has stopped with work left: no bead is active or merging, none has a step in
  * progress, none can still start, and at least one is neither merged nor dropped. Read it after `schedule`.
@@ -196,7 +224,8 @@ export function goTo(s: RunState, t: Ticket, target: string, now: number, source
     return enterPr(s, t, now, source, detail, force);
   }
   if (target === 'merge') {
-    leaveStep(s, t);
+    leaveStep(s, t, true);
+    if (prEnabled(cfg)) joinTurn(s, t, force);
     t.status = 'merging';
     t.stage = 'merge';
     t.step = { kind: 'merge', launched: false };
@@ -219,6 +248,7 @@ export function goTo(s: RunState, t: Ticket, target: string, now: number, source
   leaveStep(s, t);
   if (target === IMPLEMENT) t.gatesPassed = null;
   if (t.pr) t.pr.ready = false;
+  if (t.pr && stage.kind === 'agent') t.pr.rechecks = 0;
   t.visits[target] = visit;
   t.status = 'active';
   t.stage = target;
@@ -238,7 +268,8 @@ function enterPr(s: RunState, t: Ticket, now: number, source: Source, detail: st
     t.stage = PULL_REQUEST; // So a retry comes back here.
     return escalate(s, t, `the pull request is still not merged after ${PR_MAX_VISITS} entries to ${PULL_REQUEST}${detail ? ` (${detail})` : ''}. ${prLink(t.pr, null)}`, now, 'scheduler');
   }
-  leaveStep(s, t);
+  leaveStep(s, t, true);
+  joinTurn(s, t, force);
   t.visits[PULL_REQUEST] = visit;
   t.status = 'active';
   t.stage = PULL_REQUEST;
@@ -246,10 +277,31 @@ function enterPr(s: RunState, t: Ticket, now: number, source: Source, detail: st
   log(t, now, source, 'entered stage', { stage: PULL_REQUEST, detail });
 }
 
+/** What was checked is not what would be merged: a new no-mistakes run, keeping the turn. */
+function recheck(s: RunState, t: Ticket, why: string, now: number, source: Source) {
+  const pr = t.pr!;
+  pr.ready = false;
+  if ((pr.rechecks ?? 0) >= MAX_RECHECKS) {
+    t.stage = PULL_REQUEST; // So a retry comes back here.
+    return escalate(s, t, `no-mistakes would have to check the bead again, after ${MAX_RECHECKS} rechecks: ${why}. ${prLink(pr, null)}`, now, source);
+  }
+  pr.rechecks = (pr.rechecks ?? 0) + 1;
+  goTo(s, t, PULL_REQUEST, now, source, why);
+}
+
 const prLink = (pr: PrState, url: string | null) => (url ?? pr.url ? `Pull request: ${url ?? pr.url}` : 'There is no pull request yet');
+
+const sameGate = (a: Omit<FailedStep, 'head'>, b: Omit<FailedStep, 'head'>) => a.runId === b.runId && a.step === b.step && a.round === b.round;
+
+/** The person's approval of the failed step no-mistakes is stopped at, if there is one. */
+export const gateApproval = (pr: PrState | null | undefined) => pr?.decisions.find((d) => d.approved && !!pr.gate && sameGate(d, pr.gate));
+
+/** Whether the agent answering findings may use "respond --action approve" at its gate. */
+export const mayApprove = (t: Ticket): boolean => t.pr?.gate?.step === 'review' || !!gateApproval(t.pr);
 
 /** Whether the person decided this finding: here, or when an earlier round of the same run raised the same one. */
 const personDecided = (pr: PrState, f: PrFinding) =>
+  pr.decisions.some((d) => d.approved && sameGate(d, f)) ||
   pr.decisions.some(
     (d) => d.by === 'person' && d.runId === f.runId && d.step === f.step && ((d.round === f.round && d.id === f.id) || (d.description === f.description && d.file === f.file)),
   );
@@ -273,7 +325,7 @@ export function onPrFinished(s: RunState, iid: string, visit: number, r: PrResul
   if (r.url) pr.url = r.url;
   if (r.status === 'gate') {
     const at = { step: r.step ?? 'unknown', round: r.round ?? 0, runId: r.noMistakesRun };
-    pr.gate = { ...at, findings: r.findings.map((f) => ({ ...f, ...at })) };
+    pr.gate = { ...at, head: r.head ?? null, findings: r.findings.map((f) => ({ ...f, ...at })) };
     pr.askUser = r.findings.filter((f) => f.action === 'ask-user').map((f) => f.id);
     t.step = { kind: 'agent', stage: PULL_REQUEST, visit, launched: false, agentId: null, nudged: false, startedAt: null };
     log(t, now, 'scheduler', 'no-mistakes needs a decision', { stage: PULL_REQUEST, detail: `${at.step}: ${r.findings.map((f) => f.id).join(', ') || 'no findings'}` });
@@ -281,6 +333,7 @@ export function onPrFinished(s: RunState, iid: string, visit: number, r: PrResul
   }
   pr.gate = null;
   pr.askUser = [];
+  if (r.status === 'recheck') return recheck(s, t, r.reason, now, 'scheduler');
   if (r.status === 'timed_out') return escalate(s, t, `timed out waiting for ${r.waitingFor}. ${prLink(pr, r.url)}`, now, 'scheduler');
   const open = (r.unfixed ?? []).filter((f) => !personDecided(pr, f));
   const accept = 'Retry accepts them as they are. To have them fixed, send the bead to a stage that changes code, with guidance';
@@ -288,6 +341,14 @@ export function onPrFinished(s: RunState, iid: string, visit: number, r: PrResul
   pr.number = r.number;
   if (open.length) {
     return escalate(s, t, `the pull request is ready, but findings for the person were left unfixed without the person's decision. ${prLink(pr, r.url)}. ${accept}`, now, 'scheduler', open);
+  }
+  // One at a time, so an approval is for one step.
+  const failed = (r.overrides ?? []).find((o) => !pr.decisions.some((d) => d.approved && d.runId === o.runId && d.step === o.step && sameCommit(d.head, o.head)));
+  if (failed) {
+    const { step, round, runId, head, reason, description } = failed;
+    const finding: PrFinding = { id: step, action: 'ask-user', severity: 'high', description: `${description}${reason ? `\nno-mistakes noted: ${reason}` : ''}`, step, round, runId };
+    const what = step === 'override' ? 'a step that did not pass was let through' : `its ${step} step did not pass and was let through`;
+    return escalate(s, t, `the pull request is ready, but ${what} without the person's approval for commit ${(head ?? r.head).slice(0, 12)}. ${prLink(pr, r.url)}. To have it fixed, send the bead to a stage that changes code, with guidance`, now, 'scheduler', [finding], { step, round, runId, head });
   }
   pr.ready = true;
   goTo(s, t, 'merge', now, 'scheduler', `pull request #${r.number} is ready`);
@@ -307,7 +368,8 @@ function onPrAnswer(s: RunState, t: Ticket, report: Report, now: number) {
   const named = gate.findings.filter((f) => names(report.summary, f.id));
   const whole: PrFinding = { id: gate.step, action: 'ask-user', severity: 'high', description: `no-mistakes stopped at its ${gate.step} step without a finding.`, step: gate.step, round: gate.round, runId: gate.runId };
   const open = [named, askUser, gate.findings, [whole]].find((x) => x.length)!;
-  escalate(s, t, report.summary, now, 'agent', open);
+  const { step, round, runId, head = null } = gate;
+  escalate(s, t, report.summary, now, 'agent', open, step === 'review' ? undefined : { step, round, runId, head });
 }
 
 function enterResolve(s: RunState, t: Ticket, now: number, files: string[], force = false) {
@@ -324,8 +386,8 @@ function enterResolve(s: RunState, t: Ticket, now: number, files: string[], forc
   log(t, now, 'merge', 'merge conflict', { stage: 'resolve_conflicts', detail: files.join(', ') });
 }
 
-/** Stop waiting for whatever the ticket was doing. */
-function leaveStep(s: RunState, t: Ticket) {
+/** Stop waiting for whatever the ticket was doing. keepTurn: it stays in the pull_request stage or goes on to the merge. */
+function leaveStep(s: RunState, t: Ticket, keepTurn = false) {
   const step = t.step;
   if ((step?.kind === 'agent' || step?.kind === 'resolve') && step.agentId) {
     if (!s.abandonedAgents.includes(step.agentId)) s.abandonedAgents.push(step.agentId);
@@ -334,15 +396,16 @@ function leaveStep(s: RunState, t: Ticket) {
     (s.stopQueue ??= []).push(step.agentId);
   }
   s.mergeQueue = s.mergeQueue.filter((iid) => iid !== t.iid);
+  if (!keepTurn) leaveTurn(s, t);
   t.step = null;
 }
 
-/** needsPerson: findings only the person may decide. The main conversation must ask before it resolves the bead. */
-export function escalate(s: RunState, t: Ticket, reason: string, now: number, source: Source, needsPerson: PrFinding[] = []): void {
+/** needsPerson: findings only the person may decide. The main conversation must ask before it resolves the bead. failedStep: what an approve accepts. */
+export function escalate(s: RunState, t: Ticket, reason: string, now: number, source: Source, needsPerson: PrFinding[] = [], failedStep?: FailedStep): void {
   const stage = t.stage;
   leaveStep(s, t);
   t.status = 'escalated';
-  t.escalation = { reason, stage, at: now, ...(needsPerson.length ? { needsPerson } : {}) };
+  t.escalation = { reason, stage, at: now, ...(needsPerson.length ? { needsPerson } : {}), ...(failedStep ? { failedStep } : {}) };
   log(t, now, source, 'escalated', { stage: stage ?? undefined, detail: reason });
 }
 
@@ -355,7 +418,9 @@ export function schedule(s: RunState, now: number): Action[] {
   const actions: Action[] = [];
   const tickets = s.order.map((iid) => ticket(s, iid));
 
-  let active = tickets.filter((t) => t.status === 'active').length;
+  // A bead waiting for its turn takes no slot. The one whose turn it is keeps its slot until its merge is pushed.
+  const pullRequests = prEnabled(s.config);
+  let active = tickets.filter((t) => (t.status === 'active' && !waitsBehind(s, t).length) || (pullRequests && t.step?.kind === 'merge' && hasTurn(s, t))).length;
   for (const t of tickets) {
     if (active >= s.config.defaults.maxParallel) break;
     if (t.status !== 'waiting') continue;
@@ -385,6 +450,7 @@ export function schedule(s: RunState, now: number): Action[] {
       step.startedAt = now;
       actions.push({ kind: 'gates', iid: t.iid, stage: step.stage, gates: stage?.kind === 'gate' ? stage.gates : [] });
     } else if (step.kind === 'pr') {
+      if (!hasTurn(s, t)) continue;
       step.launched = true;
       step.startedAt = now;
       actions.push({ kind: 'pr', iid: t.iid, visit: step.visit });
@@ -394,7 +460,8 @@ export function schedule(s: RunState, now: number): Action[] {
     }
   }
 
-  const head = s.mergeQueue[0] ? s.tickets[s.mergeQueue[0]] : undefined;
+  const next = pullRequests ? s.prQueue?.[0]?.iid : s.mergeQueue[0];
+  const head = next ? s.tickets[next] : undefined;
   if (head?.step?.kind === 'merge' && !head.step.launched) {
     head.step.launched = true;
     actions.push({ kind: 'merge', iid: head.iid });
@@ -546,6 +613,7 @@ export function onMergeFinished(s: RunState, iid: string, r: MergeResult, now: n
   if (r.status === 'merged') {
     t.mergeCommit = r.commit;
     s.integration.lastMergeHead = r.commit;
+    leaveTurn(s, t);
     t.step = { kind: 'finishing', launched: false };
     log(t, now, 'merge', 'merged', { detail: r.commit });
     return;
@@ -553,7 +621,7 @@ export function onMergeFinished(s: RunState, iid: string, r: MergeResult, now: n
   if (r.status === 'pr_changed' || (r.status === 'conflict' && prEnabled(s.config))) {
     const why = r.status === 'pr_changed' ? r.reason : `conflicts in ${r.files.join(', ')}`;
     log(t, now, 'merge', 'pull request changed', { detail: why });
-    return goTo(s, t, PULL_REQUEST, now, 'merge', why);
+    return recheck(s, t, why, now, 'merge');
   }
   if (r.status === 'conflict') return enterResolve(s, t, now, r.files);
   t.lastFailure = r.failure.log;
@@ -601,10 +669,15 @@ export type KeptAgent = { iid: string; stage: string | null; agentId: string; st
  * After a reload or restart: steps that were mid-process are relaunched. `busy` holds the steps whose work is still
  * running in this session: they are left alone, so their work is not started twice. `agents` are the session's live
  * agents: a step whose agent is among them keeps it, and is returned. An agent that is gone is replaced within the same
- * visit, unless it had reported: then its report is used.
+ * visit, unless it had reported: then its report is used. With pull requests on, a run saved without a queue gets one:
+ * the merging beads, then the others in the pull_request stage.
  */
 export function prepareResume(s: RunState, now: number, busy: ReadonlySet<object> = new Set(), agents: LiveAgent[] = []): KeptAgent[] {
   const kept: KeptAgent[] = [];
+  if (prEnabled(s.config) && !s.prQueue) {
+    const inStage = s.order.filter((iid) => isPrStage(s.config, s.tickets[iid]!.stage) && s.tickets[iid]!.step);
+    s.prQueue = [...new Set([...s.mergeQueue, ...inStage])].map((iid) => ({ iid, answered: false }));
+  }
   for (const t of Object.values(s.tickets)) {
     const step = t.step;
     if (!step || busy.has(step)) continue;
@@ -707,6 +780,10 @@ export function resolve(s: RunState, iid: string, d: Decision, now: number, sour
     const by = t.resolution ? ` by ${SOURCE_NAMES[t.resolution.by]} (${t.resolution.decision})` : '';
     return { ok: false, message: `${iid} is ${t.status}, not escalated: already resolved${by}. Nothing changed.` };
   }
+  const failedStep = t.status === 'escalated' ? t.escalation?.failedStep : undefined;
+  if (d.kind === 'approve' && !failedStep) {
+    return { ok: false, message: `${iid} has no failed no-mistakes step to approve. Nothing changed.` };
+  }
   if (d.kind === 'ask_user') {
     log(t, now, source, 'asked the person', { detail: d.question });
     if (needsPerson) t.escalation!.asked = true;
@@ -715,7 +792,7 @@ export function resolve(s: RunState, iid: string, d: Decision, now: number, sour
   const stage = t.escalation?.stage ?? null;
   const record = () => {
     t.resolution = { by: source, decision: d.kind, at: now };
-    log(t, now, source, `resolved: ${d.kind}`, { detail: 'guidance' in d && d.guidance ? d.guidance.slice(0, 300) : undefined });
+    log(t, now, source, `resolved: ${d.kind}`, { detail: ('guidance' in d ? d.guidance : d.kind === 'approve' ? d.reason : undefined)?.slice(0, 300) });
   };
   if (d.kind === 'block') {
     record();
@@ -731,14 +808,22 @@ export function resolve(s: RunState, iid: string, d: Decision, now: number, sour
     }
     target = d.stage;
   } else {
-    // retry: the stage it escalated in. Escalated before any stage (setup failed): start over.
+    // retry and approve: the stage it escalated in. Escalated before any stage (setup failed): start over.
     target = stage ?? '';
   }
   record();
   t.escalation = null;
   t.guidance = ('guidance' in d && d.guidance?.trim()) || null;
   // Sent to another stage, the code changes first, so the finding is still open if it comes back.
-  if (needsPerson && t.pr && [PULL_REQUEST, s.config.pullRequests.replaces, 'merge'].includes(target)) {
+  if (t.pr) t.pr.rechecks = 0;
+  if (t.pr && failedStep) {
+    // The latest answer on this step and commit is the one that counts.
+    t.pr.decisions = t.pr.decisions.filter((x) => !(x.approved && sameGate(x, failedStep) && (x.head ?? null) === failedStep.head));
+  }
+  if (d.kind === 'approve') {
+    const description = needsPerson?.map((f) => f.description).join('\n') ?? '';
+    t.pr!.decisions.push({ id: failedStep!.step, ...failedStep!, description, by: 'person', approved: true, note: d.reason?.trim() || 'no reason given' });
+  } else if (needsPerson && t.pr && !(failedStep && !t.pr.gate) && [PULL_REQUEST, s.config.pullRequests.replaces, 'merge'].includes(target)) {
     recordDecisions(t.pr, needsPerson, 'person', () => t.guidance ?? 'retry, with no comment');
   }
   if (!target) {
@@ -750,7 +835,7 @@ export function resolve(s: RunState, iid: string, d: Decision, now: number, sour
   // A person's decision gets one more visit even past max_visits, or it would escalate straight back.
   if (target === 'resolve_conflicts') enterResolve(s, t, now, [], true);
   else goTo(s, t, target, now, source, `resolved: ${d.kind}`, 0, true);
-  return { ok: true, message: `${iid} ${d.kind === 'retry' ? 'retries' : 'goes to'} ${target}.` };
+  return { ok: true, message: `${iid} ${d.kind === 'goto' ? 'goes to' : d.kind === 'approve' ? `goes on with its failed ${failedStep!.step} step approved, in` : 'retries'} ${target}.` };
 }
 
 /**

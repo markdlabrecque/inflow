@@ -38,10 +38,15 @@ the write still counts and the output has `outsideCheckError`, next to any chang
 ## Pull requests
 
 `inflow pr drive` starts no-mistakes on a bead, or rejoins the run or pull request it already has, and polls until one
-`status`: `ready` (`number`, `url`, `head`), `gate` (`step`, `findings`), `failed` (`reason`) or `timed_out`
-(`waitingFor`, `url`). `--ci-timeout-ms` (default 30 minutes) counts from when the pull request's current head was
+`status`: `ready` (`number`, `url`, `head`), `gate` (`step`, `findings`, `head`), `recheck` (`reason`), `failed`
+(`reason`) or `timed_out` (`waitingFor`, `url`). While no-mistakes watches a pull request whose checks pass, it runs
+`no-mistakes axi handoff`, again at each poll if that is refused; `ready` follows only once the run has ended on the pull
+request's head. `recheck` means the ended run did not check what would be merged: the pull request's branch moved, the
+commit lacks the latest integration branch, or CI was repaired with no test round after it. The next call then starts a
+new run. `--ci-timeout-ms` (default 30 minutes) counts from when the pull request's current head was
 first seen; a call never lasts more than 3 hours. `unfixed` lists the ask-user findings that were approved or declined
-without a fix; the run merges only when a person decided each of them. A bead has one `pr drive` at a time: a new one,
+without a fix; the run merges only when a person decided each of them. `overrides` lists the steps that did not pass and
+were let through (`step`, `round`, `runId`, `head`, `reason`); each needs the person's approval for that run and commit. A bead has one `pr drive` at a time: a new one,
 `pr adopt --end-run` and `pr drop` stop the earlier one, which prints `stopped`.
 
 `inflow pr adopt` brings the pushed commits into the bead's worktree and prints `current`, `fast_forwarded` or
@@ -50,9 +55,11 @@ without a fix; the run merges only when a person decided each of them. A bead ha
 stops an active no-mistakes run first and takes back its unpushed commits. Those stay when the pull request is still on
 a commit the worktree had before.
 
-`inflow git merge --pull-request` merges the commit `pr drive` reported ready and pushes the integration branch, never
-by force. Besides `merged` and `gate_failed` it prints `pr_changed` (`reason`, and `files` after a conflict) when the
-pull request has to become ready again. It fails with `unseen_work`, `integration_diverged`, or `push_refused` after
+`inflow git merge --pull-request` merges exactly the commit `pr drive` reported ready and pushes the integration branch,
+never by force. The commit must still be the pull request's latest and contain origin's integration branch, and the
+gates must pass on it; the integration branch is never merged into the bead. Besides `merged` and `gate_failed` it
+prints `pr_changed` (`reason`) when either branch moved, also during the gates or at the push. Nothing is merged then,
+and no-mistakes has to check the bead again. It fails with `unseen_work`, `integration_diverged`, or `push_refused` after
 undoing the local merge. Run it again after a crash: it pushes if needed and returns the merge that is already there.
 
 `inflow pr complete` prints `completed` once the merge is on origin, GitHub shows the pull request as merged and the
@@ -70,7 +77,8 @@ finished ticket, linking its pull requests, and closes it (`closed`). Each GitHu
 origin could not be checked) and exits 0; it exits 1 only when it cannot run.
 
 `inflow pr evidence --run-id ID --bead ID [--merge-commit SHA]` writes the bead's one inflow comment on its pull request,
-or updates it: the gates, the no-mistakes rounds, the findings that needed a decision, and the exceptions approved. With
+or updates it: the gates, the no-mistakes rounds, the findings that needed a decision, and the exceptions approved,
+with every step that did not pass, its commit, and who approved it and why. With
 `--merge-commit` it adds the merge commit and the gates that passed on it, and leaves the rest of the comment as it was. Before the merge it prints `media_missing`
 (`needed`, `message`) when a bead marked `screenshot` or `video` has none in the description or in a comment by someone
 other than inflow; it writes nothing then. It fails, so the bead escalates, if the comment can't be written or, before

@@ -299,7 +299,7 @@ test('malformed or deeply nested commands are still checked, and neither crash n
 });
 
 test('no-mistakes: only the pull_request stage answers it, only with fix or approve, never --yes', () => {
-  const stage: GuardContext = { ...agent, stage: 'pull_request', pullRequests: true };
+  const stage: GuardContext = { ...agent, stage: 'pull_request', pullRequests: true, mayApprove: true };
   const implement: GuardContext = { ...agent, stage: 'implement', pullRequests: true };
   const off: GuardContext = { ...agent, stage: 'pull_request', pullRequests: false };
   const ended: GuardContext = { ...main, endedAgent: true };
@@ -316,6 +316,11 @@ test('no-mistakes: only the pull_request stage answers it, only with fix or appr
   for (const c of answers) assert.ok(checkBash(`no-mistakes ${c}`, off), c);
   for (const c of ['/x/bin/no-mistakes axi abort', 'FOO=1 timeout 5 no-mistakes axi abort', 'bash -c "no-mistakes axi abort"', 'echo "$(no-mistakes axi abort)"', 'if no-mistakes axi abort; then ls; fi']) assert.ok(checkBash(c, stage), c);
   for (const c of ['which no-mistakes', 'grep -r no-mistakes src', 'echo "no-mistakes axi abort"']) assert.equal(checkBash(c, implement), null, c);
+  for (const mayApprove of [false, undefined]) {
+    const failed: GuardContext = { ...agent, stage: 'pull_request', pullRequests: true, mayApprove };
+    for (const c of ['--action approve', '--action=approve', '--action fix --action approve']) assert.match(checkBash(`no-mistakes axi respond ${c}`, failed)!, /only the person can accept a step/, c);
+    assert.equal(checkBash('no-mistakes axi respond --action fix --findings f1', failed), null);
+  }
   assert.equal(checkBash('no-mistakes axi abort', main), null, 'the person\'s conversation is not limited');
   assert.doesNotMatch(checkBash('git push', implement)!, /pushes nothing/);
 });

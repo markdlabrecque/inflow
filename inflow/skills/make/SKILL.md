@@ -35,10 +35,11 @@ Plan named by the person (may be empty): $ARGUMENTS
    person has read it before they say yes. Ask whether to start.
 4. Only on a clear yes, call `start_run`. The checks run again.
 5. While it runs, beads move through their stages in the background. When the run posts an escalation, decide with
-   the `resolve` tool (retry with guidance, goto a stage, block, drop, or ask_user to ask the person). With
+   the `resolve` tool (retry with guidance, approve, goto a stage, block, drop, or ask_user to ask the person). With
    `pull_requests` on, an escalation may list findings from no-mistakes that need the person's decision: ask the
    person about each one, with what the finding says and what you suggest, before you resolve, and never decide for
-   them. A visual bead that escalates for a missing screenshot or video needs one added to its pull request. inflow wakes
+   them. When it names a failed step, only `approve` accepts that step, and only when the person said so (pass their
+   words as the reason); `retry` does not. A visual bead that escalates for a missing screenshot or video needs one added to its pull request. inflow wakes
    the conversation when a bead escalates and when the run completes or halts; on completed or halted, post the
    summary to the person first, then act on it. Don't edit
    files or run git commands that change the integration checkout: the guardrails refuse them, and only the run's

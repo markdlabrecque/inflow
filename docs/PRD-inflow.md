@@ -65,7 +65,7 @@ are gone. The `/inflow` command keeps the controls of a run that exists:
 /inflow check             validate it
 /inflow status            the board, and the run as text
 /inflow resume            continue a run after a restart
-/inflow resolve <bead> retry [guidance] | goto <stage> [guidance] | block [reason]
+/inflow resolve <bead> retry [guidance] | approve [reason] | goto <stage> [guidance] | block [reason]
 /inflow drop <bead> [--dependents=drop|detach] [reason]
 /inflow stop <bead>       stop an active bead and escalate it
 /inflow cancel            discard a previewed run
@@ -320,23 +320,41 @@ than the start stage and `implement`); the name is reserved. A bead entering it,
 pull request, runs `inflow pr drive`: no-mistakes is started in the bead's worktree (or rejoined) with the bead's text
 as its intent. Its steps run in the order intent, rebase, review, test, document, lint, push, pull request, CI: review and
 test run locally, then it pushes the bead's branch and opens a pull request into the integration branch, then CI runs. `pr drive` polls and
-returns `ready`, `gate` (no-mistakes stopped for a decision), `failed` or `timed_out`. `ci_timeout` counts from when the
+returns `ready`, `gate` (no-mistakes stopped for a decision), `recheck`, `failed` or `timed_out`. A run that watches a
+green pull request has no outcome yet: `pr drive` ends it with `axi handoff`, tried again until `ci_timeout` runs out. `ci_timeout` counts from when the
 pull request's current head was first seen; one call lasts at most 3 hours. A bead may enter the stage ten times
 without a person before it escalates.
 
+**Turns.** Beads in the stage queue (`prQueue` in the run state, kept by a resume; a run saved without one gets it from
+its beads in the stage). Only the first runs no-mistakes, waits for CI and merges; the others keep being built. It counts
+towards `max_parallel` until its merge is pushed, and beads waiting for a turn don't. Escalating, being blocked or dropped,
+or going to another stage gives up the turn. After the person's answer the bead goes behind the current one and any
+answered earlier. `/inflow status` shows who a bead waits behind.
+
 **Findings.** On `gate`, an agent in the stage (run like the replaced stage) answers with `no-mistakes axi respond`
-(`fix` or `approve` only) or `answer`. Findings marked ask-user that need a person are reported with `ask_person`; the
+(`fix`, or `approve` where allowed) or `answer`. Findings marked ask-user that need a person are reported with `ask_person`; the
 main conversation asks, and passes the answer on. A ready pull request with ask-user findings approved or declined
 without a person's decision escalates instead of merging.
 
+**Failed steps.** A step other than review that did not pass is accepted only by `/inflow resolve <bead> approve [reason]`,
+or the resolve tool after `ask_user`, and only for that step, no-mistakes run and commit. `retry` never accepts one. Before
+the merge inflow reads no-mistakes' override reasons and each step's last round, whatever the outcome says; any failed
+step without such an approval escalates, and so does an override whose step can't be told.
+
 **Evidence and visual beads.** `inflow pr evidence` writes one inflow comment on the pull request (gates, rounds,
-findings needing a decision, exceptions approved) and, after the merge, adds the merge commit and the gates that passed
+findings needing a decision, exceptions approved, with each failed step's commit, approver and reason, also for earlier
+commits) and, after the merge, adds the merge commit and the gates that passed
 on it. The description is never edited. A bead marked `visual` (`screenshot` or `video`) in the plan is told to include
 one, and before the merge `pr evidence` returns `media_missing` until the description or a comment by someone else has it.
 
-**The merge.** `inflow git merge --pull-request` merges the commit `pr drive` reported ready, with `--no-ff` and the
-gates on the exact tree as before, then pushes the integration branch, never by force. If the pull request changed the
-bead goes back to the stage. If the push is refused the local merge is undone. Running it again after a crash pushes if
+**The merge.** Gates on combined code are not enough: the merged commit itself must have been checked by everything.
+`inflow git merge --pull-request` merges the commit `pr drive` reported ready only if it is still the pull request's
+latest, contains origin's integration branch, and passed no-mistakes, CI and the gates. The `--no-ff` merge then has
+exactly that commit's files, and is pushed, never by force. inflow never merges the integration branch into a bead here.
+If either branch moves, also during the gates or at the push, a new no-mistakes run checks the bead again (a recheck),
+and so does a CI repair with no test round after it. The bead keeps its turn. A fourth recheck escalates; the count resets
+when the person decides or the bead goes back to a stage that changes code. If the push is refused for another reason the
+local merge is undone and the bead escalates. Running it again after a crash pushes if
 needed and returns the merge already made.
 
 **Completed and worktree cleanup.** A merged bead is completed when its merge is on origin, GitHub shows the pull
@@ -453,7 +471,7 @@ The text of `bash -c "..."` is read as commands. When a shell runs text the guar
 variable, piped input, `eval`), all quoted text in the line is checked as if it were commands. During a run the main
 conversation may still `git push`; agents may not. Agents never push. With `pull_requests` on, an agent outside the
 `pull_request` stage may not call `no-mistakes` at all; in that stage it may read status, logs and rounds, answer, and
-respond with `fix` or `approve`; `--yes` is never allowed.
+respond with `fix`, or with `approve` at the review step or a gate the person approved; `--yes` is never allowed.
 
 Exception: `git checkout`, `git switch` and `git reset` are allowed in another repository, for agents and the main
 conversation. A refused line is read again strictly: optional `cd /absolute/path` and `git fetch` steps joined all by `&&`

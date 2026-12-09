@@ -8,17 +8,23 @@ import { headCommit, isAncestor, mergeInProgress, trackedChanges } from '../git.
 import { beadDir, branchName, worktreePath } from '../paths.ts';
 import type { Bead } from '../plan/model.ts';
 import { adoptPushed } from './adopt.ts';
+import { sameCommit } from './commit.ts';
 import type { PullRequest } from './host.ts';
 import { makePullRequestHost } from './index.ts';
-import { gateStep, isActive, NoMistakes, unfixedAskUser, type Finding, type NoMistakesRun, type OpenFinding } from './no-mistakes.ts';
+import { endedWell, gateStep, isActive, NoMistakes, overriddenSteps, uncheckedRepair, unfixedAskUser, type Finding, type NoMistakesRun, type OpenFinding, type Override } from './no-mistakes.ts';
 import { readPrRecord, savedDecisions, updatePrRecord, type PrRecord } from './record.ts';
+import { fetchBranch } from './remote.ts';
 
 export type DriveResult =
-  /** unfixed: ask-user findings approved or declined without a fix, by anyone. Absent when there are none. */
-  | { status: 'ready'; number: number; url: string; head: string; unfixed?: OpenFinding[] }
-  | { status: 'gate'; step: string | null; round: number | null; findings: Finding[]; noMistakesRun: string; url: string | null }
-  /** unfixed: what a person has to decide before an override counts. */
-  | { status: 'failed'; reason: string; url: string | null; unfixed?: OpenFinding[] }
+  /**
+   * unfixed: ask-user findings approved or declined without a fix, by anyone. overrides: steps that did not pass and were
+   * let through. Each is absent when there are none.
+   */
+  | { status: 'ready'; number: number; url: string; head: string; unfixed?: OpenFinding[]; overrides?: Override[] }
+  | { status: 'gate'; step: string | null; round: number | null; findings: Finding[]; noMistakesRun: string; head: string | null; url: string | null }
+  /** What the ended run checked is not what would be merged. The next call starts a new run. */
+  | { status: 'recheck'; reason: string; url: string | null }
+  | { status: 'failed'; reason: string; url: string | null }
   | { status: 'timed_out'; waitingFor: string; url: string | null };
 
 export type DriveOptions = {
@@ -37,7 +43,6 @@ export type DriveOptions = {
 };
 
 const HOUR = 3_600_000;
-const MAX_RESTARTS = 3;
 /** Failed looks in a row before giving up: 5 minutes at the normal interval. */
 const MAX_LOOK_FAILURES = 30;
 /** Looks to wait for a run that was just started to appear. */
@@ -66,8 +71,6 @@ export function renderIntent(b: BeadText, integrationBranch: string): string {
   ].join('\n');
 }
 
-const sameCommit = (a: string | null, b: string | null) => !!a && !!b && a.length >= 7 && b.length >= 7 && (a.startsWith(b) || b.startsWith(a));
-
 type Verdict =
   | { kind: 'ready' }
   /** Ready as far as GitHub says, but it may not have caught up yet. */
@@ -75,49 +78,40 @@ type Verdict =
   /** Only CI is left. */
   | { kind: 'ci'; waitingFor: string }
   | { kind: 'wait'; waitingFor: string }
-  /** The pull request conflicts and no run is left to fix it. */
-  | { kind: 'stale_conflict' }
-  | { kind: 'failed'; reason: string; override?: true };
+  /** The run watches a pull request whose checks pass. It is ready once the run is handed off. */
+  | { kind: 'green' }
+  | { kind: 'failed'; reason: string };
 
 const checksIn = (pr: PullRequest, state: 'fail' | 'pending') => pr.checks.filter((c) => c.state === state).map((c) => c.name);
 
-function goodOutcome(run: NoMistakesRun, rec: PrRecord): boolean {
-  if (run.outcome === 'passed-with-override') return rec.decisions.some((d) => d.by === 'person' && d.runId === run.id);
-  return run.outcome === 'checks-passed' || run.outcome === 'handed-off';
-}
-
-/** Where a run and its open pull request stand. */
-export function judge(run: NoMistakesRun, pr: PullRequest | null, rec: PrRecord): Verdict {
-  const active = isActive(run);
-  const conflict = pr?.mergeable === 'conflict';
-  if (!goodOutcome(run, rec)) {
-    if (run.outcome === 'passed-with-override') return { kind: 'failed', reason: 'no-mistakes passed with an override that no person decided', override: true };
-    if (run.outcome === 'passed-with-skips') return { kind: 'failed', reason: 'no-mistakes passed but skipped steps' };
-    if (!active) {
-      const failed = run.steps.filter((s) => s.status === 'failed').map((s) => s.step);
-      return { kind: 'failed', reason: `no-mistakes ended as ${run.outcome ?? run.status}${failed.length ? ` (${failed.join(', ')})` : ''}` };
-    }
-    if (conflict) return { kind: 'wait', waitingFor: 'no-mistakes to fix the conflict with the integration branch' };
-    const step = run.steps.find((s) => s.status !== 'completed' && s.status !== 'skipped')?.step;
-    return { kind: 'wait', waitingFor: step === 'ci' ? 'CI to pass' : `no-mistakes to finish${step ? ` its ${step} step` : ''}` };
+/** Where a run and its open pull request stand. What was overridden is judged separately. */
+export function judge(run: NoMistakesRun, pr: PullRequest | null): Verdict {
+  const onHead = pr !== null && sameCommit(pr.headSha, run.head);
+  if (run.outcome === 'passed-with-skips') return { kind: 'failed', reason: 'no-mistakes passed but skipped steps' };
+  if (isActive(run)) {
+    if (pr?.mergeable === 'conflict') return { kind: 'wait', waitingFor: 'no-mistakes to fix the conflict with the integration branch' };
+    const step = run.steps.find((s) => s.status !== 'completed' && s.status !== 'skipped');
+    if (onHead && pr.checks.every((c) => c.state === 'pass') && (step ? step.step === 'ci' && step.status === 'running' : run.outcome !== null)) return { kind: 'green' };
+    return { kind: 'wait', waitingFor: step?.step === 'ci' ? 'CI to pass' : `no-mistakes to finish${step ? ` its ${step.step} step` : ''}` };
+  }
+  if (!endedWell(run)) {
+    const failed = run.steps.filter((s) => s.status === 'failed').map((s) => s.step);
+    return { kind: 'failed', reason: `no-mistakes ended as ${run.outcome ?? run.status}${failed.length ? ` (${failed.join(', ')})` : ''}` };
   }
   for (const name of REQUIRED_STEPS) {
     const status = run.steps.find((s) => s.step === name)?.status;
-    if (status === 'completed') continue;
-    if (!active || status === 'skipped' || status === 'failed') return { kind: 'failed', reason: `no-mistakes did not complete its ${name} step (${status ?? 'missing'})` };
-    return { kind: 'wait', waitingFor: `no-mistakes to finish its ${name} step` };
+    if (status !== 'completed') return { kind: 'failed', reason: `no-mistakes did not complete its ${name} step (${status ?? 'missing'})` };
   }
   if (!pr) return { kind: 'wait', waitingFor: 'the pull request to show on GitHub' };
-  if (conflict) return active ? { kind: 'wait', waitingFor: 'no-mistakes to fix the conflict with the integration branch' } : { kind: 'stale_conflict' };
-  if (!sameCommit(pr.headSha, run.head)) return { kind: 'wait', waitingFor: 'the pull request to be on the commit no-mistakes reports' };
+  if (!onHead) return { kind: 'wait', waitingFor: 'the pull request to be on the commit no-mistakes reports' };
   const failing = checksIn(pr, 'fail');
-  if (failing.length) {
-    return active ? { kind: 'wait', waitingFor: `failing checks to be fixed: ${failing.join(', ')}` } : { kind: 'failed', reason: `checks failed: ${failing.join(', ')}` };
-  }
+  // With an override of the ci step the run is ready only as far as no-mistakes goes: the person still has to approve it.
+  if (failing.length && !run.ciOverrideReason) return { kind: 'failed', reason: `checks failed: ${failing.join(', ')}` };
   const pending = checksIn(pr, 'pending');
   if (pending.length) return { kind: 'ci', waitingFor: `checks to finish: ${pending.join(', ')}` };
   if (run.outcome === 'handed-off' && !pr.checks.length) return { kind: 'settling', waitingFor: 'CI to start' };
-  if (pr.mergeable === 'unknown') return { kind: 'settling', waitingFor: 'GitHub to say whether the pull request can merge' };
+  // A conflict with a branch the commit contains is out of date too.
+  if (pr.mergeable !== 'yes') return { kind: 'settling', waitingFor: 'GitHub to say whether the pull request can merge' };
   return { kind: 'ready' };
 }
 
@@ -138,11 +132,26 @@ export async function driveBead(opts: DriveOptions): Promise<DriveResult> {
   const decisions = savedDecisions(repo, runId, bead);
   if (decisions) update({ decisions });
 
-  /** Ask-user findings of every step that ran, approved or declined without a fix. */
-  const unfixedIn = (run: NoMistakesRun): OpenFinding[] =>
+  /** Ask-user findings of every step that ran, approved or declined without a fix. Those an override covers are left out. */
+  const unfixedIn = (run: NoMistakesRun, overrides: Override[]): OpenFinding[] =>
     run.steps
       .filter((s) => s.status !== 'pending' && s.status !== 'skipped')
-      .flatMap(({ step }) => unfixedAskUser(nm.rounds(step)).map((f) => ({ ...f, step, runId: run.id })));
+      .flatMap(({ step }) => unfixedAskUser(nm.rounds(step)).map((f) => ({ ...f, step, runId: run.id })))
+      .filter((f) => !overrides.some((o) => o.step === f.step && o.round === f.round));
+
+  /** Why what an ended run checked is not what would be merged, or null when it is. */
+  const whyRecheck = (run: NoMistakesRun): string | null => {
+    const onOrigin = (name: string) => {
+      const commit = fetchBranch(worktree, name);
+      if (!commit) throw new InflowError('fetch_failed', `${name} is not on origin`);
+      return commit;
+    };
+    const pushed = onOrigin(branch);
+    if (!sameCommit(pushed, run.head)) return `the pull request's branch is at ${pushed.slice(0, 12)}, but no-mistakes checked ${run.head?.slice(0, 12) ?? 'nothing'}`;
+    if (!isAncestor(worktree, onOrigin(integrationBranch), pushed)) return `${integrationBranch} moved: ${pushed.slice(0, 12)} does not contain its latest commit`;
+    if (uncheckedRepair(nm.rounds('ci'), nm.rounds('test'))) return 'no-mistakes repaired CI and did not review and test the result';
+    return null;
+  };
 
   const look = () => {
     const { run } = nm.status();
@@ -203,27 +212,25 @@ export async function driveBead(opts: DriveOptions): Promise<DriveResult> {
     const over = closed(pr);
     if (over) return over;
     let covered = run !== null && covers(run, headCommit(worktree), rec);
-    if (run && !covered && isActive(run)) {
+    if (run && !covered) {
       // Without pr.json, or behind the pushed commits: level the worktree first, then look again.
       adoptPushed({ repo, cfg, runId, bead, endRun: false });
       covered = covers(run, headCommit(worktree), rec);
     }
     if (covered) update({}, [headCommit(worktree)]);
-    const rejoin = run !== null && covered && (isActive(run) || (pr !== null && ['ready', 'settling', 'ci'].includes(judge(run, pr, rec).kind)));
+    const rejoin = run !== null && covered && (isActive(run) || (pr !== null && ['ready', 'settling', 'ci'].includes(judge(run, pr).kind) && !whyRecheck(run)));
     if (!rejoin) {
       const problem = await start();
       if (problem) return { status: 'failed', reason: problem, url: pr?.url ?? null };
     }
   }
 
-  let restarts = 0;
   let lookFailures = 0;
   let settling = null as { head: string; since: number } | null;
   let waitingFor = 'no-mistakes to report';
   let url = readPrRecord(repo, runId, bead).url;
   for (;;) {
     let step: DriveResult | null = null;
-    let restart = false;
     try {
       const { run, pr, rec } = look();
       url = pr?.url ?? run?.prUrl ?? url;
@@ -234,9 +241,9 @@ export async function driveBead(opts: DriveOptions): Promise<DriveResult> {
         if (run.awaiting && isActive(run)) {
           const name = gateStep(run);
           const last = name ? nm.rounds(name).at(-1) : undefined;
-          step = { status: 'gate', step: name, round: last?.round ?? null, findings: last?.findings ?? [], noMistakesRun: run.id, url };
+          step = { status: 'gate', step: name, round: last?.round ?? null, findings: last?.findings ?? [], noMistakesRun: run.id, head: run.head, url };
         } else {
-          const v = judge(run, pr, rec);
+          const v = judge(run, pr);
           const now = Date.now();
           if ('waitingFor' in v) waitingFor = v.waitingFor;
           let ready = v.kind === 'ready';
@@ -246,27 +253,30 @@ export async function driveBead(opts: DriveOptions): Promise<DriveResult> {
           } else {
             settling = null;
           }
-          const ciDone = pr !== null && goodOutcome(run, rec) && sameCommit(pr.headSha, run.head) && pr.checks.every((c) => c.state === 'pass') && v.kind !== 'settling';
-          if (ciDone) update({ ciPassedHead: pr.headSha });
-          if (ready) {
-            const unfixed = unfixedIn(run);
+          const ciDone = v.kind === 'ready' || (v.kind === 'green' && pr!.checks.length > 0);
+          if (ciDone) update({ ciPassedHead: pr!.headSha });
+          const stale = v.kind !== 'failed' && endedWell(run) ? whyRecheck(run) : null;
+          let refused: string | null = null;
+          if (v.kind === 'green') {
+            // Just after the integration branch moved, no-mistakes can refuse for a while.
+            refused = nm.handoff();
+            waitingFor = `no-mistakes to hand off the pull request${refused ? ` (it said: ${refused})` : ''}`;
+          }
+          if (stale) {
+            step = { status: 'recheck', reason: stale, url };
+          } else if (ready) {
+            const overrides = overriddenSteps(run, (name) => nm.rounds(name));
+            const unfixed = unfixedIn(run, overrides);
             update({ readyHead: pr!.headSha });
-            step = { status: 'ready', number: pr!.number, url: pr!.url, head: pr!.headSha, ...(unfixed.length ? { unfixed } : {}) };
+            step = { status: 'ready', number: pr!.number, url: pr!.url, head: pr!.headSha, ...(unfixed.length ? { unfixed } : {}), ...(overrides.length ? { overrides } : {}) };
           } else if (v.kind === 'failed') {
             step = { status: 'failed', reason: v.reason, url };
-            if (v.override) {
-              const unfixed = unfixedIn(run);
-              // Such as a failing test that was approved.
-              const override: OpenFinding = { id: 'override', action: 'ask-user', severity: 'high', description: 'A step that did not pass was approved. "no-mistakes axi status" shows which.', step: 'override', round: 0, runId: run.id };
-              step.unfixed = unfixed.length ? unfixed : [override];
-            }
-          } else if (v.kind === 'stale_conflict') {
-            restart = true;
           } else if (v.kind !== 'settling' && run.steps.some((s) => s.step === 'pr' && s.status === 'completed')) {
             // Until this run's pr step is done, the pull request may still be on an earlier run's head.
             const head = pr?.headSha ?? run.head ?? '';
             const timer = rec.ciHead === head ? rec : update({ ciHead: head, ciSince: now });
-            if (!ciDone && rec.ciPassedHead !== head && now - (timer.ciSince ?? now) >= ciTimeoutMs) step = { status: 'timed_out', waitingFor, url };
+            const counts = v.kind === 'green' ? refused !== null : rec.ciPassedHead !== head;
+            if (counts && now - (timer.ciSince ?? now) >= ciTimeoutMs) step = { status: 'timed_out', waitingFor, url };
           }
         }
       }
@@ -276,11 +286,6 @@ export async function driveBead(opts: DriveOptions): Promise<DriveResult> {
       if (!(e instanceof InflowError) || e.kind === 'missing_command' || ++lookFailures >= MAX_LOOK_FAILURES) throw e;
     }
     if (step) return step;
-    if (restart) {
-      if (++restarts > MAX_RESTARTS) return { status: 'failed', reason: `the pull request still conflicts with ${integrationBranch} after ${MAX_RESTARTS} more no-mistakes runs`, url };
-      const problem = await start();
-      if (problem) return { status: 'failed', reason: problem, url };
-    }
     const left = maxMs - (Date.now() - began);
     if (left <= 0) return { status: 'timed_out', waitingFor, url };
     await sleep(Math.min(pollMs, left));

@@ -65,12 +65,12 @@ const USAGE = `inflow: deterministic steps for /inflow:plan and /inflow:make. Ev
   inflow git start   --run-id ID --bead ID --integration-branch BRANCH
   inflow git gate    --run-id ID --bead ID --gates test,lint [--reuse]
   inflow git merge   --run-id ID --bead ID --integration-branch BRANCH [--pull-request]
-                                 --pull-request: merge only the commit pr drive reported ready, then push BRANCH
+                                 --pull-request: merge only the commit pr drive reported ready, if it contains BRANCH, then push BRANCH
   inflow git cleanup --run-id ID --bead ID --integration-branch BRANCH [--keep-branch] [--force]
   inflow git reconcile --run-id ID
 
   inflow pr drive --run-id ID --bead ID --integration-branch BRANCH [--ci-timeout-ms N]
-                                 run no-mistakes on the bead, or rejoin it, until: ready | gate | failed | timed_out
+                                 run no-mistakes on the bead, or rejoin it, until: ready | gate | recheck | failed | timed_out
                                  (stopped when another call for the bead replaced it)
   inflow pr adopt --run-id ID --bead ID [--end-run]    bring the pushed commits into the bead's worktree
   inflow pr complete --run-id ID --bead ID [--no-wait]    after the merge: completed (its branch on GitHub is deleted) | waiting

@@ -179,6 +179,7 @@ export function board(s: RunState): string {
   for (const iid of s.order) {
     const t = s.tickets[iid]!;
     let where = '';
+    const behind = m.waitsBehind(s, t);
     if (t.status === 'waiting') where = m.waitingFor(s, t);
     else if (t.status === 'escalated') where = `${t.status} at ${t.escalation?.stage ?? 'start'}: ${t.escalation?.reason ?? ''}`;
     else if (t.status === 'merged') where = `${t.status} as ${t.mergeCommit?.slice(0, 10) ?? ''}`;
@@ -187,6 +188,7 @@ export function board(s: RunState): string {
       const reason = blockReason(t);
       where = `${t.status}${reason ? ` (${reason})` : ''} until you retry, send it to a stage or drop it`;
     }
+    else if (behind.length) where = `${t.status} in ${t.stage}, waiting for its turn behind ${behind.join(', ')}`;
     else if (s.status === 'paused' && t.step && !t.step.launched) where = `${t.stage ?? t.step.kind}, not started (run paused)`;
     else if (t.stage) where = `${t.status} in ${t.stage}${t.visits[t.stage] ? ` (visit ${t.visits[t.stage]})` : ''}`;
     else where = t.status;
