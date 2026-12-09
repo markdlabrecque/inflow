@@ -223,9 +223,9 @@ test('a commit pushed to the pull request after the run ended is a recheck, befo
 
 test('a CI repair with one ci round and no test after it is a recheck; the new run on the same commit is not', async () => {
   const s = await setup();
-  const round = (created_at: string, ids: string[] = []) => ({ rounds: [{ round: 1, created_at, findings: ids.map((id) => ({ id, action: 'auto-fix', severity: 'high', description: 'CI failed' })), selected_finding_ids: ids }] });
-  writeFileSync(join(s.bin, 'rounds-test'), JSON.stringify(round('2026-12-08T10:00:00Z')));
-  writeFileSync(join(s.bin, 'rounds-ci'), JSON.stringify(round('2026-12-08T10:05:00Z', ['ci-1'])));
+  const round = (created_at: number, ids: string[] = []) => ({ rounds: [{ round: 1, created_at, findings: ids.map((id) => ({ id, action: 'auto-fix', severity: 'high', description: 'CI failed' })), selected_finding_ids: ids }] });
+  writeFileSync(join(s.bin, 'rounds-test'), JSON.stringify(round(1796766403)));
+  writeFileSync(join(s.bin, 'rounds-ci'), JSON.stringify(round(1796766481, ['ci-1'])));
   // "axi run" starts a full run although neither branch moved, and its rounds replace the old ones.
   s.script({ after: [watching(s.head)], handoff: handedOff(s.head), next: { after: [watching(s.head, { id: 'nm-2' })], handoff: handedOff(s.head, { id: 'nm-2' }) } });
   const r = await drive(s);
@@ -234,13 +234,13 @@ test('a CI repair with one ci round and no test after it is a recheck; the new r
 });
 
 test('uncheckedRepair: compares times, and counts as unchecked without them', () => {
-  const ci = (created_at?: string, ids = ['c']) => [{ round: 1, findings: [], selected_finding_ids: ids, created_at }];
-  const t = [{ round: 1, findings: [], created_at: '2026-12-08T10:00:00+01:00' }];
-  assert.equal(uncheckedRepair(ci('2026-12-08T09:30:00Z'), t), true);
-  assert.equal(uncheckedRepair(ci('2026-12-08T08:30:00Z'), t), false);
-  assert.equal(uncheckedRepair(ci('2026-12-08T09:30:00Z', []), t), false);
+  const ci = (created_at?: number, ids = ['c']) => [{ round: 1, findings: [], selected_finding_ids: ids, created_at }];
+  const t = [{ round: 1, findings: [], created_at: 1796766403 }];
+  assert.equal(uncheckedRepair(ci(1796766481), t), true);
+  assert.equal(uncheckedRepair(ci(1796766300), t), false);
+  assert.equal(uncheckedRepair(ci(1796766481, []), t), false);
   assert.equal(uncheckedRepair(ci(), t), true);
-  assert.equal(uncheckedRepair(ci('2026-12-08T08:30:00Z'), []), true);
+  assert.equal(uncheckedRepair(ci(1796766300), []), true);
 });
 
 test('overriddenSteps: the reasons, an approved lint failure with a blank action, and one entry per step', () => {
@@ -343,7 +343,7 @@ test('judge: every condition for ready', () => {
   assert.equal(kind({}, null), 'wait');
   assert.equal(kind({}, { checks: [{ name: 'x', state: 'pending' }] }), 'ci');
   assert.equal(kind({}, { checks: [{ name: 'x', state: 'fail' }] }), 'failed');
-  assert.equal(kind({ outcome: 'passed-with-override', extra: 'ci_override_reason: "known"' }, { checks: [{ name: 'x', state: 'fail' }] }), 'ready');
+  assert.equal(kind({ outcome: 'passed-with-override', extra: 'ci_override_reason: "known"' }, { checks: [{ name: 'x', state: 'fail' }] }), 'failed', 'approving never replaces CI');
   for (const step of ['review', 'test', 'pr']) assert.equal(kind({ steps: { [step]: 'skipped' } }), 'failed');
   // A run still watching is never ready, whatever it shows.
   const watched = { outcome: undefined, steps: CI_RUNNING };

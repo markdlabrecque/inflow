@@ -118,7 +118,8 @@ set and the file has no `review` stage, the pull request step runs just before t
    A step other than review that did not pass (a failing test or lint command, say) is accepted only by
    `/inflow resolve <bead> approve [reason]`, or by telling the main conversation after it asked you. That counts for that
    step, no-mistakes run and commit only: after a new run or commit you are asked again. `retry` never accepts one. If
-   inflow can't tell what was overridden, it asks you too.
+   inflow can't tell what was overridden, it asks you too. Approving never replaces CI: the checks on GitHub have to be
+   green.
 4. **CI.** inflow waits for the checks on the pull request's current head. `ci_timeout` counts from when that head
    was first seen, and starts again when the head changes. When it runs out the bead escalates. A single wait never
    lasts more than 3 hours. Once the checks pass, inflow takes the pull request over with `no-mistakes axi handoff`. If

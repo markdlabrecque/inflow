@@ -27,7 +27,7 @@ export type NoMistakesStatus = {
 };
 
 export type Finding = { id: string; /** Blank for a failed test or lint command. */ action: 'auto-fix' | 'no-op' | 'ask-user' | ''; severity: string; file?: string; line?: number; description: string };
-export type Round = { round: number; findings: Finding[]; selected_finding_ids?: string[]; selection_source?: string; user_findings?: unknown[]; created_at?: string };
+export type Round = { round: number; findings: Finding[]; selected_finding_ids?: string[]; selection_source?: string; user_findings?: unknown[]; /** Seconds since 1970. */ created_at?: number };
 
 /** A finding with where it was raised: ids are only unique within a round. */
 export type OpenFinding = Finding & { step: string; round: number; runId: string };
@@ -156,8 +156,8 @@ export function overriddenSteps(run: NoMistakesRun, rounds: (step: string) => Ro
 
 /** Whether a CI repair was pushed after the last test round: no-mistakes does not review or test one. Without times to compare, it counts as unchecked. */
 export function uncheckedRepair(ci: Round[], test: Round[]): boolean {
-  const tested = Date.parse(test.at(-1)?.created_at ?? '');
-  return ci.some((r) => !!r.selected_finding_ids?.length && !(Date.parse(r.created_at ?? '') <= tested));
+  const tested = test.at(-1)?.created_at ?? NaN;
+  return ci.some((r) => !!r.selected_finding_ids?.length && !((r.created_at ?? NaN) < tested));
 }
 
 const said = (r: ExecResult) => (r.stderr.trim() || r.stdout.trim()).slice(-2000);

@@ -105,8 +105,8 @@ export function judge(run: NoMistakesRun, pr: PullRequest | null): Verdict {
   if (!pr) return { kind: 'wait', waitingFor: 'the pull request to show on GitHub' };
   if (!onHead) return { kind: 'wait', waitingFor: 'the pull request to be on the commit no-mistakes reports' };
   const failing = checksIn(pr, 'fail');
-  // With an override of the ci step the run is ready only as far as no-mistakes goes: the person still has to approve it.
-  if (failing.length && !run.ciOverrideReason) return { kind: 'failed', reason: `checks failed: ${failing.join(', ')}` };
+  // Also when the person approved the ci step: the checks on GitHub have to be green.
+  if (failing.length) return { kind: 'failed', reason: `checks failed: ${failing.join(', ')}${run.ciOverrideReason ? '. Approving the ci step does not replace them' : ''}` };
   const pending = checksIn(pr, 'pending');
   if (pending.length) return { kind: 'ci', waitingFor: `checks to finish: ${pending.join(', ')}` };
   if (run.outcome === 'handed-off' && !pr.checks.length) return { kind: 'settling', waitingFor: 'CI to start' };
