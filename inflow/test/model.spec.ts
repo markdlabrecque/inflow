@@ -164,7 +164,7 @@ test('resume keeps a stepped-up model', () => {
   // Saved before the next implement agent launched, as a crash would leave it.
   const saved = JSON.parse(JSON.stringify(s)) as RunState;
   saved.status = 'paused';
-  m.prepareResume(saved);
+  m.prepareResume(saved, 1);
   assert.equal(implementModel(saved), 'sonnet');
   assert.deepEqual(saved.tickets.b1!.model!.stepUps.map((u) => u.to), ['sonnet']);
 });

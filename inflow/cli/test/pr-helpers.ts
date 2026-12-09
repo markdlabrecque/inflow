@@ -22,6 +22,10 @@ export type RunFields = { id?: string; status?: string; head?: string; pr?: stri
 
 const STEPS = ['intent', 'rebase', 'review', 'test', 'document', 'lint', 'push', 'pr', 'ci'];
 
+/** How a run's status reads once it ended with an outcome. */
+const ENDED_AS: Record<string, string> = { 'handed-off': 'handed_off', 'checks-passed': 'checks_passed', failed: 'failed', cancelled: 'cancelled' };
+
+/** Like the real "axi status", only an ended run has an outcome, unless a test asks for something else. */
 export function statusText(f: RunFields | null, other = ''): string {
   if (!f) return `${other}help[1]:\n  Run no-mistakes axi run\n`;
   const steps = STEPS.map((s) => `    ${s},${f.steps?.[s] ?? 'completed'},0,10`);
@@ -29,7 +33,7 @@ export function statusText(f: RunFields | null, other = ''): string {
     'run:',
     `  id: "${f.id ?? 'nm-1'}"`,
     `  branch: ${BRANCH}`,
-    `  status: ${f.status ?? 'running'}`,
+    `  status: ${f.status ?? (f.outcome ? (ENDED_AS[f.outcome] ?? 'completed') : 'running')}`,
     `  head_sha: ${f.head ?? 'null'}`,
     ...(f.pr === '' ? [] : [`  pr: "${f.pr ?? PR_URL}"`]),
     ...(f.awaiting ? [`  awaiting_agent: ${f.awaiting}`] : []),
@@ -70,11 +74,16 @@ export async function setup() {
 echo "$*" >> "${bin}/nm.log"
 case "$2" in
   status)
-    if [ -f "${bin}/live" ]; then
+    if [ -f "${bin}/handed" ]; then cat "${bin}/after-handoff"
+    elif [ -f "${bin}/live" ]; then
       n=$(cat "${bin}/n"); [ -f "${bin}/after-$((n + 1))" ] && n=$((n + 1)); echo $n > "${bin}/n"
       cat "${bin}/after-$n"
     else cat "${bin}/before"; fi ;;
-  run) if [ -f "${bin}/refuse" ]; then cat "${bin}/refuse" >&2; exit 1; fi; touch "${bin}/live" ;;
+  run) if [ -f "${bin}/refuse" ]; then cat "${bin}/refuse" >&2; exit 1; fi; git push -q --force origin HEAD:refs/heads/${BRANCH}; [ -f "${bin}/handed" ] && [ -d "${bin}/next" ] && rm -f "${bin}"/after-* "${bin}"/rounds* && cp "${bin}"/next/* "${bin}" && echo 0 > "${bin}/n"
+    rm -f "${bin}/handed"; touch "${bin}/live" ;;
+  handoff)
+    if [ -s "${bin}/refuse-handoff" ]; then sed -i.bak 1d "${bin}/refuse-handoff"; echo "CI checks are not green" >&2; exit 1; fi
+    [ -f "${bin}/after-handoff" ] || { echo "requires an open PR with checks-passed" >&2; exit 1; }; touch "${bin}/handed" ;;
   abort) touch "${bin}/live" ;;
   rounds) if [ -f "${bin}/rounds-$4" ]; then cat "${bin}/rounds-$4"; elif [ -f "${bin}/rounds" ]; then cat "${bin}/rounds"; else echo '{"rounds":null}'; fi ;;
   sync) [ -f "${bin}/sync" ] || { echo blocked_diverged >&2; exit 1; }; . "${bin}/sync" ;;
@@ -91,7 +100,7 @@ if [ "$1 $4 $5" = "api -X DELETE" ]; then exec git -C "${bare}" update-ref -d "r
 if [ "$1" = api ]; then exec node "${bin}/api.cjs" "$@"; fi
 if [ "$1 $2" = "pr close" ] && [ ! -f "${bin}/refuse-close" ]; then exit 0; fi
 [ "$1 $2" = "pr list" ] || { echo "gh stand-in refuses $*" >&2; exit 1; }
-if [ -f "${bin}/live" ]; then cat "${bin}/prs-$(cat "${bin}/n")"; else cat "${bin}/prs-before"; fi
+if [ -f "${bin}/handed" ]; then cat "${bin}/prs-handoff"; elif [ -f "${bin}/live" ]; then cat "${bin}/prs-$(cat "${bin}/n")"; else cat "${bin}/prs-before"; fi
 `,
     { mode: 0o755 },
   );
@@ -123,17 +132,28 @@ else { console.error('gh api stand-in refuses ' + method + ' ' + path); process.
 
   /**
    * before is what both programs show until "axi run" (or "axi abort") is called. Each later "axi status" moves to the
-   * next scene of after, staying on the last one. onSync is shell run by "axi sync", which otherwise refuses.
+   * next scene of after, staying on the last one, until "axi handoff" moves both to handoff. That refuses refuseHandoffs
+   * times, and always without a handoff scene. next holds the scenes after an "axi run" on a handed-off run. onSync is shell run by "axi sync", which otherwise refuses.
    */
-  const script = (opts: { before?: Scene; after?: Scene[]; rounds?: object; onSync?: string; refuse?: string }) => {
+  const script = (opts: { before?: Scene; after?: Scene[]; rounds?: object; onSync?: string; refuse?: string; handoff?: Scene; refuseHandoffs?: number; next?: { after: Scene[]; handoff: Scene } }) => {
     const before = opts.before ?? { status: statusText(null), prs: [] };
     writeFileSync(join(bin, 'before'), before.status);
     writeFileSync(join(bin, 'prs-before'), JSON.stringify(before.prs));
     writeFileSync(join(bin, 'n'), '0');
-    (opts.after ?? []).forEach((s, i) => {
-      writeFileSync(join(bin, `after-${i + 1}`), s.status);
-      writeFileSync(join(bin, `prs-${i + 1}`), JSON.stringify(s.prs));
-    });
+    const write = (dir: string, name: string | number, s: Scene) => {
+      writeFileSync(join(dir, `after-${name}`), s.status);
+      writeFileSync(join(dir, `prs-${name}`), JSON.stringify(s.prs));
+    };
+    const all = (dir: string, o: { after?: Scene[]; handoff?: Scene }) => {
+      (o.after ?? []).forEach((s, i) => write(dir, i + 1, s));
+      if (o.handoff) write(dir, 'handoff', o.handoff);
+    };
+    all(bin, opts);
+    if (opts.next) {
+      mkdirSync(join(bin, 'next'), { recursive: true });
+      all(join(bin, 'next'), opts.next);
+    }
+    if (opts.refuseHandoffs) writeFileSync(join(bin, 'refuse-handoff'), 'x\n'.repeat(opts.refuseHandoffs));
     if (opts.rounds) writeFileSync(join(bin, 'rounds'), JSON.stringify(opts.rounds));
     if (opts.onSync) writeFileSync(join(bin, 'sync'), opts.onSync);
     if (opts.refuse) writeFileSync(join(bin, 'refuse'), opts.refuse);

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -237,6 +238,18 @@ test('merge: a second merge while one holds the lock is refused', async () => {
   await assert.rejects(merge('1'), /another merge is running/);
 });
 
+test('merge: the lock of a merge that died is removed, and a live one is respected', async () => {
+  const { repo, start, merge } = await setup();
+  commitFile((await start('1')).worktree, 'a.txt', 'a\n');
+  const lock = join(repo, '.claude/inflow-runs', RUN, 'merge.lock');
+  mkdirSync(lock);
+  writeFileSync(join(lock, 'pid'), String(process.pid));
+  await assert.rejects(merge('1'), /another merge is running/);
+  writeFileSync(join(lock, 'pid'), String(spawnSync('true').pid));
+  assert.equal((await merge('1')).status, 'merged');
+  assert.equal(existsSync(lock), false);
+});
+
 test('cleanup removes worktree and merged branch, and keeps unmerged branches only on request', async () => {
   const { repo, cfg, start, merge } = await setup();
   const a = await start('1');
@@ -366,6 +379,29 @@ test('reconcile compares the saved run to git', async () => {
   const r = reconcile(repo, cfg, RUN);
   assert.equal(r.consistent, false);
   assert.equal(r.problems.length, 3);
+});
+
+test('a crash after a merge without pull requests: reconcile accepts it, and the merge is returned, not made twice', async () => {
+  const { repo, cfg, start, merge } = await setup();
+  const { worktree } = await start('1');
+  commitFile(worktree, 'feature.txt', 'feature 1\n');
+  const before = sh(repo, 'rev-parse', 'main');
+  const first = await merge('1');
+  assert.equal(first.status, 'merged');
+  if (first.status !== 'merged') return;
+  const stateFile = join(repo, '.claude/inflow-runs', RUN, 'state.json');
+  const write = (step: string) =>
+    writeFileSync(stateFile, JSON.stringify({ runId: RUN, integration: { root: repo, branch: 'main', startHead: before, lastMergeHead: null }, tickets: { '1': { status: 'merging', step: { kind: step } } } }));
+  write('merge');
+  assert.deepEqual(reconcile(repo, cfg, RUN), { consistent: true, problems: [] });
+  const again = await merge('1');
+  assert.equal(again.status, 'merged');
+  if (again.status !== 'merged') return;
+  assert.equal(again.commit, first.commit);
+  assert.equal(sh(repo, 'rev-parse', 'main'), first.commit);
+  // A bead that is not at its merge step does not excuse the moved head.
+  write('agent');
+  assert.equal(reconcile(repo, cfg, RUN).consistent, false);
 });
 
 test('a gate past its timeout fails with reason timeout', async () => {

@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Config } from './config.ts';
 import { InflowError } from './errors.ts';
-import { branchExists, currentBranch, git, isAncestor, resolveCommit } from './git.ts';
+import { branchExists, currentBranch, git, gitRaw, isAncestor, resolveCommit } from './git.ts';
 import { branchName, runDir, worktreePath } from './paths.ts';
 import { compareIntegration } from './pr/remote.ts';
 
@@ -39,7 +39,7 @@ export function reconcile(repo: string, cfg: Config, runId: string): ReconcileRe
   }
   const expected = lastMergeHead ?? startHead;
   if (head && state.config?.pullRequests?.enabled) problems.push(...pullRequestProblems(repo, branch, head, expected));
-  else if (head && head !== expected) problems.push(`${branch} is at ${head.slice(0, 12)}, expected ${expected.slice(0, 12)}`);
+  else if (head && head !== expected && !isBeadMerge(repo, cfg, runId, state, head, expected)) problems.push(`${branch} is at ${head.slice(0, 12)}, expected ${expected.slice(0, 12)}`);
 
   const worktrees = git(repo, ['worktree', 'list', '--porcelain'])
     .split('\n')
@@ -60,6 +60,23 @@ export function reconcile(repo: string, cfg: Config, runId: string): ReconcileRe
     if (!existsSync(w) || !worktrees.some((p) => samePath(p, w))) problems.push(`${ticket} is ${status} but its worktree ${w} is missing`);
   }
   return { consistent: problems.length === 0, problems };
+}
+
+/**
+ * Without pull requests: the session died after a merge and before saving it. The integration head is then the
+ * merge of a bead whose step is merge: its first parent is the expected commit, its second parent the tip of the
+ * bead's branch, and its tree the tip's tree. Resume runs the merge again, which returns this commit.
+ */
+function isBeadMerge(repo: string, cfg: Config, runId: string, state: RunState, head: string, expected: string): boolean {
+  const rev = (r: string) => gitRaw(repo, ['rev-parse', '--verify', '--quiet', r]).stdout.trim();
+  if (rev(`${head}^1`) !== expected || !rev(`${head}^2`) || rev(`${head}^3`)) return false;
+  const second = rev(`${head}^2`);
+  const tree = rev(`${head}^{tree}`);
+  return Object.entries(state.tickets).some(([ticket, t]) => {
+    if (t.step?.kind !== 'merge') return false;
+    const b = branchName(cfg, runId, ticket);
+    return branchExists(repo, b) && rev(`refs/heads/${b}`) === second && rev(`refs/heads/${b}^{tree}`) === tree;
+  });
 }
 
 /**

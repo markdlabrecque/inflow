@@ -256,7 +256,21 @@ test('make runs from the linked worktree in dependency order; a crash between me
   assert.equal(synced.changedOutside, undefined, 'a normal run reports nothing');
   assert.ok(synced.corrected.some((c: any) => c.id === ids.schema && c.to === 'closed'), JSON.stringify(synced));
   assert.equal(bead(main, ids.schema!).status, 'closed');
-  m.prepareResume(s);
+
+  // A resume while the finish step runs: a closed bead stays closed, one still in progress is closed.
+  const saved = readFileSync(stateFile(), 'utf8');
+  const syncAt = (kind: string) => {
+    const st = JSON.parse(saved);
+    Object.assign(st.tickets[ids.schema!], { status: 'merging', mergeCommit: null, step: { kind, launched: true } });
+    writeFileSync(stateFile(), JSON.stringify(st));
+    ok(linked, 'beads', 'sync', '--run-id', runId);
+    return bead(main, ids.schema!).status;
+  };
+  assert.equal(syncAt('finishing'), 'closed');
+  assert.equal(syncAt('merge'), 'in_progress');
+  assert.equal(syncAt('finishing'), 'closed');
+  writeFileSync(stateFile(), saved);
+  m.prepareResume(s, 1);
 
   drive({});
   // ui escalated (its stand-in agent does); the rest that could run has merged.
@@ -366,7 +380,10 @@ test('nothing leaked: main untouched, merges only on feature, beads never in git
 // Pull requests: a bare repository is origin, and stand-ins for gh and no-mistakes work on it.
 const FINDING = { id: 'f1', action: 'ask-user', severity: 'high', file: 'one.txt', description: 'Keep the old name?' };
 
-/** no-mistakes: one run per branch in runs.json. A branch listed in "ask" stops with FINDING until it is told to fix it. */
+/**
+ * no-mistakes: one run per branch in runs.json. A branch listed in "ask" stops with FINDING until it is told to fix it.
+ * Then the run watches the green pull request, with no outcome, until "axi handoff".
+ */
 const NO_MISTAKES = (dir: string) => `#!${process.execPath}
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -390,8 +407,8 @@ switch (args[1]) {
   }
   case 'status': {
     if (!run) { console.log('help[1]:'); break; }
-    const steps = ['review', 'test', 'pr'].map((s) => '    ' + s + ',' + (run.asks ? (s === 'review' ? 'awaiting_approval' : 'pending') : 'completed'));
-    console.log(['run:', '  id: "' + run.id + '"', '  status: ' + (merged(run.head) ? 'completed' : 'running'), '  head_sha: ' + run.head, ...(run.asks ? ['  awaiting_agent: parked 1s'] : []), '  steps[3]{step,status}:', ...steps, ...(run.asks ? [] : ['outcome: checks-passed'])].join('\\n'));
+    const steps = ['review', 'test', 'pr', 'ci'].map((s) => '    ' + s + ',' + (run.asks ? (s === 'review' ? 'awaiting_approval' : 'pending') : s === 'ci' && !run.handed ? 'running' : 'completed'));
+    console.log(['run:', '  id: "' + run.id + '"', '  status: ' + (run.handed ? 'handed_off' : merged(run.head) ? 'completed' : 'running'), '  head_sha: ' + run.head, ...(run.asks ? ['  awaiting_agent: parked 1s'] : []), '  steps[4]{step,status}:', ...steps, ...(run.handed ? ['outcome: handed-off'] : [])].join('\\n'));
     break;
   }
   case 'rounds': {
@@ -399,6 +416,11 @@ switch (args[1]) {
     console.log(JSON.stringify({ rounds: asked ? [{ round: 1, findings: [${JSON.stringify(FINDING)}], selected_finding_ids: run.selected ?? [], selection_source: 'user' }] : null }));
     break;
   }
+  case 'handoff':
+    if (!run || run.asks) process.exit(1);
+    run.handed = true;
+    save();
+    break;
   case 'respond': {
     // A fix commit the worktree doesn't have yet.
     run.head = git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'no-mistakes fix');
@@ -427,7 +449,7 @@ else if (args[0] === 'api') console.log(/rules/.test(path) ? '[]' : /branches/.t
 else if (args[1] === 'list') {
   const sha = git('rev-parse', '--verify', 'refs/heads/' + args[args.indexOf('--head') + 1]);
   const state = sha && git('merge-base', '--is-ancestor', sha, 'main') !== null ? 'MERGED' : 'OPEN';
-  console.log(JSON.stringify(sha ? [{ number: 7, url: 'https://github.com/owner/app/pull/7', state, headRefOid: sha, mergeable: 'MERGEABLE', statusCheckRollup: [], isCrossRepository: false }] : []));
+  console.log(JSON.stringify(sha ? [{ number: 7, url: 'https://github.com/owner/app/pull/7', state, headRefOid: sha, mergeable: 'MERGEABLE', statusCheckRollup: [{ name: 'test', status: 'COMPLETED', conclusion: 'SUCCESS' }], isCrossRepository: false }] : []));
 } else process.exit(1);
 `;
 
@@ -477,13 +499,14 @@ test('with pull requests: two beads go through no-mistakes, the person decides o
   s = JSON.parse(readFileSync(stateFile(), 'utf8'));
   const rec = ok(repo, 'git', 'reconcile', '--run-id', runId);
   assert.equal(rec.consistent, true, JSON.stringify(rec.problems));
-  m.prepareResume(s);
+  m.prepareResume(s, 1);
   drive({});
 
   assert.equal(s.status, 'complete');
   assert.deepEqual(merged, [one, two]);
   const calls = readFileSync(join(dir, 'nm.log'), 'utf8').split('\n');
   assert.equal(calls.filter((c) => c.startsWith('axi run')).length, 2, 'one run, so one pull request, per bead');
+  assert.equal(calls.filter((c) => c === 'axi handoff').length, 2);
   assert.equal(s.tickets[two]!.visits.pull_request, 1);
   assert.deepEqual(s.tickets[one]!.pr!.decisions.map((d) => [d.id, d.by, d.note]), [['f1', 'person', 'Rename it.']]);
   const origin = join(dir, 'origin.git');
@@ -537,10 +560,10 @@ function drive(opts: { skipClose?: Set<string>; stopWhen?: (s: RunState) => bool
         const wt = worktreeOf(s, a.iid);
         if (a.stage === m.PULL_REQUEST) {
           const id = `ag-${++agents}`;
+          const guidance = t.guidance; // In its prompt; the spawn clears it.
           m.onAgentSpawned(s, a.iid, id);
-          if (t.guidance) assert.equal(spawnSync('no-mistakes', ['axi', 'respond', '--action', 'fix', '--findings', 'f1', '--wait', '10s'], { cwd: wt }).status, 0);
-          const report = t.guidance ? { outcome: 'answered', summary: 'f1: fixed, the person said so' } : { outcome: 'ask_person', summary: 'f1: keep the name?' };
-          t.guidance = null;
+          if (guidance) assert.equal(spawnSync('no-mistakes', ['axi', 'respond', '--action', 'fix', '--findings', 'f1', '--wait', '10s'], { cwd: wt }).status, 0);
+          const report = guidance ? { outcome: 'answered', summary: 'f1: fixed, the person said so' } : { outcome: 'ask_person', summary: 'f1: keep the name?' };
           assert.equal(m.recordReport(s, id, { ...report, file: join(beadDir(s, a.iid), 'x.md') }), null);
           m.onAgentFinished(s, id, now());
           break;

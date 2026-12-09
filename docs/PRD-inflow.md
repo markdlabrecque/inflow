@@ -65,7 +65,7 @@ are gone. The `/inflow` command keeps the controls of a run that exists:
 /inflow check             validate it
 /inflow status            the board, and the run as text
 /inflow resume            continue a run after a restart
-/inflow resolve <bead> retry [guidance] | goto <stage> [guidance] | block [reason]
+/inflow resolve <bead> retry [guidance] | approve [reason] | goto <stage> [guidance] | block [reason]
 /inflow drop <bead> [--dependents=drop|detach] [reason]
 /inflow stop <bead>       stop an active bead and escalate it
 /inflow cancel            discard a previewed run
@@ -320,23 +320,44 @@ than the start stage and `implement`); the name is reserved. A bead entering it,
 pull request, runs `inflow pr drive`: no-mistakes is started in the bead's worktree (or rejoined) with the bead's text
 as its intent. Its steps run in the order intent, rebase, review, test, document, lint, push, pull request, CI: review and
 test run locally, then it pushes the bead's branch and opens a pull request into the integration branch, then CI runs. `pr drive` polls and
-returns `ready`, `gate` (no-mistakes stopped for a decision), `failed` or `timed_out`. `ci_timeout` counts from when the
+returns `ready`, `gate` (no-mistakes stopped for a decision), `recheck`, `failed` or `timed_out`. A run that watches a
+green pull request has no outcome yet: `pr drive` ends it with `axi handoff`, tried again until `ci_timeout` runs out. `ci_timeout` counts from when the
 pull request's current head was first seen; one call lasts at most 3 hours. A bead may enter the stage ten times
 without a person before it escalates.
 
+**Turns.** Beads in the stage queue (`prQueue` in the run state, kept by a resume; a run saved without one gets it from
+its beads in the stage). Only the first runs no-mistakes, waits for CI and merges; the others keep being built. It counts
+towards `max_parallel` until its merge is pushed, and beads waiting for a turn don't. Escalating, being blocked or dropped,
+or going to another stage gives up the turn. After the person's answer the bead goes behind the current one and any
+answered earlier. `/inflow status` shows who a bead waits behind.
+
 **Findings.** On `gate`, an agent in the stage (run like the replaced stage) answers with `no-mistakes axi respond`
-(`fix` or `approve` only) or `answer`. Findings marked ask-user that need a person are reported with `ask_person`; the
+(`fix`, or `approve` where allowed) or `answer`. Findings marked ask-user that need a person are reported with `ask_person`; the
 main conversation asks, and passes the answer on. A ready pull request with ask-user findings approved or declined
 without a person's decision escalates instead of merging.
 
+**Failed steps.** A step other than review that did not pass is accepted only by `/inflow resolve <bead> approve [reason]`,
+or the resolve tool after `ask_user`, and only for that step, no-mistakes run and commit. `retry` never accepts one. Before
+the merge inflow reads no-mistakes' override reasons and each step's last round, whatever the outcome says; any failed
+step without such an approval escalates, and so does an override whose step can't be told. Approving never replaces CI:
+failing or missing checks on GitHub fail the bead even when the ci step was approved. Once they pass on that commit, a
+retry rejoins the same no-mistakes run and the approval still counts. The merge reads the checks again before and after the
+gates; if one no longer passes the bead goes back to the stage, which counts as a recheck.
+
 **Evidence and visual beads.** `inflow pr evidence` writes one inflow comment on the pull request (gates, rounds,
-findings needing a decision, exceptions approved) and, after the merge, adds the merge commit and the gates that passed
+findings needing a decision, exceptions approved, with each failed step's commit, approver and reason, also for earlier
+commits) and, after the merge, adds the merge commit and the gates that passed
 on it. The description is never edited. A bead marked `visual` (`screenshot` or `video`) in the plan is told to include
 one, and before the merge `pr evidence` returns `media_missing` until the description or a comment by someone else has it.
 
-**The merge.** `inflow git merge --pull-request` merges the commit `pr drive` reported ready, with `--no-ff` and the
-gates on the exact tree as before, then pushes the integration branch, never by force. If the pull request changed the
-bead goes back to the stage. If the push is refused the local merge is undone. Running it again after a crash pushes if
+**The merge.** Gates on combined code are not enough: the merged commit itself must have been checked by everything.
+`inflow git merge --pull-request` merges the commit `pr drive` reported ready only if it is still the pull request's
+latest, contains origin's integration branch, and passed no-mistakes, CI and the gates. The `--no-ff` merge then has
+exactly that commit's files, and is pushed, never by force. inflow never merges the integration branch into a bead here.
+If either branch moves, also during the gates or at the push, a new no-mistakes run checks the bead again (a recheck),
+and so does a CI repair with no test round after it. The bead keeps its turn. A fourth recheck escalates; the count resets
+when the person decides or the bead goes back to a stage that changes code. If the push is refused for another reason the
+local merge is undone and the bead escalates. Running it again after a crash pushes if
 needed and returns the merge already made.
 
 **Completed and worktree cleanup.** A merged bead is completed when its merge is on origin, GitHub shows the pull
@@ -395,9 +416,43 @@ with its work in context, so nothing is redone. If it still ends without reporti
 ### Resume
 
 Run state is the authority. On `/inflow resume` the run is reconciled against git as before; then `inflow beads sync`
-sets each bead's status in beads to match the run (claimed for active, escalated and merging; closed for merged; open
-and labelled for dropped), and reports what it corrected. A crash between a merge and the bead's close is repaired this
-way, and the state file is written after every transition, so it is never behind git. With pull requests on, the
+sets each bead's status in beads to match the run (claimed for active, escalated and merging; closed once merged, also
+while its finish step runs; open and labelled for dropped), and reports what it corrected. A crash between a merge and
+the bead's close is repaired this way, and the state file is written after every transition, so it is never behind git.
+
+**A failed save pauses the run.** A save that fails is tried 3 times (waits of 1 and 3 seconds). If all fail, the run is
+paused: the person gets one message with the reason and "/inflow resume" (in the reply when a command or the resolve
+tool made the change; after an agent's report, when its turn ends), nothing new is started, a bead that was about to
+start waits again, and a bead between steps shows as "not started, run paused". Work already running keeps going and
+its result is used; `/inflow resume` does not start it a second time, also when typed while the run is running. In the
+same session `/inflow resume` saves first and says why if that still fails. In a new session it continues when the failed
+save was the one right after a merge with pull requests off: the merge is found on the integration branch and not made
+twice. A bead that has merged is never escalated by a later error; the error becomes a warning and its worktree is kept
+for a later cleanup. If the first save of a new run fails, nothing is started and the repository is not left marked as
+having an active run. A save that fails after a run has completed leaves it complete and only shows the reason. Every
+process the plugin starts has its own working folder, so deleting the session's folder does not stop a run.
+
+**Agents after a crash.** Resume asks the engine which agents of this session are alive (pending, running, waiting or
+idle). A live one is kept, with the rest of its stage's time limit (at least a second); one whose id was never saved is
+recognised by its description (bead, stage and visit). For a dead one its saved report is used; without a report a new
+agent starts in the same worktree, stage and visit, with the full time limit and the same guidance. Its prompt says an
+earlier agent was interrupted and the worktree may hold its unfinished work. A merge lock whose process died is removed;
+a live one, or one without a process number, is respected. A half-finished git merge in the integration checkout needs a
+person.
+
+**`state.json` is replaced in one step**: written to `state.json.tmp`, then renamed over the old file. The mod API has no
+fsync, so after a power loss this relies on the filesystem's replace-by-rename.
+
+**One session owns a run**: the one that started it or last resumed it (a decision made in a session that loaded the run
+as paused also takes it). `owner.json` in the run folder holds its process number, session id and the time of writing.
+The owner is live while that process exists and started before that time (60 seconds of slack), so a number reused after
+a reboot does not count; without a usable `ps` only its existence is checked. While the owner is live, another session
+writes no file of the run: status says the run is live elsewhere, and resume, resolve, drop, stop and sync-labels refuse
+and say so. Once it is gone, a new session shows the run as paused without saving, and the first command that changes the
+run claims `owner.json` (only if it is unchanged since it was read, so two sessions can't both win) and reads the state
+from disk.
+
+With pull requests on, the
 pull request step and the merge are relaunched: `pr drive` rejoins the no-mistakes run the bead already has, a merge that
 was made but not pushed is pushed, and worktrees kept while waiting for a pull request to show as merged are retried.
 
@@ -412,11 +467,14 @@ was made but not pushed is pushed, and worktrees kept while waiting for a pull r
 
 Unchanged, plus: workflow agents may not run `bd` directly or write under `.beads/`.
 
+A second session opened in the checkout of a run that is live elsewhere gets the main conversation's guardrails, until
+the checkout's `active` file no longer names that run.
+
 The text of `bash -c "..."` is read as commands. When a shell runs text the guard can't fully read (a script file, a
 variable, piped input, `eval`), all quoted text in the line is checked as if it were commands. During a run the main
 conversation may still `git push`; agents may not. Agents never push. With `pull_requests` on, an agent outside the
 `pull_request` stage may not call `no-mistakes` at all; in that stage it may read status, logs and rounds, answer, and
-respond with `fix` or `approve`; `--yes` is never allowed.
+respond with `fix`, or with `approve` at the review step or a gate the person approved; `--yes` is never allowed.
 
 Exception: `git checkout`, `git switch` and `git reset` are allowed in another repository, for agents and the main
 conversation. A refused line is read again strictly: optional `cd /absolute/path` and `git fetch` steps joined all by `&&`

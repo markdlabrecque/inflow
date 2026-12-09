@@ -84,7 +84,7 @@ type SavedRun = {
   runId: string;
   status: string;
   epic?: string;
-  tickets: Record<string, { status: string; mergeCommit?: string | null; dropped?: { reason: string } | null }>;
+  tickets: Record<string, { status: string; step?: { kind?: string } | null; mergeCommit?: string | null; dropped?: { reason: string } | null }>;
 };
 
 /** What beads should say for a run state. */
@@ -94,6 +94,8 @@ function wanted(t: SavedRun['tickets'][string]): { status: string; dropped: bool
     case 'escalated':
     case 'blocked':
     case 'merging':
+      // The merge is already in the integration branch while its finish step runs; closing is idempotent.
+      if (t.step?.kind === 'finishing' || t.mergeCommit) return { status: 'closed', dropped: false };
       return { status: 'in_progress', dropped: false };
     case 'merged':
       return { status: 'closed', dropped: false };
