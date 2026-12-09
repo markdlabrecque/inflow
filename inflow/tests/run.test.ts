@@ -1506,6 +1506,48 @@ test('dropping a bead with a pull request calls pr drop before the worktree is r
   expect(stateOf(h).tickets['app-1'].warnings).toEqual(['not adopted'])
 })
 
+test('status says who a bead waits behind, also after a resume of a run saved without a queue, and only the first is driven', async ($: any, on: any) => {
+  const h = engine(on, { 'pr drive': PR_READY, 'pr complete': { ok: true, status: 'completed', branchKept: null, deletedRefs: [] }, 'pr finish': { ok: true, status: 'nothing' } })
+  h.delays = { 'pr drive app-1': 600 }
+  const waiting = { status: 'active', stage: 'pull_request', visits: { pull_request: 1 }, pr: PR_STATE, step: { kind: 'pr', visit: 1, launched: true, startedAt: 0 } }
+  const saved = prSaved(waiting)
+  saved.tickets['app-2'] = { ...saved.tickets['app-2'], ...waiting, dependsOn: [] }
+  await resumeSaved($, h, saved)
+  expect((await $.command.run({ command: 'inflow', args: 'status' })).text).toContain('app-2 Two: active in pull_request, waiting for its turn behind app-1')
+  expect(h.inflowCalls.filter((c) => c.startsWith('pr drive'))).toEqual(['pr drive app-1'])
+  expect(stateOf(h).prQueue.map((q: any) => q.iid)).toEqual(['app-1', 'app-2'])
+  await settle()
+  await settle()
+  expect(h.inflowCalls.indexOf('pr drive app-2')).toBeGreaterThan(h.inflowCalls.indexOf('git merge app-1'))
+  expect(stateOf(h).prQueue).toEqual([])
+})
+
+for (const via of ['command', 'tool']) {
+  test(`a failed step is accepted by approve (${via}), and only then may the agent approve it`, async ($: any, on: any) => {
+    const gate = { ...PR_GATE, step: 'test', head: 'a'.repeat(40), findings: [{ id: 'test-1', action: '', severity: 'high', description: 'npm test failed' }] }
+    const h = engine(on, { 'pr drive': gate })
+    on('session.cwd', () => ({ value: '/repo' }))
+    on('tool.call', { tool: 'Bash' }, () => ({ result: 'ran' }))
+    const saved = answering()
+    saved.tickets['app-1'].pr = { ...PR_STATE, askUser: [], gate: { step: 'test', round: 1, runId: 'nm-1', head: gate.head, findings: gate.findings.map((f) => ({ ...f, step: 'test', round: 1, runId: 'nm-1' })) } }
+    await resumeSaved($, h, saved)
+    expect((await $.tool.call({ tool: 'Bash', command: 'no-mistakes axi respond --action approve', agentId: 'ag-1' })).deny).toContain('only the person can accept')
+    await finishAgent($, 'ask_person', 'test-1: accept it?')
+    expect(h.prompts.at(-1)).toContain('/inflow resolve app-1 approve [reason]')
+    const tool = (decision: string, more: object = {}) => $.tool.call({ tool: 'mcp__inflow__resolve', ticket: 'app-1', decision, ...more })
+    if (via === 'command') {
+      await $.command.run({ command: 'inflow', args: 'resolve app-1 approve known flake' })
+    } else {
+      expect((await tool('approve')).result).toContain("needs the person's decision")
+      await tool('ask_user')
+      await tool('approve', { reason: 'known flake' })
+    }
+    await settle()
+    expect(stateOf(h).tickets['app-1'].pr.decisions).toEqual([{ id: 'test', step: 'test', round: 1, runId: 'nm-1', head: gate.head, description: 'npm test failed', by: 'person', approved: true, note: 'known flake' }])
+    expect(h.spawned.at(-1)!.prompt).toContain('The person approved the failed test step as it is.')
+  })
+}
+
 /** The last bead of a run with pull requests on merges; pr finish answers as given. */
 async function lastBeadWithPullRequests($: any, on: any, answer: unknown) {
   const h = engine(on, { 'pr drive': PR_READY, 'pr complete': { ok: true, status: 'completed', branchKept: null, deletedRefs: [] }, 'pr finish': answer })

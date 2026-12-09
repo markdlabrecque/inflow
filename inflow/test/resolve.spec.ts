@@ -3,6 +3,8 @@ import { test } from 'node:test';
 import { parse } from 'yaml';
 import { validateConfig } from '../cli/src/config.ts';
 import * as m from '../hooks/core/machine.ts';
+import { agentPrompt } from '../hooks/core/prompt.ts';
+import { escalationText } from '../hooks/core/summary.ts';
 import { newTicket, type RunState } from '../hooks/core/state.ts';
 
 const YAML = `version: 1
@@ -159,4 +161,94 @@ test('a ticket that is merging cannot be dropped', () => {
   m.goTo(s, s.tickets['1']!, 'merge', 0, 'agent');
   m.schedule(s, 0);
   assert.match(m.drop(s, '1', { reason: 'x' }, 0, 'main').message, /merging right now/);
+});
+
+const H1 = '1'.repeat(40);
+const H2 = '2'.repeat(40);
+const FAIL = { id: 'test-1', action: '', severity: 'high', description: 'test command failed' };
+const testGate = (more: object = {}): m.PrResult => ({ status: 'gate', step: 'test', round: 1, findings: [FAIL], noMistakesRun: 'nm-1', head: H1, url: null, ...more }) as m.PrResult;
+const overridden = (more: object = {}): m.PrResult => ({ status: 'ready', number: 7, url: 'u', head: H1, overrides: [{ step: 'test', round: 1, runId: 'nm-1', head: H1, reason: null, description: 'test command failed', ...more }] });
+
+/** Bead 1 in the pull_request stage, with no-mistakes' results fed in. */
+function inPr() {
+  const s = run({ '1': [] });
+  s.config = validateConfig(parse(`${YAML}pull_requests: { enabled: true }\n`)).config!;
+  const t = s.tickets['1']!;
+  m.goTo(s, t, 'review', 0, 'gates');
+  const feed = (r: m.PrResult) => {
+    m.schedule(s, 0);
+    m.onPrFinished(s, '1', t.visits.pull_request!, r, 0);
+    m.schedule(s, 0);
+  };
+  let agents = 0;
+  const say = (outcome: string, summary: string) => {
+    const id = `p${++agents}`;
+    m.onAgentSpawned(s, '1', id);
+    assert.equal(m.recordReport(s, id, { outcome, summary, file: '/h.md' }), null);
+    m.onAgentFinished(s, id, 1);
+  };
+  const prompt = () => agentPrompt({ s, t, stage: 'pull_request', visit: 1, outcomes: [], handoffFiles: [], nudge: false });
+  return { s, t, feed, say, prompt };
+}
+
+test('approve accepts the failed step the agent asked about, for that run, step and commit; retry does not', () => {
+  const { s, t, feed, say, prompt } = inPr();
+  feed(testGate());
+  assert.equal(m.mayApprove(t), false);
+  assert.match(prompt(), /--action approve is refused here/);
+  assert.match(prompt(), /test-1 \(test step, no action given, high\)/);
+  say('ask_person', 'The test fails on main too.');
+  assert.match(escalationText(s, t), /\/inflow resolve 1 approve \[reason\].*accepts the test step[^\n]*Retry never does/);
+  // A retry goes back to the gate, and the agent still may not approve.
+  assert.ok(m.resolve(s, '1', { kind: 'retry', guidance: 'let it through' }, 1, 'command').ok);
+  feed(testGate());
+  assert.equal(m.mayApprove(t), false);
+  say('ask_person', 'Approve it?');
+  assert.match(m.resolve(s, '1', { kind: 'approve' }, 1, 'main').message, /needs the person's decision/);
+  assert.ok(m.resolve(s, '1', { kind: 'ask_user' }, 1, 'main').ok);
+  assert.ok(m.resolve(s, '1', { kind: 'approve', reason: 'Known flake' }, 1, 'main').ok);
+  const { description, ...d } = t.pr!.decisions.at(-1)!;
+  assert.deepEqual(d, { id: 'test', step: 'test', round: 1, runId: 'nm-1', head: H1, by: 'person', approved: true, note: 'Known flake' });
+  // Another round of the step is another gate.
+  feed(testGate({ round: 2 }));
+  assert.equal(m.mayApprove(t), false);
+  say('answered', 'x');
+  feed(testGate());
+  assert.equal(m.mayApprove(t), true);
+  assert.match(prompt(), /The person approved the failed test step as it is\. Answer with --action approve/);
+  say('answered', 'test-1: approved');
+  feed(overridden());
+  assert.equal(t.status, 'merging');
+});
+
+test('an override nobody approved for this run, step and commit escalates, one step at a time; retry only asks again', () => {
+  const { s, t, feed } = inPr();
+  feed(overridden());
+  assert.match(t.escalation!.reason, /its test step did not pass and was let through without the person's approval for commit 111111111111/);
+  assert.ok(m.resolve(s, '1', { kind: 'retry' }, 1, 'command').ok);
+  assert.equal(t.pr!.decisions.length, 0);
+  feed(overridden());
+  assert.equal(t.status, 'escalated');
+  assert.ok(m.resolve(s, '1', { kind: 'approve', reason: 'ok' }, 1, 'command').ok);
+  for (const other of [{ head: H2 }, { runId: 'nm-2' }, { step: 'lint' }]) {
+    feed(overridden(other));
+    assert.equal(t.status, 'escalated', JSON.stringify(other));
+    assert.ok(m.resolve(s, '1', { kind: 'approve' }, 1, 'command').ok);
+  }
+  assert.equal(t.pr!.decisions.filter((d) => d.approved).length, 4, 'approvals for earlier commits are kept');
+  feed(overridden({ step: 'override', round: 0 }));
+  assert.match(t.escalation!.reason, /a step that did not pass was let through/);
+  assert.ok(m.resolve(s, '1', { kind: 'goto', stage: 'implement' }, 1, 'command').ok);
+  assert.equal(t.pr!.decisions.length, 4);
+});
+
+test('approve is refused on an escalation that names no failed step, such as a review finding', () => {
+  const s = escalated();
+  assert.match(m.resolve(s, '1', { kind: 'approve' }, 2, 'command').message, /no failed no-mistakes step to approve/);
+  assert.equal(s.tickets['1']!.status, 'escalated');
+  const b = inPr();
+  b.feed(testGate({ step: 'review', findings: [{ ...FAIL, action: 'ask-user' }] }));
+  assert.equal(m.mayApprove(b.t), true);
+  b.say('ask_person', 'test-1?');
+  assert.equal(m.resolve(b.s, '1', { kind: 'approve' }, 2, 'command').ok, false);
 });

@@ -132,6 +132,7 @@ export function needsDecision(s: RunState): string {
       `${t.ref} ${what}${deps.length ? ` (${deps.join(', ')} wait${deps.length === 1 ? 's' : ''} on it)` : ''}`,
       ...personLines(t),
       `  /inflow resolve ${t.iid} retry    ${again}; add text after "retry" to guide the agent`,
+      ...(t.status === 'escalated' && t.escalation?.failedStep ? [`  /inflow resolve ${t.iid} approve [reason]    accept the failed step as it is`] : []),
       `  /inflow drop ${t.iid}${deps.length ? ' --dependents=detach' : ''}    drop it, keeping its branch${deps.length ? `; ${deps.join(', ')} ${deps.length === 1 ? 'continues' : 'continue'} without it (--dependents=drop drops them too)` : ''}`,
       `  or in chat: "retry ${t.ref}" or "drop ${t.ref}"`,
     );

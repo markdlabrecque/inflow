@@ -25,6 +25,7 @@ Controls for a run:
   /inflow status
   /inflow resume     continue a run after a restart or reload
   /inflow resolve <bead> retry [guidance]
+  /inflow resolve <bead> approve [reason]   accept the failed no-mistakes step the escalation names
   /inflow resolve <bead> goto <stage> [guidance]
   /inflow resolve <bead> block [reason]
   /inflow drop <bead> [--dependents=drop|detach] [reason]
@@ -38,6 +39,8 @@ function parseDecision(kind: string, words: string[]): Decision | string {
   switch (kind) {
     case 'retry':
       return { kind: 'retry', guidance: text(words) };
+    case 'approve':
+      return { kind: 'approve', reason: text(words) };
     case 'goto':
       if (!words[0]) return 'Name the stage, for example /inflow resolve <bead> goto implement';
       return { kind: 'goto', stage: words[0], guidance: text(words.slice(1)) };
@@ -50,7 +53,7 @@ function parseDecision(kind: string, words: string[]): Decision | string {
       return { kind: 'drop', dependents: dependents as 'drop' | 'detach' | undefined, reason: text(words.filter((w) => w !== flag)) };
     }
     default:
-      return `Unknown decision "${kind}". Use retry, goto <stage>, block or drop.`;
+      return `Unknown decision "${kind}". Use retry, approve, goto <stage>, block or drop.`;
   }
 }
 
@@ -128,7 +131,7 @@ async function guardContext($: Engine, agentId: string | undefined, cwd: string)
   const pullRequests = m.prEnabled(s.config);
   if (t) {
     const stage = t.step?.kind === 'agent' ? t.step.stage : 'resolve_conflicts';
-    return { kind: 'agent', worktree: worktree(s, t.iid), integrationRoot: s.integration.root, cwd: worktree(s, t.iid), stage, pullRequests };
+    return { kind: 'agent', worktree: worktree(s, t.iid), integrationRoot: s.integration.root, cwd: worktree(s, t.iid), stage, pullRequests, mayApprove: m.mayApprove(t) };
   }
   return { kind: 'main', integrationRoot: s.integration.root, cwd, endedAgent: pullRequests && !!agentId && s.abandonedAgents.includes(agentId) };
 }
@@ -193,7 +196,7 @@ async function handle($: Engine, sub: string, rest: string[]): Promise<string> {
         return ( await resume($) );
       case 'resolve': {
         const [iid, kind, ...words] = rest;
-        if (!iid || !kind) return 'Usage: /inflow resolve <bead> retry|goto <stage>|block|drop [text]';
+        if (!iid || !kind) return 'Usage: /inflow resolve <bead> retry|approve|goto <stage>|block|drop [text]';
         const d = parseDecision(kind, words);
         return typeof d === 'string' ? d : decide($, iid, d, 'command');
       }
@@ -262,6 +265,7 @@ export const register: Register = (on) => {
       name: 'resolve',
       description:
         'Decide what happens to an escalated or blocked bead in an inflow run. retry re-enters the stage it escalated in, with optional guidance for the agent; ' +
+        'approve accepts the failed no-mistakes step the escalation names, only after ask_user and only when the person said so; ' +
         'goto sends it to the named stage (or merge); block parks it until the person decides; drop removes it from the run, keeping its branch and ' +
         'leaving it open in beads so its dependents stay blocked (when beads in the run depend on it, set dependents to drop or detach); ask_user leaves it escalated so you can ask the person. ' +
         'The first decision on an escalation wins.',
@@ -269,10 +273,10 @@ export const register: Register = (on) => {
         type: 'object',
         properties: {
           ticket: { type: 'string', description: 'The bead id, such as "app-3qj".' },
-          decision: { type: 'string', enum: ['retry', 'goto', 'block', 'drop', 'ask_user'] },
+          decision: { type: 'string', enum: ['retry', 'approve', 'goto', 'block', 'drop', 'ask_user'] },
           stage: { type: 'string', description: 'For goto: the stage to enter.' },
           guidance: { type: 'string', description: 'For retry and goto: what the next agent should do differently.' },
-          reason: { type: 'string', description: 'For block and drop: why.' },
+          reason: { type: 'string', description: 'For approve, block and drop: why. For approve, in the person\'s words: it is published on the pull request.' },
           dependents: { type: 'string', enum: ['drop', 'detach'], description: 'For drop: what to do with beads that depend on this one.' },
           question: { type: 'string', description: 'For ask_user: what you will ask the person.' },
         },
@@ -362,6 +366,9 @@ export const register: Register = (on) => {
       case 'retry':
         d = { kind: 'retry', guidance: str(i.guidance) };
         break;
+      case 'approve':
+        d = { kind: 'approve', reason: str(i.reason) };
+        break;
       case 'goto':
         if (!str(i.stage)) return { result: 'Error: goto needs a stage.', isError: true };
         d = { kind: 'goto', stage: str(i.stage)!, guidance: str(i.guidance) };
@@ -379,7 +386,7 @@ export const register: Register = (on) => {
         d = { kind: 'ask_user', question: str(i.question) };
         break;
       default:
-        return { result: 'Error: decision must be retry, goto, block, drop or ask_user.', isError: true };
+        return { result: 'Error: decision must be retry, approve, goto, block, drop or ask_user.', isError: true };
     }
     const message = await decide($, ticket, d, 'main');
     return { result: d.kind === 'ask_user' ? `${message} Ask the person now, then call resolve with their decision.` : message };

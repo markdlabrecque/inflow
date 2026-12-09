@@ -606,21 +606,155 @@ test('failed and timed_out escalate with the reason and the link; other beads go
   }
 });
 
-test('pr_changed waits for no-mistakes again, never resolve_conflicts; the 11th entry escalates; a person may go on', () => {
+test('a recheck or pr_changed keeps the turn, never resolve_conflicts; the fourth escalates; a person or a code stage resets the count', () => {
+  const s = prRun({ '1': [], '2': [] });
+  const t = s.tickets['1']!;
+  m.goTo(s, t, 'merge', 0, 'gates');
+  m.goTo(s, s.tickets['2']!, 'merge', 0, 'gates');
+  const thrice = (first: number) => {
+    for (let i = 0; i < 3; i++) {
+      assert.deepEqual(m.schedule(s, 0), [{ kind: 'pr', iid: '1', visit: first + i }]);
+      if (i === 1) finishPr(s, { status: 'recheck', reason: 'main moved', url: URL });
+      else {
+        finishPr(s, READY);
+        assert.deepEqual(kinds(m.schedule(s, 0)), ['merge:1']);
+        m.onMergeFinished(s, '1', { status: 'pr_changed', reason: 'main moved' }, 0);
+      }
+      assert.deepEqual([t.pr!.rechecks, t.pr!.ready, queue(s)], [i + 1, false, ['1', '2']]);
+    }
+  };
+  thrice(1);
+  m.schedule(s, 0);
+  finishPr(s, READY);
+  m.schedule(s, 0);
+  m.onMergeFinished(s, '1', { status: 'pr_changed', reason: 'main moved' }, 0);
+  assert.deepEqual([t.status, t.escalation!.stage, queue(s)], ['escalated', 'pull_request', ['2']]);
+  assert.match(t.escalation!.reason, /after 3 rechecks: main moved\. Pull request: https/);
+  assert.equal(t.visits.resolve_conflicts, undefined);
+  m.drop(s, '2', { reason: 'x' }, 0, 'command');
+  m.schedule(s, 0);
+  assert.ok(m.resolve(s, '1', { kind: 'retry' }, 1, 'main').ok);
+  assert.equal(t.pr!.rechecks, 0);
+  m.schedule(s, 0);
+  finishPr(s, { status: 'recheck', reason: 'x', url: URL });
+  assert.equal(t.pr!.rechecks, 1);
+  m.goTo(s, t, 'implement', 0, 'merge');
+  assert.equal(t.pr!.rechecks, 0);
+});
+
+test('the 11th entry to pull_request escalates; a person may go on', () => {
   const s = prRun();
   const t = s.tickets['1']!;
   m.goTo(s, t, 'merge', 0, 'gates');
   for (let i = 1; i <= 10; i++) {
-    assert.deepEqual(m.schedule(s, 0), [{ kind: 'pr', iid: '1', visit: i }]);
-    finishPr(s, READY);
-    assert.deepEqual(kinds(m.schedule(s, 0)), ['merge:1']);
-    m.onMergeFinished(s, '1', i % 2 ? { status: 'pr_changed', reason: 'conflicts with main' } : { status: 'conflict', files: ['a'] }, 0);
+    m.schedule(s, 0);
+    finishPr(s, gateOf(A1));
+    m.schedule(s, 0);
+    say(s, `p${i}`, 'answered', 'a1: fixed');
   }
-  assert.equal(t.status, 'escalated');
   assert.match(t.escalation!.reason, /after 10 entries/);
-  assert.equal(t.visits.resolve_conflicts, undefined);
+  assert.deepEqual(queue(s), []);
   assert.ok(m.resolve(s, '1', { kind: 'retry' }, 1, 'main').ok);
   assert.equal(t.step?.kind, 'pr');
+});
+
+const queue = (s: RunState) => (s.prQueue ?? []).map((q) => q.iid);
+
+test('beads take turns: only the first is driven and merged; those waiting take no slot, the first keeps its until the merge is pushed', () => {
+  const s = prRun({ '1': [], '2': [], '3': [], '4': [], '5': [] });
+  assert.deepEqual(kinds(m.schedule(s, 0)), ['start:1', 'start:2']);
+  m.goTo(s, s.tickets['1']!, 'review', 0, 'gates');
+  assert.deepEqual(kinds(m.schedule(s, 0)), ['pr:1'], 'the bead whose turn it is takes a slot');
+  m.goTo(s, s.tickets['2']!, 'review', 0, 'gates');
+  assert.deepEqual(kinds(m.schedule(s, 0)), ['start:3'], 'a bead that waits for its turn does not');
+  m.goTo(s, s.tickets['3']!, 'review', 0, 'gates');
+  assert.deepEqual(m.waitsBehind(s, s.tickets['3']!), ['1', '2']);
+  assert.deepEqual(m.waitsBehind(s, s.tickets['1']!), []);
+  assert.deepEqual(kinds(m.schedule(s, 0)), ['start:4']);
+  // Findings and the merge keep the turn and the slot.
+  finishPr(s, gateOf(A1));
+  assert.deepEqual(kinds(m.schedule(s, 0)), ['agent:1:pull_request']);
+  say(s, 'p1', 'answered', 'a1: fixed');
+  assert.deepEqual(kinds(m.schedule(s, 0)), ['pr:1']);
+  finishPr(s, READY);
+  assert.deepEqual(kinds(m.schedule(s, 0)), ['merge:1']);
+  assert.deepEqual(queue(s), ['1', '2', '3']);
+  m.onMergeFinished(s, '1', { status: 'merged', commit: 'c' }, 0);
+  assert.deepEqual(kinds(m.schedule(s, 0)).sort(), ['finish:1', 'pr:2'], 'the next bead takes over the slot');
+});
+
+test('a bead gives up its turn when it escalates, is stopped, dropped or goes to another stage; an answered one goes next, in the order answered', () => {
+  const s = prRun({ '1': [], '2': [], '3': [], '4': [], '5': [] });
+  for (const iid of s.order) m.goTo(s, s.tickets[iid]!, 'review', 0, 'gates');
+  m.schedule(s, 0);
+  finishPr(s, { status: 'failed', reason: 'x', url: null });
+  assert.deepEqual(queue(s), ['2', '3', '4', '5']);
+  m.stopByPerson(s, '5', 0, 'command');
+  assert.deepEqual(queue(s), ['2', '3', '4']);
+  m.resolve(s, '5', { kind: 'retry' }, 0, 'command');
+  m.resolve(s, '1', { kind: 'retry' }, 0, 'command');
+  assert.deepEqual(queue(s), ['2', '5', '1', '3', '4']);
+  m.goTo(s, s.tickets['2']!, 'implement', 0, 'merge');
+  m.drop(s, '3', { reason: 'x' }, 0, 'command');
+  assert.deepEqual(queue(s), ['5', '1', '4']);
+  assert.ok(kinds(m.schedule(s, 0)).includes('pr:5'));
+  m.goTo(s, s.tickets['2']!, 'review', 0, 'gates');
+  m.goTo(s, s.tickets['5']!, 'blocked', 0, 'command');
+  assert.deepEqual(queue(s), ['1', '4', '2']);
+});
+
+test('a ready bead whose merge failed waits for its turn when it is retried', () => {
+  const s = prRun({ '1': [], '2': [] });
+  for (const iid of s.order) m.goTo(s, s.tickets[iid]!, 'review', 0, 'gates');
+  m.schedule(s, 0);
+  finishPr(s, READY);
+  m.schedule(s, 0);
+  m.onStepError(s, '1', 'push refused', 0);
+  assert.deepEqual(kinds(m.schedule(s, 0)), ['pr:2']);
+  m.resolve(s, '1', { kind: 'retry' }, 0, 'command');
+  assert.deepEqual([s.tickets['1']!.status, m.waitsBehind(s, s.tickets['1']!)], ['merging', ['2']]);
+  assert.deepEqual(m.schedule(s, 0), []);
+  m.onPrFinished(s, '2', 1, READY, 0);
+  assert.deepEqual(kinds(m.schedule(s, 0)), ['merge:2']);
+  m.onMergeFinished(s, '2', { status: 'merged', commit: 'c' }, 0);
+  assert.deepEqual(kinds(m.schedule(s, 0)).sort(), ['finish:2', 'merge:1']);
+});
+
+test('resume keeps the queue, the counts and the approvals; a run saved without a queue gets one, merging beads first', () => {
+  let s = prRun({ '1': [], '2': [], '3': [], '4': [] });
+  for (const iid of ['2', '1', '3']) m.goTo(s, s.tickets[iid]!, 'review', 0, 'gates');
+  s.tickets['1']!.pr!.rechecks = 2;
+  m.schedule(s, 0);
+  s = JSON.parse(JSON.stringify(s));
+  m.prepareResume(s, 1);
+  assert.deepEqual([queue(s), s.tickets['1']!.pr!.rechecks], [['2', '1', '3'], 2]);
+  assert.ok(kinds(m.schedule(s, 1)).includes('pr:2'));
+  delete s.prQueue;
+  s.tickets['3']!.pr!.ready = true;
+  m.goTo(s, s.tickets['3']!, 'merge', 0, 'scheduler');
+  delete s.prQueue;
+  m.escalate(s, s.tickets['2']!, 'x', 0, 'agent');
+  m.prepareResume(s, 1);
+  assert.deepEqual(queue(s), ['3', '1']);
+  assert.ok(kinds(m.schedule(s, 1)).includes('merge:3'));
+});
+
+test('a run saved without a queue gets all of it when a bead is answered before the resume', () => {
+  const s = prRun({ '1': [], '2': [], '3': [] });
+  for (const iid of s.order) m.goTo(s, s.tickets[iid]!, 'review', 0, 'gates');
+  m.escalate(s, s.tickets['3']!, 'x', 0, 'agent');
+  delete s.prQueue;
+  s.status = 'paused';
+  assert.ok(m.resolve(s, '3', { kind: 'retry' }, 1, 'command').ok);
+  m.prepareResume(s, 1);
+  assert.deepEqual(queue(s), ['1', '3', '2']);
+  for (const iid of ['1', '3', '2']) {
+    assert.ok(kinds(m.schedule(s, 1)).includes(`pr:${iid}`), iid);
+    m.onPrFinished(s, iid, s.tickets[iid]!.visits.pull_request!, READY, 1);
+    assert.deepEqual(kinds(m.schedule(s, 1)), [`merge:${iid}`]);
+    m.onMergeFinished(s, iid, { status: 'merged', commit: 'c' }, 1);
+  }
+  assert.deepEqual(queue(s), []);
 });
 
 test('with pull requests a gate failure at merge goes to on_gate_fail; resume relaunches the wait', () => {

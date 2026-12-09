@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { adoptPushed } from '../src/pr/adopt.ts';
 import { driveBead, judge, renderIntent, type DriveOptions } from '../src/pr/drive.ts';
 import { readChecks } from '../src/pr/github.ts';
-import { gateStep, isActive, parseStatus } from '../src/pr/no-mistakes.ts';
+import { gateStep, isActive, overriddenSteps, parseStatus, uncheckedRepair, type Finding, type NoMistakesRun, type Round } from '../src/pr/no-mistakes.ts';
 import { commitFile, runInflow, sh } from './helpers.ts';
 import { BEAD, BRANCH, pr, PR_URL, RUN, setup, statusText } from './pr-helpers.ts';
 
@@ -32,6 +32,7 @@ test('parseStatus reads the branch run and ignores another branch', () => {
   assert.equal(ended.run!.outcome, 'cancelled');
   assert.equal(isActive(ended.run!), false);
   assert.equal(ended.recoverCustody, true);
+  for (const status of ['handed_off', 'checks_passed', 'ci_monitor_interrupted']) assert.equal(isActive(parseStatus(statusText({ status })).run!), false, status);
 });
 
 test('readChecks: pending, failing, and a cancelled run replaced by a later one', () => {
@@ -77,7 +78,7 @@ test('a gate gives the step and the last round of findings, and a second call re
     after: [{ status: statusText({ head: s.head, pr: '', awaiting: 'parked 1s', steps: { review: 'awaiting_approval', test: 'pending', pr: 'pending', ci: 'pending' } }), prs: [] }],
     rounds: { rounds: [{ round: 2, findings: [finding] }, { round: 1, findings: [] }] },
   });
-  const want = { status: 'gate', step: 'review', round: 2, findings: [finding], noMistakesRun: 'nm-1', url: null };
+  const want = { status: 'gate', step: 'review', round: 2, findings: [finding], noMistakesRun: 'nm-1', head: s.head, url: null };
   assert.deepEqual(await drive(s), want);
   assert.deepEqual(await drive(s), want);
   assert.equal(runs(s).length, 1);
@@ -144,36 +145,130 @@ test('uncommitted changes stop a start', async () => {
   assert.equal(runs(s).length, 0);
 });
 
-test('a conflict that clears: waits for the push, even long after CI passed', async () => {
+test('a conflict that clears: waits for the push of a run still working, even long after CI passed', async () => {
   const s = await setup();
-  const rebased = 'b'.repeat(40);
+  const rebased = s.push({ rebase: true });
   s.writeRecord({ runId: 'nm-1', knownHeads: [s.head], ciHead: s.head, ciSince: 1, ciPassedHead: s.head });
-  const conflict = { status: statusText({ head: s.head, outcome: 'checks-passed' }), prs: [pr(s.head, { mergeable: 'CONFLICTING' })] };
-  const fixing = { status: statusText({ head: s.head, steps: CI_RUNNING }), prs: conflict.prs };
-  s.script({ before: conflict, after: [conflict, fixing, { status: statusText({ head: rebased, outcome: 'checks-passed' }), prs: [pr(rebased)] }] });
-  writeFileSync(join(process.env.PATH!.split(':')[0]!, 'live'), '');
+  const conflict = { status: statusText({ head: s.head, steps: CI_RUNNING }), prs: [pr(s.head, { mergeable: 'CONFLICTING' })] };
+  s.script({ before: conflict, after: [conflict, conflict, { status: statusText({ head: rebased, outcome: 'checks-passed' }), prs: [pr(rebased)] }] });
+  writeFileSync(join(s.bin, 'live'), '');
+  sh(s.repo, 'fetch', '-q', 'origin');
+  sh(s.bare, 'update-ref', 'refs/heads/main', sh(s.repo, 'rev-parse', `${rebased}~2`));
   assert.equal((await drive(s) as any).head, rebased);
   assert.equal(runs(s).length, 0);
   assert.ok(s.record().knownHeads.includes(rebased));
 });
 
-test('a conflict after the run ended: adopts the pushed commits and starts a new run', async () => {
+/** Change a stand-in script. */
+function edit(s: Setup, name: 'gh' | 'no-mistakes', from: string, to: string) {
+  const file = join(s.bin, name);
+  const text = readFileSync(file, 'utf8');
+  assert.ok(text.includes(from));
+  writeFileSync(file, text.replace(from, () => to));
+}
+const watching = (head: string, more = {}) => ({ status: statusText({ head, steps: CI_RUNNING, ...more }), prs: [pr(head)] });
+const handedOff = (head: string, more = {}) => ({ status: statusText({ head, outcome: 'handed-off', ...more }), prs: [pr(head)] });
+const handoffs = (s: Setup) => s.calls().filter((c) => c === 'axi handoff').length;
+
+test('a green pull request shows no outcome: it is handed off, after a refusal again, and then ready', async () => {
   const s = await setup();
-  s.writeRecord({ runId: 'nm-1', knownHeads: [s.head] });
-  const pushed = s.push({ rebase: true });
-  s.script({
-    before: { status: statusText({ status: 'completed', head: pushed, outcome: 'checks-passed' }), prs: [pr(pushed, { mergeable: 'CONFLICTING' })] },
-    after: [{ status: statusText({ id: 'nm-2', head: pushed, outcome: 'checks-passed' }), prs: [pr(pushed)] }],
-  });
+  s.script({ after: [watching(s.head)], refuseHandoffs: 1, handoff: handedOff(s.head) });
+  assert.deepEqual(await drive(s), { status: 'ready', number: 7, url: PR_URL, head: s.head });
+  assert.equal(handoffs(s), 2);
+  // A second call finds the ended run and starts nothing.
   assert.equal((await drive(s)).status, 'ready');
-  assert.equal(runs(s).length, 1);
-  assert.equal(sh(s.worktree, 'rev-parse', 'HEAD'), pushed);
+  assert.deepEqual([handoffs(s), runs(s).length], [2, 1]);
+});
+
+test('a refused handoff counts towards ci_timeout although CI passed; one that works does not time out', async () => {
+  const s = await setup();
+  s.script({ after: [watching(s.head)], refuseHandoffs: 1000 });
+  const r = await drive(s, { ciTimeoutMs: 40 });
+  assert.equal(s.record().ciPassedHead, s.head);
+  assert.ok(r.status === 'timed_out' && /hand off the pull request \(it said: CI checks are not green\)/.test(r.waitingFor), JSON.stringify(r));
+  writeFileSync(join(s.bin, 'refuse-handoff'), '');
+  s.script({ after: [watching(s.head)], handoff: handedOff(s.head) });
+  assert.equal((await drive(s, { ciTimeoutMs: 1 })).status, 'ready');
+});
+
+test('a handed-off commit without the latest main is a recheck, and the next call starts a new run', async () => {
+  const s = await setup();
+  const rebased = s.push({ rebase: true });
+  const moved = sh(s.bare, 'rev-parse', `${rebased}~2`);
+  s.script({
+    after: [watching(s.head)],
+    handoff: { ...handedOff(s.head), prs: [pr(s.head, { mergeable: 'CONFLICTING' })] },
+    next: { after: [watching(rebased, { id: 'nm-2' })], handoff: handedOff(rebased, { id: 'nm-2' }) },
+  });
+  sh(s.bare, 'update-ref', '-d', `refs/heads/${BRANCH}`);
+  sh(s.bare, 'update-ref', 'refs/heads/main', moved);
+  const r = await drive(s);
+  assert.ok(r.status === 'recheck' && /main moved/.test(r.reason), JSON.stringify(r));
+  assert.equal(s.record().readyHead, null);
+  // The new run rebases and pushes.
+  edit(s, 'no-mistakes', `rm -f "${s.bin}/handed"`, `git -C "${s.bare}" update-ref refs/heads/${BRANCH} ${rebased}; rm -f "${s.bin}/handed"`);
+  assert.deepEqual([(await drive(s) as any).head, runs(s).length], [rebased, 2]);
+});
+
+test('a commit pushed to the pull request after the run ended is a recheck, before GitHub shows it', async () => {
+  const s = await setup();
+  const late = s.push();
+  s.writeRecord({ knownHeads: [s.head] });
+  sh(s.bare, 'update-ref', `refs/heads/${BRANCH}`, s.head);
+  s.script({ after: [watching(s.head)], handoff: handedOff(s.head) });
+  edit(s, 'no-mistakes', `touch "${s.bin}/handed"`, `git -C "${s.bare}" update-ref refs/heads/${BRANCH} ${late}; touch "${s.bin}/handed"`);
+  const r = await drive(s);
+  assert.ok(r.status === 'recheck' && /branch is at/.test(r.reason), JSON.stringify(r));
+});
+
+test('a CI repair with one ci round and no test after it is a recheck; the new run on the same commit is not', async () => {
+  const s = await setup();
+  const round = (created_at: string, ids: string[] = []) => ({ rounds: [{ round: 1, created_at, findings: ids.map((id) => ({ id, action: 'auto-fix', severity: 'high', description: 'CI failed' })), selected_finding_ids: ids }] });
+  writeFileSync(join(s.bin, 'rounds-test'), JSON.stringify(round('2026-12-08T10:00:00Z')));
+  writeFileSync(join(s.bin, 'rounds-ci'), JSON.stringify(round('2026-12-08T10:05:00Z', ['ci-1'])));
+  // "axi run" starts a full run although neither branch moved, and its rounds replace the old ones.
+  s.script({ after: [watching(s.head)], handoff: handedOff(s.head), next: { after: [watching(s.head, { id: 'nm-2' })], handoff: handedOff(s.head, { id: 'nm-2' }) } });
+  const r = await drive(s);
+  assert.ok(r.status === 'recheck' && /repaired CI/.test(r.reason), JSON.stringify(r));
+  assert.deepEqual([(await drive(s) as any).head, runs(s).length], [s.head, 2]);
+});
+
+test('uncheckedRepair: compares times, and counts as unchecked without them', () => {
+  const ci = (created_at?: string, ids = ['c']) => [{ round: 1, findings: [], selected_finding_ids: ids, created_at }];
+  const t = [{ round: 1, findings: [], created_at: '2026-12-08T10:00:00+01:00' }];
+  assert.equal(uncheckedRepair(ci('2026-12-08T09:30:00Z'), t), true);
+  assert.equal(uncheckedRepair(ci('2026-12-08T08:30:00Z'), t), false);
+  assert.equal(uncheckedRepair(ci('2026-12-08T09:30:00Z', []), t), false);
+  assert.equal(uncheckedRepair(ci(), t), true);
+  assert.equal(uncheckedRepair(ci('2026-12-08T08:30:00Z'), []), true);
+});
+
+test('overriddenSteps: the reasons, an approved lint failure with a blank action, and one entry per step', () => {
+  const f = (id: string, action: Finding['action'] = '') => ({ id, action, severity: 'high', description: `${id} failed` });
+  const declined = (...findings: Finding[]) => [{ round: 2, findings, selected_finding_ids: [], selection_source: 'user_declined' }];
+  const run = (more = {}) => parseStatus(statusText({ head: 'a'.repeat(40), outcome: 'handed-off', ...more })).run!;
+  const steps = (r: NoMistakesRun, rounds: Record<string, Round[]>) => overriddenSteps(r, (x) => rounds[x] ?? []).map((o) => [o.step, o.round, o.reason]);
+  assert.deepEqual(steps(run(), { lint: declined(f('lint-1')), review: declined(f('r', 'ask-user')), document: declined(f('d', 'no-op')) }), [['lint', 2, null]]);
+  assert.deepEqual(steps(run(), { test: [...declined(f('t')), { round: 3, findings: [] }] }), [], 'only the last round counts');
+  assert.deepEqual(steps(run(), { ci: [{ round: 1, findings: [f('c')], selected_finding_ids: ['c'] }] }), []);
+  const both = parseStatus(statusText({ head: 'a'.repeat(40), outcome: 'passed-with-override', extra: 'ci_override_reason: "CI is down"' }).replace('  steps[', '  test_override_reason: "flaky, known"\n  steps[')).run!;
+  assert.deepEqual(steps(both, { test: declined(f('t')) }), [['test', 2, 'flaky, known'], ['ci', 0, 'CI is down']]);
+  assert.deepEqual(steps(run({ outcome: 'passed-with-override' }), {}), [['override', 0, null]], 'nothing shows what was overridden');
+  assert.deepEqual(steps(run(), {}), []);
+});
+
+test('ready lists a failed step that was let through, also when the run was handed off', async () => {
+  const s = await setup();
+  writeFileSync(join(s.bin, 'rounds-lint'), JSON.stringify({ rounds: [{ round: 1, findings: [{ id: 'lint-1', action: 'ask-user', severity: 'high', description: 'lint failed' }], selected_finding_ids: [], selection_source: 'user_declined' }] }));
+  s.script({ after: [watching(s.head)], handoff: handedOff(s.head) });
+  assert.deepEqual(await drive(s), { status: 'ready', number: 7, url: PR_URL, head: s.head, overrides: [{ step: 'lint', round: 1, runId: 'nm-1', head: s.head, reason: null, description: 'lint failed' }] });
 });
 
 test('CI that never starts times out, and so does a rejoin', async () => {
   const s = await setup();
   s.script({ after: [{ status: statusText({ head: s.head, steps: CI_RUNNING }), prs: [pr(s.head, { statusCheckRollup: [] })] }] });
-  assert.deepEqual(await drive(s, { ciTimeoutMs: 40 }), { status: 'timed_out', waitingFor: 'CI to pass', url: PR_URL });
+  const r = await drive(s, { ciTimeoutMs: 40 });
+  assert.ok(r.status === 'timed_out' && /requires an open PR/.test(r.waitingFor), JSON.stringify(r));
   const again = Date.now();
   assert.equal((await drive(s, { ciTimeoutMs: 40, pollMs: 10_000 })).status, 'timed_out');
   assert.ok(Date.now() - again < 5000);
@@ -184,7 +279,8 @@ test('the CI limit starts over for a new head and does not count an earlier run'
   const s = await setup();
   sh(s.worktree, 'push', '-q', 'origin', `HEAD:refs/heads/${BRANCH}`);
   s.writeRecord({ runId: 'nm-1', knownHeads: [s.head], ciHead: s.head, ciSince: 1 });
-  const next = 'c'.repeat(40);
+  const next = s.push();
+  sh(s.bare, 'update-ref', `refs/heads/${BRANCH}`, s.head);
   s.script({
     before: { status: statusText({ status: 'failed', head: s.head, outcome: 'failed' }), prs: [pr(s.head)] },
     after: [
@@ -195,6 +291,8 @@ test('the CI limit starts over for a new head and does not count an earlier run'
       { status: statusText({ id: 'nm-2', head: next, outcome: 'checks-passed' }), prs: [pr(next)] },
     ],
   });
+  // The run pushes its fix.
+  edit(s, 'no-mistakes', `rm -f "${s.bin}/handed"`, `git -C "${s.bare}" update-ref refs/heads/${BRANCH} ${next}; rm -f "${s.bin}/handed"`);
   assert.equal((await drive(s, { ciTimeoutMs: 10_000 })).status, 'ready');
 });
 
@@ -211,16 +309,6 @@ test('skips, failure and cancellation give failed', async () => {
     const r = await drive(s);
     assert.equal(r.status, 'failed');
     assert.match((r as any).reason, reason);
-  }
-});
-
-test('an override fails unless a person decided it in the same run', async () => {
-  const s = await setup();
-  s.script({ after: [{ status: statusText({ head: s.head, outcome: 'passed-with-override' }), prs: [pr(s.head)] }] });
-  assert.match((await drive(s) as any).reason, /override that no person decided/);
-  for (const [decision, status] of [[{ by: 'agent', runId: 'nm-1' }, 'failed'], [{ by: 'person', runId: 'nm-0' }, 'failed'], [{ by: 'person', runId: 'nm-1' }, 'ready']] as const) {
-    s.writeRecord({ ...s.record(), decisions: [decision] });
-    assert.equal((await drive(s)).status, status);
   }
 });
 
@@ -244,25 +332,26 @@ test('judge: every condition for ready', () => {
   const sha = 'a'.repeat(40);
   const run = (f = {}) => parseStatus(statusText({ head: sha, outcome: 'checks-passed', ...f })).run!;
   const open = { number: 7, url: PR_URL, state: 'open' as const, headSha: sha, mergeable: 'yes' as const, checks: [{ name: 'test', state: 'pass' as const }] };
-  const rec = { decisions: [] } as any;
-  const kind = (r = {}, p: object | null = {}) => judge(run(r), p && { ...open, ...p }, rec).kind;
-  assert.equal(kind(), 'ready');
-  assert.equal(kind({ outcome: 'handed-off', status: 'completed' }), 'ready');
+  const kind = (r = {}, p: object | null = {}) => judge(run(r), p && { ...open, ...p }).kind;
+  for (const outcome of ['passed', 'checks-passed', 'handed-off', 'passed-with-override']) assert.equal(kind({ outcome }), 'ready', outcome);
+  assert.equal(kind({ status: 'handed_off', outcome: undefined }), 'ready');
+  assert.equal(kind({ status: 'ci_monitor_interrupted', outcome: undefined }), 'failed');
   assert.equal(kind({ outcome: 'handed-off' }, { checks: [] }), 'settling');
   assert.equal(kind({}, { checks: [] }), 'ready');
-  assert.equal(kind({}, { mergeable: 'unknown' }), 'settling');
-  assert.equal(kind({}, { mergeable: 'conflict' }), 'wait');
-  assert.equal(kind({ status: 'completed' }, { mergeable: 'conflict' }), 'stale_conflict');
+  for (const mergeable of ['unknown', 'conflict']) assert.equal(kind({}, { mergeable }), 'settling');
   assert.equal(kind({}, { headSha: 'b'.repeat(40) }), 'wait');
   assert.equal(kind({}, null), 'wait');
   assert.equal(kind({}, { checks: [{ name: 'x', state: 'pending' }] }), 'ci');
-  assert.equal(kind({}, { checks: [{ name: 'x', state: 'fail' }] }), 'wait');
-  assert.equal(kind({ status: 'completed' }, { checks: [{ name: 'x', state: 'fail' }] }), 'failed');
-  for (const step of ['review', 'test', 'pr']) {
-    assert.equal(kind({ steps: { [step]: 'skipped' } }), 'failed');
-    assert.equal(kind({ steps: { [step]: 'running' } }), 'wait');
-  }
-  assert.equal(kind({ outcome: undefined }), 'wait');
+  assert.equal(kind({}, { checks: [{ name: 'x', state: 'fail' }] }), 'failed');
+  assert.equal(kind({ outcome: 'passed-with-override', extra: 'ci_override_reason: "known"' }, { checks: [{ name: 'x', state: 'fail' }] }), 'ready');
+  for (const step of ['review', 'test', 'pr']) assert.equal(kind({ steps: { [step]: 'skipped' } }), 'failed');
+  // A run still watching is never ready, whatever it shows.
+  const watched = { outcome: undefined, steps: CI_RUNNING };
+  assert.equal(kind(watched), 'green');
+  assert.equal(kind(watched, { checks: [] }), 'green');
+  assert.equal(kind({ status: 'running' }), 'green');
+  assert.equal(kind({ outcome: undefined, steps: { test: 'running', ci: 'pending' } }), 'wait');
+  for (const p of [null, { mergeable: 'conflict' }, { headSha: 'b'.repeat(40) }, { checks: [{ name: 'x', state: 'pending' }] }, { checks: [{ name: 'x', state: 'fail' }] }]) assert.equal(kind(watched, p), 'wait');
 });
 
 test('a few failed looks at GitHub do not end the wait', async () => {
@@ -273,7 +362,7 @@ test('a few failed looks at GitHub do not end the wait', async () => {
   // Fail the second and third calls.
   writeFileSync(gh, readFileSync(gh, 'utf8').replace('[ "$1 $2"', `case $(grep -c . "${bin}/gh.log") in 2|3) echo "no route" >&2; exit 1 ;; esac\n[ "$1 $2"`));
   assert.equal((await drive(s)).status, 'ready');
-  assert.equal(s.calls('gh').length, 4);
+  assert.ok(s.calls('gh').length >= 4);
 });
 
 test('needs the fetched bead', async () => {

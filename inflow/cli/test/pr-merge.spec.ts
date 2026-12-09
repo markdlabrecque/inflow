@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { mergeTicket } from '../src/merge.ts';
@@ -64,6 +64,11 @@ async function rejects(s: Setup, kind: string, why = /./) {
   assert.deepEqual([local(s), sh(s.worktree, 'rev-parse', 'HEAD')], before);
 }
 
+async function changed(s: Setup, why: RegExp) {
+  const r = await merge(s);
+  assert.ok(r.status === 'pr_changed' && why.test(r.reason), JSON.stringify(r));
+}
+
 async function merged(s: Setup) {
   const r = await merge(s);
   if (r.status !== 'merged') assert.fail(JSON.stringify(r));
@@ -91,19 +96,18 @@ test('merges the pushed commit and pushes, from the CLI; again returns the same 
 test('a pull request that is closed, missing, elsewhere or never ready is pr_changed, with main left alone', async () => {
   const s = await ready();
   const theirs = pushMain(s);
-  const changed = async (why: RegExp) => {
-    const r = await merge(s);
-    assert.ok(r.status === 'pr_changed' && why.test(r.reason), JSON.stringify(r));
+  const leftAlone = async (why: RegExp) => {
+    await changed(s, why);
     assert.deepEqual([local(s), remote(s)], [s.start, theirs]);
   };
   show(s, pr(s.head, { state: 'CLOSED' }));
-  await changed(/closed/);
+  await leftAlone(/closed/);
   show(s, pr('a'.repeat(40)));
-  await changed(/was ready/);
+  await leftAlone(/was ready/);
   s.script({});
-  await changed(/no pull request/);
+  await leftAlone(/no pull request/);
   s.writeRecord({ knownHeads: [s.head] });
-  await changed(/not reported/);
+  await leftAlone(/not reported/);
 });
 
 test('a head pushed before GitHub shows it, or while the gates run, is pr_changed', async () => {
@@ -118,60 +122,44 @@ test('a head pushed before GitHub shows it, or while the gates run, is pr_change
   assert.deepEqual([local(s), remote(s)], [s.start, s.start]);
 });
 
-test('a conflict is undone in the worktree and returned as pr_changed', async () => {
-  const s = await ready();
-  pushMain(s, 'page.txt', 'theirs\n');
-  const r = await merge(s);
-  assert.ok(r.status === 'pr_changed');
-  assert.deepEqual(r.files, ['page.txt']);
-  assert.equal(sh(s.worktree, 'rev-parse', 'HEAD'), s.head);
-  assert.equal(sh(s.worktree, 'status', '--porcelain'), '');
-});
-
-test('work no-mistakes has not seen stops the merge', async () => {
+test('work no-mistakes has not seen does not merge', async () => {
   const s = await ready();
   writeFileSync(join(s.worktree, 'page.txt'), 'edited');
   await rejects(s, 'unseen_work', /uncommitted/);
   sh(s.worktree, 'checkout', '-q', 'page.txt');
   commitFile(s.worktree, 'mine.txt', 'x');
-  await rejects(s, 'unseen_work', /never saw/);
-  assert.equal(remote(s), s.start);
+  await changed(s, /the worktree is at/);
+  assert.deepEqual([local(s), remote(s)], [s.start, s.start]);
 });
 
-test('after others pushed, it fast-forwards and gates the combined content', async () => {
+test('after others pushed, nothing is merged into the bead or main: the bead is checked again', async () => {
   const s = await ready();
   const theirs = pushMain(s);
-  gate(s, 'test ! -f theirs.txt');
-  assert.equal((await merge(s)).status, 'gate_failed');
+  gate(s, 'touch gate-ran');
+  await changed(s, /main moved: .* does not contain its latest commit/);
   assert.deepEqual([local(s), remote(s)], [theirs, theirs]);
-  const mergeHead = sh(s.worktree, 'rev-parse', 'HEAD');
-  assert.equal(s.record().mergeHead, mergeHead);
-  assert.ok(s.record().knownHeads.includes(mergeHead));
-  gate(s, 'test -f theirs.txt && test -f page.txt');
-  const r = await merged(s);
-  assert.equal(sh(s.repo, 'log', '-1', '--format=%P', r.commit), `${theirs} ${mergeHead}`);
-});
-
-test('a merge of main that a dead call did not save is accepted, one edited by hand is not', async () => {
-  const s = await ready();
-  pushMain(s);
-  sh(s.repo, 'pull', '-q', '--ff-only', 'origin', 'main');
-  sh(s.worktree, 'merge', '-q', '--no-ff', '--no-commit', 'main');
-  writeFileSync(join(s.worktree, 'page.txt'), 'by hand');
-  sh(s.worktree, 'commit', '-q', '-a', '-m', 'edited merge');
-  await rejects(s, 'unseen_work');
-  sh(s.worktree, 'reset', '-q', '--hard', s.head);
+  assert.equal(sh(s.worktree, 'rev-parse', 'HEAD'), s.head);
+  assert.equal(existsSync(join(s.worktree, 'gate-ran')), false);
+  // A merge of main that an earlier version of inflow left in the worktree is not merged either.
   sh(s.worktree, 'merge', '-q', '--no-ff', '--no-edit', 'main');
-  await merged(s);
+  await changed(s, /the worktree is at/);
+  assert.equal(remote(s), theirs);
 });
 
-test('main moving on origin during the gates undoes the merge and tries again', async () => {
+test('main moving on origin during the gates undoes the merge, and the bead is checked again', async () => {
   const s = await ready();
   const { sha, move } = preparedMove(s);
-  gate(s, `test -f during.txt || ${move}`);
-  const r = await merged(s);
-  assert.equal(r.integrationHead, sha);
-  assert.equal(sh(s.repo, 'rev-list', '--count', '--first-parent', `${s.start}..main`), '2');
+  gate(s, move);
+  await changed(s, /main moved on origin/);
+  assert.deepEqual([local(s), remote(s)], [s.start, sha]);
+  assert.equal(sh(s.repo, 'status', '--porcelain'), '');
+});
+
+test('main moving here during the gates stops the merge', async () => {
+  const s = await ready();
+  gate(s, `git -C "${s.repo}" commit -q --allow-empty -m moved`);
+  await changed(s, /main moved while the gates ran/);
+  assert.equal(remote(s), s.start);
 });
 
 test('diverged branches stop the merge', async () => {
@@ -221,14 +209,29 @@ for (const pushed of [false, true]) {
   });
 }
 
-test('a crash before the push, then main moved on origin: the merge is redone; resume refuses diverged branches', async () => {
+test('a crash before the push, then main moved on origin: the merge is undone; resume refuses diverged branches', async () => {
   const s = await ready();
-  const commit = crash(s);
+  crash(s);
   const theirs = pushMain(s);
   assert.match(reconcile(s.repo, s.cfg, RUN).problems.join(), /different commits/);
-  const r = await merged(s);
-  assert.notEqual(r.commit, commit);
-  assert.equal(r.integrationHead, theirs);
+  await changed(s, /main moved on origin/);
+  assert.deepEqual([local(s), remote(s)], [s.start, theirs]);
+});
+
+test('a crash before the push, then a new commit on the pull request: the merge is undone', async () => {
+  const s = await ready();
+  crash(s);
+  show(s, pr('b'.repeat(40)));
+  await changed(s, /was ready/);
+  assert.deepEqual([local(s), remote(s)], [s.start, s.start]);
+});
+
+test('an unpushed merge of anything but the ready commit is not pushed', async () => {
+  const s = await ready();
+  sh(s.worktree, 'commit', '-q', '--allow-empty', '-m', 'same files, another commit');
+  crash(s);
+  await rejects(s, 'tree_mismatch', /not a merge of exactly/);
+  assert.equal(remote(s), s.start);
 });
 
 test('a lock held by a live merge is respected', async () => {
@@ -255,10 +258,10 @@ test('complete waits for origin, GitHub and no-mistakes, then cleans up; again i
   await waits(/not on origin/);
   await merged(s);
   await waits(/as open/);
-  show(s, pr(s.head, { state: 'MERGED' }), { head: s.head, outcome: 'checks-passed' });
+  show(s, pr(s.head, { state: 'MERGED' }), { head: s.head, steps: { ci: 'running' } });
   await waits(/nm-1 has not ended/);
 
-  show(s, pr(s.head, { state: 'MERGED' }), { head: s.head, status: 'completed', outcome: 'passed' });
+  show(s, pr(s.head, { state: 'MERGED' }), { head: s.head, status: 'handed_off', outcome: 'handed-off' });
   const r = runInflow(['pr', 'complete', '--run-id', RUN, '--bead', BEAD], { cwd: s.repo });
   assert.deepEqual(r.json, { ok: true, status: 'completed', branchKept: null, deletedRefs: [kept] });
   assert.equal(sh(s.bare, 'for-each-ref', `refs/heads/${BRANCH}`), '');
@@ -284,8 +287,7 @@ test('merge and complete leave FETCH_HEAD alone, because they can run at once in
   saveState(s);
   const file = join(s.repo, '.git', 'FETCH_HEAD');
   writeFileSync(file, 'marker\n');
-  const theirs = pushMain(s);
-  assert.equal((await merged(s)).integrationHead, theirs);
+  await merged(s);
   show(s, pr(s.head, { state: 'MERGED' }));
   assert.deepEqual(await completeBead({ ...s.args, maxMs: 0 }), { status: 'completed', branchKept: null, deletedRefs: [] });
   assert.equal(readFileSync(file, 'utf8'), 'marker\n');

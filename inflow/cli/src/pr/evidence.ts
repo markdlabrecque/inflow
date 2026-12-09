@@ -10,7 +10,8 @@ import { beadDir, branchName, runDir, worktreePath } from '../paths.ts';
 import type { RunState } from '../reconcile.ts';
 import type { PullRequestHost } from './host.ts';
 import { makePullRequestHost } from './index.ts';
-import { NoMistakes, unfixedAskUser, type Finding, type Round } from './no-mistakes.ts';
+import { sameCommit } from './commit.ts';
+import { NoMistakes, overriddenSteps, unfixedAskUser, type Finding, type Override, type Round } from './no-mistakes.ts';
 import { readPrRecord, savedDecisions, type PrDecision } from './record.ts';
 
 export const MARKER = '<!-- inflow-evidence:v1 -->';
@@ -81,9 +82,10 @@ export type Evidence = {
   /** Per step: its rounds, or why they could not be read. */
   steps: { step: string; rounds: Round[] | null; problem?: string }[];
   decisions: PrDecision[];
-  /** The no-mistakes run the rounds belong to, and how it ended. Decisions of other runs never apply to its findings. */
+  /** The no-mistakes run the rounds belong to. Decisions of other runs never apply to its findings. */
   nmRun?: string | null;
-  outcome?: string | null;
+  /** The run's steps that did not pass and were let through. */
+  overrides?: Override[];
   /** The merge commit and the gates that passed on its tree. */
   merge?: Merge;
 };
@@ -98,24 +100,14 @@ const noteOf = (d: PrDecision) => (d.note ? `: ${one(String(d.note))}` : '');
 type Ask = { step: string; round: number; finding: Finding; decision?: PrDecision; selected: boolean; source?: string };
 
 /**
- * The decision of this run for a finding: the one for the same round and id, or for the same finding in another round.
+ * The decision of this run for a finding: the approval of its step in that round, the one for the same round and id, or for the same finding in another round.
  * There the person's counts before the agent's, because that is what lets the finding through, and the latest before older ones.
  */
 function decisionFor(step: string, round: number, f: Finding, decisions: PrDecision[], nmRun: string | null): PrDecision | undefined {
   if (!nmRun) return undefined;
   const mine = decisions.filter((x) => x.runId === nmRun && x.step === step);
   const alike = mine.filter((x) => x.description === f.description && x.file === f.file).sort((a, b) => Number(a.round) - Number(b.round));
-  return mine.find((x) => x.round === round && x.id === f.id) ?? alike.findLast((x) => x.by === 'person') ?? alike.at(-1);
-}
-
-/** Whether a decision led to a fix: its finding was selected in its own round, or when a later round last raised it. */
-function ledToFix(d: PrDecision, steps: Evidence['steps']): boolean {
-  const rounds = steps.find((s) => s.step === d.step)?.rounds ?? [];
-  const selected = (r: Round, f: Finding) => (r.selected_finding_ids ?? []).includes(f.id);
-  // Ids repeat between rounds, so an id only counts in the decision's own round.
-  const own = rounds.filter((r) => r.round === d.round).some((r) => (r.findings ?? []).some((f) => f.id === d.id && selected(r, f)));
-  const later = rounds.filter((r) => r.round > Number(d.round)).flatMap((r) => (r.findings ?? []).filter((f) => f.description === d.description && f.file === d.file).map((f) => selected(r, f)));
-  return own || later.at(-1) === true;
+  return mine.find((x) => x.approved && x.round === round) ?? mine.find((x) => x.round === round && x.id === f.id) ?? alike.findLast((x) => x.by === 'person') ?? alike.at(-1);
 }
 
 /** Every ask-user finding of a step once, as its latest round raised it. */
@@ -137,7 +129,7 @@ const howOf = (a: Ask) =>
 
 type Merge = { mergeCommit: string; mergeGates: string[] };
 
-const mergeSection = (m: Merge) => ['### After the merge', `- Merge commit: \`${m.mergeCommit}\``, `- Gates that passed on the combined code: ${m.mergeGates.length ? m.mergeGates.join(', ') : 'None'}`];
+const mergeSection = (m: Merge) => ['### After the merge', `- Merge commit: \`${m.mergeCommit}\``, `- Gates that passed on the merged content: ${m.mergeGates.length ? m.mergeGates.join(', ') : 'None'}`];
 
 /** The comment as it stands with the merge added or replaced. Nothing above that changes after the merge. */
 export const addMerge = (previous: string, m: Merge): string => [previous.split('\n### After the merge')[0]!.trimEnd(), '', ...mergeSection(m)].join('\n') + '\n';
@@ -168,7 +160,7 @@ export function renderEvidence(e: Evidence): string {
   for (const s of unread) lines.push(`- ${s.step}: its findings could not be read (${s.problem ?? 'unknown'})`);
   // Decisions the rounds do not show, and decisions of earlier no-mistakes runs: listed apart, never matched to a finding.
   const shown = new Set(asks.map((a) => a.decision).filter(Boolean));
-  const extra = e.decisions.filter((d) => d.step !== 'override' && !shown.has(d));
+  const extra = e.decisions.filter((d) => !d.approved && !shown.has(d));
   if (!asks.length && !extra.length && !unread.length) lines.push('- None');
   for (const a of asks) lines.push(`- ${a.step} round ${a.round}: ${where(a.finding)}${one(a.finding.description)} (${a.finding.severity}): ${howOf(a)}`);
   for (const d of extra) {
@@ -176,25 +168,30 @@ export function renderEvidence(e: Evidence): string {
     lines.push(`- ${d.step} round ${d.round}${earlier}: ${d.file ? `\`${d.file}\`: ` : ''}${one(String(d.description ?? ''))}: decided by ${who(d)}${noteOf(d)}`);
   }
 
-  // What was let through: findings left unfixed, and when the run passed with an override, the person's decisions that allowed it.
+  // What was let through: findings left unfixed, and steps that did not pass. Approvals are for one run, step and commit;
+  // those of earlier commits stay listed.
   lines.push('', '### Approved exceptions');
   const exceptions: string[] = [];
-  const listed = new Set<PrDecision>();
+  const overrides = e.overrides ?? [];
   for (const s of e.steps) {
     if (!s.rounds) continue;
     for (const f of unfixedAskUser(s.rounds)) {
+      if (overrides.some((o) => o.step === s.step && o.round === f.round)) continue;
       const d = decisionFor(s.step, f.round, f, e.decisions, nmRun);
-      if (d) listed.add(d);
       exceptions.push(`- ${s.step} round ${f.round}: ${where(f)}${one(f.description)}: left unfixed, ${d ? `${who(d)} decided${noteOf(d)}` : 'no decision recorded'}`);
     }
   }
-  if (e.outcome === 'passed-with-override') {
-    const mine = e.decisions.filter((x) => x.runId === nmRun && x.by === 'person');
-    const replaced = (d: PrDecision) => mine.some((x) => x.step === d.step && x.description === d.description && x.file === d.file && Number(x.round) > Number(d.round));
-    for (const d of mine.filter((x) => !listed.has(x) && !replaced(x) && !ledToFix(x, e.steps))) {
-      exceptions.push(`- ${d.step === 'override' ? '' : `${d.step} round ${d.round}: `}${one(String(d.description ?? 'A step that did not pass was approved'))}: approved by ${who(d)}. Reason: ${d.note ? one(String(d.note)) : 'none given'}`);
-    }
-    if (!exceptions.length) exceptions.push('- no-mistakes passed with an override, but no recorded decision says what was approved');
+  const approvals = e.decisions.filter((d) => d.approved);
+  const commit = (head: string | null | undefined) => (head ? `commit \`${head}\`` : 'an unknown commit');
+  const nameOf = (step: unknown) => (step === 'override' ? 'a step' : `${step} step`);
+  const listed = new Set<PrDecision>();
+  for (const o of overrides) {
+    const d = approvals.find((x) => x.runId === o.runId && x.step === o.step && sameCommit(x.head, o.head));
+    if (d) listed.add(d);
+    exceptions.push(`- ${nameOf(o.step)} did not pass on ${commit(o.head)}: ${one(o.description)}${o.reason ? ` (no-mistakes noted: ${one(o.reason)})` : ''}: ${d ? `approved by ${who(d)}. Reason: ${one(String(d.note))}` : 'not approved by the person'}`);
+  }
+  for (const d of approvals.filter((x) => !listed.has(x))) {
+    exceptions.push(`- ${nameOf(d.step)} did not pass on ${commit(d.head)} (no-mistakes run ${one(d.runId)}): ${one(String(d.description ?? ''))}: approved by ${who(d)}. Reason: ${one(String(d.note))}`);
   }
   for (const s of unread) exceptions.push(`- ${s.step}: could not be read (${s.problem ?? 'unknown'})`);
   if (!exceptions.length) lines.push('- None');
@@ -236,7 +233,7 @@ export function gatherEvidence(opts: { repo: string; cfg: Config; runId: string;
     if (rec.runId && run.id !== rec.runId) throw new Error(`no-mistakes reports run ${run.id}, not ${rec.runId}`);
     return run;
   });
-  if ('problem' in status) return { ...known, nmRun: rec.runId, outcome: null, steps: ALWAYS.map((step) => ({ step, rounds: null, problem: status.problem })) };
+  if ('problem' in status) return { ...known, nmRun: rec.runId, steps: ALWAYS.map((step) => ({ step, rounds: null, problem: status.problem })) };
   const run = status.value;
   // Every step that ran, as "pr drive" reads them.
   const ran = run.steps.filter((s) => s.status !== 'pending' && s.status !== 'skipped').map((s) => s.step);
@@ -244,7 +241,8 @@ export function gatherEvidence(opts: { repo: string; cfg: Config; runId: string;
     const r = tryTo(() => nm.rounds(step));
     return 'problem' in r ? { step, rounds: null, problem: r.problem } : { step, rounds: r.value };
   });
-  return { ...known, nmRun: run.id, outcome: run.outcome, steps };
+  const overrides = overriddenSteps(run, (step) => steps.find((s) => s.step === step)?.rounds ?? []);
+  return { ...known, nmRun: run.id, overrides, steps };
 }
 
 function visualOf(repo: string, runId: string, bead: string): Visual | null {

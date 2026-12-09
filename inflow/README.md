@@ -103,18 +103,33 @@ set and the file has no `review` stage, the pull request step runs just before t
    (or rejoins the run it already has). no-mistakes works through its steps in this order: intent, rebase, review,
    test, document, lint, push, pull request, CI. Review and test run locally first; only then is the bead's branch
    pushed and a pull request opened into the session's branch, and CI runs last.
+
+   Beads take turns at this: only the first in the queue runs no-mistakes, waits for CI and merges. The others are still
+   built meanwhile, and `/inflow status` shows who a bead waits behind. The bead whose turn it is counts towards
+   `max_parallel` until its merge is pushed; beads waiting for a turn don't. A bead that escalates, is blocked or dropped, or
+   goes back to another stage gives up its turn. After your answer it goes next, behind the current bead and any answered
+   earlier.
 3. **Findings.** When no-mistakes stops for a decision, an agent answers the ones it can: fix, or leave. Findings
    marked ask-user are different: the agent may fix one itself when the fix is clear, has low impact and follows from
    the bead. The others, and any left unfixed, are reported as a question, the main conversation asks you, and the
-   answer is passed on. A failing test is approved only on your decision. A bead whose ask-user findings were approved
+   answer is passed on. A bead whose ask-user findings were approved
    or declined without a fix does not merge unless you decided each of them; otherwise it escalates. The agent never uses `no-mistakes --yes`.
+
+   A step other than review that did not pass (a failing test or lint command, say) is accepted only by
+   `/inflow resolve <bead> approve [reason]`, or by telling the main conversation after it asked you. That counts for that
+   step, no-mistakes run and commit only: after a new run or commit you are asked again. `retry` never accepts one. If
+   inflow can't tell what was overridden, it asks you too.
 4. **CI.** inflow waits for the checks on the pull request's current head. `ci_timeout` counts from when that head
    was first seen, and starts again when the head changes. When it runs out the bead escalates. A single wait never
-   lasts more than 3 hours.
-5. **Merge.** When the pull request is ready, inflow merges the exact commit no-mistakes reported, with `--no-ff`,
-   runs the gates on it as usual and pushes the session's branch (never by force). If the pull request changed
-   meanwhile, the bead goes back to waiting for a ready pull request. If the push is refused, the local merge is
-   undone and the bead escalates.
+   lasts more than 3 hours. Once the checks pass, inflow takes the pull request over with `no-mistakes axi handoff`. If
+   that is refused it tries again until `ci_timeout` runs out.
+5. **Merge.** Only a commit that was checked as a whole merges. It must be the pull request's latest, contain origin's
+   copy of the session's branch, and have passed no-mistakes, CI and inflow's gates. inflow merges it with `--no-ff`, so
+   the merge has exactly that commit's files, and pushes the session's branch (never by force). It never merges the
+   session's branch into a bead. If either branch moves, even while the gates run or at the push, a new no-mistakes run
+   checks the bead again. So does a CI repair that no-mistakes did not review and test afterwards. A fourth recheck
+   escalates instead; the count starts over when you decide or the bead goes back to a stage that changes code. If the
+   push is refused for another reason, the local merge is undone and the bead escalates.
 6. **Completed.** A bead counts as completed when its merge is on origin, GitHub shows its pull request as merged and
    the no-mistakes run has ended. Only then is its worktree removed, its branch on GitHub deleted and the commits
    inflow kept for it under `refs/inflow/<run>/<bead>/` dropped. Until then the worktree stays, and `/inflow status`
@@ -130,8 +145,9 @@ Everything below goes to GitHub, so the repository's readers can see it:
   request. A closing keyword in that text ("fixes #12") is turned into "see", and the bead's ticket link is put in as a
   plain line, so a bead pull request never closes a ticket.
 - One inflow comment on each pull request: the gates and where they passed, the no-mistakes rounds, the findings that
-  needed a decision and who decided them, and the exceptions approved, each with the note of the decision. When you
-  decide a finding, the guidance text you type at resolve is that note, so your words are published. After the merge it also names the merge commit
+  needed a decision and who decided them, and the exceptions approved, each with the note of the decision. Every step
+  that did not pass is listed with its commit, who approved it and why, approvals for earlier commits included. When you
+  decide a finding or approve a step, the text you type at resolve is that note, so your words are published. After the merge it also names the merge commit
   and the gates that passed on it. inflow never edits the pull request's description, because no-mistakes rewrites it.
 - The test evidence and findings no-mistakes itself writes into the pull request.
 
@@ -187,9 +203,10 @@ checkout changes nothing: `/inflow status` there says the run is live elsewhere,
 `sync-labels` refuse, and the git guardrails apply. Once the first session has closed or crashed, run `/inflow resume` in
 any session in that checkout.
 
-`/inflow resume` rejoins each bead's no-mistakes run and continues; a crash between a merge and its cleanup is repaired.
+`/inflow resume` keeps the queue, rejoins the no-mistakes run of the bead whose turn it is and continues; a crash between a merge and its cleanup is repaired.
 Agents never run `git push`. With `pull_requests` on, agents outside the pull request stage may not call no-mistakes at
-all. In that stage an agent may read its status, logs and rounds, answer, and respond with `fix` or `approve`.
+all. In that stage an agent may read its status, logs and rounds, answer, and respond with `fix`. `approve` is allowed at the
+review step, and at another step only once you approved that gate.
 
 `git checkout`, `git switch` and `git reset` are allowed in a different repository (a separate clone), for agents and for
 the main conversation. Write it as `git -C /absolute/path checkout --detach <commit>`, or `cd /absolute/path && git ...`.
@@ -238,7 +255,7 @@ is ready and to run `/inflow:make`.
 /inflow check
 /inflow status
 /inflow resume
-/inflow resolve <bead> retry [guidance] | goto <stage> [guidance] | block [reason]
+/inflow resolve <bead> retry [guidance] | approve [reason] | goto <stage> [guidance] | block [reason]
 /inflow drop <bead> [--dependents=drop|detach] [reason]
 /inflow stop <bead>
 /inflow cancel
