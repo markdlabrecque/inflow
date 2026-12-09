@@ -128,8 +128,9 @@ set and the file has no `review` stage, the pull request step runs just before t
    copy of the session's branch, and have passed no-mistakes, CI and inflow's gates. inflow merges it with `--no-ff`, so
    the merge has exactly that commit's files, and pushes the session's branch (never by force). It never merges the
    session's branch into a bead. If either branch moves, even while the gates run or at the push, a new no-mistakes run
-   checks the bead again. If a check on GitHub no longer passes, the bead goes back to waiting for CI, or to a new run when
-   the check failed; that counts as a recheck too. So does a CI repair that no-mistakes did not review and test afterwards. A fourth recheck
+   checks the bead again. So does a CI repair that no-mistakes did not review and test afterwards. If a check on GitHub no
+   longer passes, the bead goes back to waiting for CI, or to a new run when the check failed, and that counts as a recheck
+   too. A fourth recheck
    escalates instead; the count starts over when you decide or the bead goes back to a stage that changes code. If the
    push is refused for another reason, the local merge is undone and the bead escalates.
 6. **Completed.** A bead counts as completed when its merge is on origin, GitHub shows its pull request as merged and
