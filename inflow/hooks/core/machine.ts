@@ -164,9 +164,21 @@ export function waitsBehind(s: RunState, t: Ticket): string[] {
   return queue.slice(0, Math.max(queue.indexOf(t.iid), 0));
 }
 
+/**
+ * The pull request queue. A run saved without one gets it here, before anything joins: the merging beads, then the others
+ * in the pull_request stage.
+ */
+function turns(s: RunState): NonNullable<RunState['prQueue']> {
+  if (!s.prQueue) {
+    const inStage = s.order.filter((iid) => isPrStage(s.config, s.tickets[iid]!.stage) && s.tickets[iid]!.step);
+    s.prQueue = [...new Set([...s.mergeQueue, ...inStage])].map((iid) => ({ iid, answered: false }));
+  }
+  return s.prQueue;
+}
+
 /** Join the queue, or keep the place in it. A person's decision puts the bead behind the current one and those answered earlier. */
 function joinTurn(s: RunState, t: Ticket, answered: boolean) {
-  const queue = (s.prQueue ??= []);
+  const queue = turns(s);
   if (queue.some((q) => q.iid === t.iid)) return;
   let at = queue.length;
   if (answered && at) for (at = 1; queue[at]?.answered; ) at++;
@@ -669,15 +681,11 @@ export type KeptAgent = { iid: string; stage: string | null; agentId: string; st
  * After a reload or restart: steps that were mid-process are relaunched. `busy` holds the steps whose work is still
  * running in this session: they are left alone, so their work is not started twice. `agents` are the session's live
  * agents: a step whose agent is among them keeps it, and is returned. An agent that is gone is replaced within the same
- * visit, unless it had reported: then its report is used. With pull requests on, a run saved without a queue gets one:
- * the merging beads, then the others in the pull_request stage.
+ * visit, unless it had reported: then its report is used. With pull requests on, a run saved without a queue gets one.
  */
 export function prepareResume(s: RunState, now: number, busy: ReadonlySet<object> = new Set(), agents: LiveAgent[] = []): KeptAgent[] {
   const kept: KeptAgent[] = [];
-  if (prEnabled(s.config) && !s.prQueue) {
-    const inStage = s.order.filter((iid) => isPrStage(s.config, s.tickets[iid]!.stage) && s.tickets[iid]!.step);
-    s.prQueue = [...new Set([...s.mergeQueue, ...inStage])].map((iid) => ({ iid, answered: false }));
-  }
+  if (prEnabled(s.config)) turns(s);
   for (const t of Object.values(s.tickets)) {
     const step = t.step;
     if (!step || busy.has(step)) continue;
@@ -814,7 +822,6 @@ export function resolve(s: RunState, iid: string, d: Decision, now: number, sour
   record();
   t.escalation = null;
   t.guidance = ('guidance' in d && d.guidance?.trim()) || null;
-  // Sent to another stage, the code changes first, so the finding is still open if it comes back.
   if (t.pr) t.pr.rechecks = 0;
   if (t.pr && failedStep) {
     // The latest answer on this step and commit is the one that counts.
@@ -824,6 +831,7 @@ export function resolve(s: RunState, iid: string, d: Decision, now: number, sour
     const description = needsPerson?.map((f) => f.description).join('\n') ?? '';
     t.pr!.decisions.push({ id: failedStep!.step, ...failedStep!, description, by: 'person', approved: true, note: d.reason?.trim() || 'no reason given' });
   } else if (needsPerson && t.pr && !(failedStep && !t.pr.gate) && [PULL_REQUEST, s.config.pullRequests.replaces, 'merge'].includes(target)) {
+    // Sent to another stage, the code changes first, so the finding is still open if it comes back.
     recordDecisions(t.pr, needsPerson, 'person', () => t.guidance ?? 'retry, with no comment');
   }
   if (!target) {

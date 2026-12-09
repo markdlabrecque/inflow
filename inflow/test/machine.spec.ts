@@ -739,6 +739,24 @@ test('resume keeps the queue, the counts and the approvals; a run saved without 
   assert.ok(kinds(m.schedule(s, 1)).includes('merge:3'));
 });
 
+test('a run saved without a queue gets all of it when a bead is answered before the resume', () => {
+  const s = prRun({ '1': [], '2': [], '3': [] });
+  for (const iid of s.order) m.goTo(s, s.tickets[iid]!, 'review', 0, 'gates');
+  m.escalate(s, s.tickets['3']!, 'x', 0, 'agent');
+  delete s.prQueue;
+  s.status = 'paused';
+  assert.ok(m.resolve(s, '3', { kind: 'retry' }, 1, 'command').ok);
+  m.prepareResume(s, 1);
+  assert.deepEqual(queue(s), ['1', '3', '2']);
+  for (const iid of ['1', '3', '2']) {
+    assert.ok(kinds(m.schedule(s, 1)).includes(`pr:${iid}`), iid);
+    m.onPrFinished(s, iid, s.tickets[iid]!.visits.pull_request!, READY, 1);
+    assert.deepEqual(kinds(m.schedule(s, 1)), [`merge:${iid}`]);
+    m.onMergeFinished(s, iid, { status: 'merged', commit: 'c' }, 1);
+  }
+  assert.deepEqual(queue(s), []);
+});
+
 test('with pull requests a gate failure at merge goes to on_gate_fail; resume relaunches the wait', () => {
   const s = prRun();
   const t = s.tickets['1']!;
