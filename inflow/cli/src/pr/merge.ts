@@ -14,12 +14,14 @@ export function findMerge(repo: string, integrationBranch: string, readyHead: st
   return first && !isAncestor(repo, readyHead, `${first}^1`) ? first : readyHead;
 }
 
-/** Why the pull request is not the one "pr drive" reported ready, or null when it still is. */
+/** Why the pull request is not as "pr drive" reported it ready, with no failing or unfinished check, or null when it still is. */
 export function whyChanged(host: PullRequestHost, branch: string, integrationBranch: string, readyHead: string): string | null {
   const pr = host.findPullRequest(branch, integrationBranch);
   if (!pr) return `there is no pull request from ${branch} into ${integrationBranch}`;
   if (pr.state !== 'open') return `pull request #${pr.number} is ${pr.state}`;
   if (pr.headSha !== readyHead) return `pull request #${pr.number} is at ${pr.headSha.slice(0, 12)}, but ${readyHead.slice(0, 12)} was ready`;
+  const open = pr.checks.filter((c) => c.state !== 'pass').map((c) => c.name);
+  if (open.length) return `checks on pull request #${pr.number} no longer pass: ${open.join(', ')}`;
   return null;
 }
 

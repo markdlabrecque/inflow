@@ -237,6 +237,7 @@ test('uncheckedRepair: compares times, and counts as unchecked without them', ()
   const ci = (created_at?: number, ids = ['c']) => [{ round: 1, findings: [], selected_finding_ids: ids, created_at }];
   const t = [{ round: 1, findings: [], created_at: 1796766403 }];
   assert.equal(uncheckedRepair(ci(1796766481), t), true);
+  assert.equal(uncheckedRepair(ci(1796766403), t), true, 'the same second says nothing');
   assert.equal(uncheckedRepair(ci(1796766300), t), false);
   assert.equal(uncheckedRepair(ci(1796766481, []), t), false);
   assert.equal(uncheckedRepair(ci(), t), true);
@@ -262,6 +263,19 @@ test('ready lists a failed step that was let through, also when the run was hand
   writeFileSync(join(s.bin, 'rounds-lint'), JSON.stringify({ rounds: [{ round: 1, findings: [{ id: 'lint-1', action: 'ask-user', severity: 'high', description: 'lint failed' }], selected_finding_ids: [], selection_source: 'user_declined' }] }));
   s.script({ after: [watching(s.head)], handoff: handedOff(s.head) });
   assert.deepEqual(await drive(s), { status: 'ready', number: 7, url: PR_URL, head: s.head, overrides: [{ step: 'lint', round: 1, runId: 'nm-1', head: s.head, reason: null, description: 'lint failed' }] });
+});
+
+test('an approved ci step with a failing check fails; once the check passes, the same run is ready', async () => {
+  const s = await setup();
+  const status = statusText({ head: s.head, outcome: 'passed-with-override', extra: 'ci_override_reason: "known"' });
+  const red = [{ __typename: 'CheckRun', name: 'test', status: 'COMPLETED', conclusion: 'FAILURE' }];
+  s.script({ after: [{ status, prs: [pr(s.head, { statusCheckRollup: red })] }] });
+  const r = await drive(s);
+  assert.ok(r.status === 'failed' && /checks failed: test\. Approving .* does not replace them/.test(r.reason), JSON.stringify(r));
+  writeFileSync(join(s.bin, 'prs-1'), JSON.stringify([pr(s.head)]));
+  const again = await drive(s);
+  assert.ok(again.status === 'ready' && again.overrides?.[0]?.step === 'ci', JSON.stringify(again));
+  assert.equal(runs(s).length, 1);
 });
 
 test('CI that never starts times out, and so does a rejoin', async () => {
@@ -344,6 +358,9 @@ test('judge: every condition for ready', () => {
   assert.equal(kind({}, { checks: [{ name: 'x', state: 'pending' }] }), 'ci');
   assert.equal(kind({}, { checks: [{ name: 'x', state: 'fail' }] }), 'failed');
   assert.equal(kind({ outcome: 'passed-with-override', extra: 'ci_override_reason: "known"' }, { checks: [{ name: 'x', state: 'fail' }] }), 'failed', 'approving never replaces CI');
+  const approvedCi = { outcome: 'passed-with-override', extra: 'ci_override_reason: "known"' };
+  assert.equal(kind(approvedCi, { checks: [] }), 'failed', 'nor do missing checks');
+  assert.equal(kind(approvedCi), 'ready');
   for (const step of ['review', 'test', 'pr']) assert.equal(kind({ steps: { [step]: 'skipped' } }), 'failed');
   // A run still watching is never ready, whatever it shows.
   const watched = { outcome: undefined, steps: CI_RUNNING };

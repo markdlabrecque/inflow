@@ -82,6 +82,8 @@ type Verdict =
   | { kind: 'green' }
   | { kind: 'failed'; reason: string };
 
+const APPROVED_CI = 'Approving the ci step does not replace them: get the checks on GitHub to pass on this commit, then retry. A retry before that starts a new no-mistakes run';
+
 const checksIn = (pr: PullRequest, state: 'fail' | 'pending') => pr.checks.filter((c) => c.state === state).map((c) => c.name);
 
 /** Where a run and its open pull request stand. What was overridden is judged separately. */
@@ -106,7 +108,10 @@ export function judge(run: NoMistakesRun, pr: PullRequest | null): Verdict {
   if (!onHead) return { kind: 'wait', waitingFor: 'the pull request to be on the commit no-mistakes reports' };
   const failing = checksIn(pr, 'fail');
   // Also when the person approved the ci step: the checks on GitHub have to be green.
-  if (failing.length) return { kind: 'failed', reason: `checks failed: ${failing.join(', ')}${run.ciOverrideReason ? '. Approving the ci step does not replace them' : ''}` };
+  if (failing.length || (run.ciOverrideReason && !pr.checks.length)) {
+    const what = failing.length ? `checks failed: ${failing.join(', ')}` : 'the pull request has no checks';
+    return { kind: 'failed', reason: `${what}${run.ciOverrideReason ? `. ${APPROVED_CI}` : ''}` };
+  }
   const pending = checksIn(pr, 'pending');
   if (pending.length) return { kind: 'ci', waitingFor: `checks to finish: ${pending.join(', ')}` };
   if (run.outcome === 'handed-off' && !pr.checks.length) return { kind: 'settling', waitingFor: 'CI to start' };

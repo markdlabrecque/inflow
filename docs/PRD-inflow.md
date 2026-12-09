@@ -340,7 +340,9 @@ without a person's decision escalates instead of merging.
 or the resolve tool after `ask_user`, and only for that step, no-mistakes run and commit. `retry` never accepts one. Before
 the merge inflow reads no-mistakes' override reasons and each step's last round, whatever the outcome says; any failed
 step without such an approval escalates, and so does an override whose step can't be told. Approving never replaces CI:
-failing checks on GitHub fail the bead even when the ci step was approved.
+failing or missing checks on GitHub fail the bead even when the ci step was approved. Once they pass on that commit, a
+retry rejoins the same no-mistakes run and the approval still counts. The merge reads the checks again before and after the
+gates.
 
 **Evidence and visual beads.** `inflow pr evidence` writes one inflow comment on the pull request (gates, rounds,
 findings needing a decision, exceptions approved, with each failed step's commit, approver and reason, also for earlier

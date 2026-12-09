@@ -29,7 +29,7 @@ export function personLines(t: Ticket): string[] {
     `${t.ref} needs the person's decision on:`,
     ...open.flatMap(findingLines),
     ...(step
-      ? [`Only "/inflow resolve ${t.iid} approve [reason]", or the resolve tool's approve once the person said so, accepts the ${step === 'override' ? 'step' : `${step} step`} as it is, for this no-mistakes run and commit only. Retry never does. The reason is published on the pull request.`]
+      ? [`Only "/inflow resolve ${t.iid} approve [reason]", or the resolve tool's approve once the person said so, accepts the ${step === 'override' ? 'step' : `${step} step`} as it is, for this no-mistakes run and commit only. Retry never does. The reason is published on the pull request.${step === 'ci' ? ' The checks on GitHub still have to pass on this commit before the bead merges.' : ''}`]
       : []),
   ];
 }

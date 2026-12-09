@@ -122,6 +122,19 @@ test('a head pushed before GitHub shows it, or while the gates run, is pr_change
   assert.deepEqual([local(s), remote(s)], [s.start, s.start]);
 });
 
+test('a check that fails or runs again after the pull request was ready stops the merge, also during the gates', async () => {
+  const s = await ready();
+  const check = (status: string, conclusion: string) => pr(s.head, { statusCheckRollup: [{ __typename: 'CheckRun', name: 'ci', status, conclusion }] });
+  for (const p of [check('COMPLETED', 'FAILURE'), check('IN_PROGRESS', '')]) {
+    show(s, p);
+    await changed(s, /no longer pass: ci/);
+  }
+  show(s, pr(s.head));
+  gate(s, `printf '%s' '${JSON.stringify([check('COMPLETED', 'FAILURE')])}' > "$(dirname "$(command -v gh)")/prs-before"`);
+  await changed(s, /no longer pass: ci/);
+  assert.deepEqual([local(s), remote(s)], [s.start, s.start]);
+});
+
 test('work no-mistakes has not seen does not merge', async () => {
   const s = await ready();
   writeFileSync(join(s.worktree, 'page.txt'), 'edited');
