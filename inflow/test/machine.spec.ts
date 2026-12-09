@@ -252,8 +252,55 @@ test('resume relaunches process steps but not running agents', () => {
   m.onAgentSpawned(s, '2', 'a2');
   s.status = 'paused';
   assert.deepEqual(m.schedule(s, 0), []);
-  m.prepareResume(s);
+  assert.deepEqual(m.prepareResume(s, 1, new Set(), [agent('a2')]), [{ iid: '2', stage: 'implement', agentId: 'a2', startedAt: 0 }]);
   assert.deepEqual(kinds(m.schedule(s, 0)), ['gates:1:verify']);
+});
+
+const agent = (id: string, description = '', type = 'inflow:stage-implement') => ({ id, description, type });
+
+/** Bead 1 with a launched implement agent, as a dead session leaves it. */
+function launched(agentId: string | null) {
+  const s = run({ '1': [] });
+  const t = s.tickets['1']!;
+  m.goTo(s, t, 'implement', 0, 'agent');
+  t.guidance = 'Keep the API.';
+  m.schedule(s, 0);
+  if (agentId) m.onAgentSpawned(s, '1', agentId);
+  return { s, t };
+}
+
+test('resume replaces a dead agent within the visit, with its guidance, and drops its reminder', () => {
+  const { s, t } = launched('a1');
+  m.onAgentFinished(s, 'a1', 0);
+  assert.deepEqual(s.remindQueue, ['a1']);
+  assert.equal(t.guidance, null);
+  assert.deepEqual(m.prepareResume(s, 1, new Set(), [agent('other')]), []);
+  assert.deepEqual(m.schedule(s, 5), [{ kind: 'agent', iid: '1', stage: 'implement', visit: 1, nudge: false, interrupted: true, model: 'sonnet' }]);
+  assert.deepEqual(s.abandonedAgents, ['a1']);
+  assert.equal(t.guidance, 'Keep the API.');
+  assert.equal(t.visits.implement, 1);
+  assert.equal((t.step as { startedAt: number }).startedAt, 5);
+});
+
+test('resume takes the id of a live agent of the same bead, stage and visit only, never an abandoned one', () => {
+  const take = (agents: m.LiveAgent[], abandoned: string[] = []) => {
+    const { s } = launched(null);
+    s.abandonedAgents = abandoned;
+    return m.prepareResume(s, 1, new Set(), agents).map((k) => k.agentId);
+  };
+  assert.deepEqual(take([agent('a1', '#1 implement')]), ['a1']);
+  assert.deepEqual(take([agent('a1', '#1 implement')], ['a1']), []);
+  assert.deepEqual(take([agent('a1', '#1 review'), agent('a2', '#2 implement'), agent('a3', '#1 implement (visit 2)'), agent('a4', '#1 implement', 'general-purpose')]), []);
+});
+
+test('resume uses the report of a dead agent, and replaces a dead resolve_conflicts agent', () => {
+  const { s, t } = launched('a1');
+  m.recordReport(s, 'a1', { outcome: 'done', summary: 'x', file: '/h' });
+  m.prepareResume(s, 1);
+  assert.deepEqual(kinds(m.schedule(s, 1)), ['gates:1:verify']);
+  t.step = { kind: 'resolve', visit: 1, launched: true, agentId: 'r1', nudged: false, startedAt: 0 };
+  m.prepareResume(s, 2);
+  assert.deepEqual(m.schedule(s, 2).map((a) => [a.kind, 'interrupted' in a && a.interrupted]), [['agent', true]]);
 });
 
 test('resume leaves steps whose work is still running in this session alone', () => {
@@ -262,7 +309,7 @@ test('resume leaves steps whose work is still running in this session alone', ()
   m.goTo(s, s.tickets['2']!, 'verify', 0, 'agent');
   assert.equal(m.schedule(s, 0).length, 2);
   s.status = 'paused';
-  m.prepareResume(s, new Set([s.tickets['1']!.step!]));
+  m.prepareResume(s, 1, new Set([s.tickets['1']!.step!]));
   assert.deepEqual(kinds(m.schedule(s, 0)), ['gates:2:verify']);
 });
 
@@ -581,7 +628,7 @@ test('with pull requests a gate failure at merge goes to on_gate_fail; resume re
   const t = s.tickets['1']!;
   m.goTo(s, t, 'merge', 0, 'gates');
   m.schedule(s, 0);
-  m.prepareResume(s);
+  m.prepareResume(s, 1);
   assert.deepEqual(m.schedule(s, 0), [{ kind: 'pr', iid: '1', visit: 1 }]);
   finishPr(s, READY);
   m.onMergeFinished(s, '1', { status: 'gate_failed', failure: { gate: 'test', reason: 'exit_code', log: '/g' } }, 0);

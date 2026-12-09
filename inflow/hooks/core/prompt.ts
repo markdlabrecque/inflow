@@ -108,6 +108,8 @@ export function agentPrompt(opts: {
   outcomes: string[];
   handoffFiles: string[];
   nudge: boolean;
+  /** An earlier agent of this visit died with its session. */
+  interrupted?: boolean;
   /** The worktree's HEAD just before the spawn; the passed-gates note shows only when it equals the gate commit. */
   head?: string | null;
 }): string {
@@ -142,6 +144,9 @@ export function agentPrompt(opts: {
   if (t.guidance) parts.push('', `Guidance for this attempt:\n${t.guidance}`);
   if (opts.handoffFiles.length) parts.push('', 'Notes from earlier stages:', ...opts.handoffFiles.map((f) => `- ${f}`));
   parts.push('', `Allowed outcomes for the ${REPORT_TOOL} tool: ${opts.outcomes.join(', ')}.`);
+  if (opts.interrupted) {
+    parts.push('', 'An earlier agent was interrupted while it worked on this stage. The worktree may hold its unfinished work, committed or not: check git status and git log first, then continue from there.');
+  }
   if (opts.nudge) {
     parts.push('', `A previous attempt at this stage ended without calling the ${REPORT_TOOL} tool. You must call it before ending your turn.`);
   }

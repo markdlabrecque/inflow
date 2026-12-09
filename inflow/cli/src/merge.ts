@@ -57,21 +57,21 @@ export async function mergeTicket(opts: {
   const { repo, cfg, runId, ticket, integrationBranch, pullRequest = false } = opts;
   const lock = join(runDir(repo, runId), 'merge.lock');
   mkdirSync(runDir(repo, runId), { recursive: true });
-  if (pullRequest) removeDeadLock(lock);
+  removeDeadLock(lock);
   try {
     mkdirSync(lock);
   } catch {
     throw new InflowError('merge_locked', `another merge is running (${lock} exists)`);
   }
   try {
-    if (pullRequest) writeFileSync(join(lock, 'pid'), String(process.pid));
+    writeFileSync(join(lock, 'pid'), String(process.pid));
     return await mergeLocked(repo, cfg, runId, ticket, integrationBranch, pullRequest);
   } finally {
     rmSync(lock, { recursive: true, force: true });
   }
 }
 
-/** Remove the lock of a merge that died, so running it again can finish it. */
+/** Remove the lock of a merge that died, so running it again can finish it. One without a pid file is left alone. */
 function removeDeadLock(lock: string) {
   const file = join(lock, 'pid');
   if (!existsSync(file)) return;

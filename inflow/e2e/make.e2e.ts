@@ -270,7 +270,7 @@ test('make runs from the linked worktree in dependency order; a crash between me
   assert.equal(syncAt('merge'), 'in_progress');
   assert.equal(syncAt('finishing'), 'closed');
   writeFileSync(stateFile(), saved);
-  m.prepareResume(s);
+  m.prepareResume(s, 1);
 
   drive({});
   // ui escalated (its stand-in agent does); the rest that could run has merged.
@@ -491,7 +491,7 @@ test('with pull requests: two beads go through no-mistakes, the person decides o
   s = JSON.parse(readFileSync(stateFile(), 'utf8'));
   const rec = ok(repo, 'git', 'reconcile', '--run-id', runId);
   assert.equal(rec.consistent, true, JSON.stringify(rec.problems));
-  m.prepareResume(s);
+  m.prepareResume(s, 1);
   drive({});
 
   assert.equal(s.status, 'complete');
@@ -551,10 +551,10 @@ function drive(opts: { skipClose?: Set<string>; stopWhen?: (s: RunState) => bool
         const wt = worktreeOf(s, a.iid);
         if (a.stage === m.PULL_REQUEST) {
           const id = `ag-${++agents}`;
+          const guidance = t.guidance; // In its prompt; the spawn clears it.
           m.onAgentSpawned(s, a.iid, id);
-          if (t.guidance) assert.equal(spawnSync('no-mistakes', ['axi', 'respond', '--action', 'fix', '--findings', 'f1', '--wait', '10s'], { cwd: wt }).status, 0);
-          const report = t.guidance ? { outcome: 'answered', summary: 'f1: fixed, the person said so' } : { outcome: 'ask_person', summary: 'f1: keep the name?' };
-          t.guidance = null;
+          if (guidance) assert.equal(spawnSync('no-mistakes', ['axi', 'respond', '--action', 'fix', '--findings', 'f1', '--wait', '10s'], { cwd: wt }).status, 0);
+          const report = guidance ? { outcome: 'answered', summary: 'f1: fixed, the person said so' } : { outcome: 'ask_person', summary: 'f1: keep the name?' };
           assert.equal(m.recordReport(s, id, { ...report, file: join(beadDir(s, a.iid), 'x.md') }), null);
           m.onAgentFinished(s, id, now());
           break;

@@ -5,7 +5,8 @@ import { handoffDir, REPORT_TOOL, worktree } from './core/prompt.ts';
 import { isOtherRepo } from './core/other-repo.ts';
 import { repoRoot } from './core/root.ts';
 import { newTicket, type Decision, type RunState } from './core/state.ts';
-import { activeFile, board, loadActive, mutate, pluginEnv, registerAgentTypes, rt, save, sendSaveNotice, statusLine, inflow, inflowError } from './runtime.ts';
+import { liveElsewhere, look } from './owner.ts';
+import { activeRunId, board, mutate, pluginEnv, registerAgentTypes, rt, save, sendSaveNotice, statusLine, inflow, inflowError } from './runtime.ts';
 import { cancelPreview, decide, preflightRun, refusal, resume, showPlan, startRun, stopTicket, syncLabels } from './actions.ts';
 import { renderBoard } from './board.tsx';
 import { bump, openBoard, resetBoardNote } from './board-state.ts';
@@ -116,8 +117,12 @@ const SUBCOMMANDS = ['init', 'check', 'status', 'resume'] as const;
 const MAIN_TOOLS = ['mcp__inflow__preview_run', 'mcp__inflow__show_plan', 'mcp__inflow__start_run', 'mcp__inflow__run_status', 'mcp__inflow__resolve'];
 
 /** Who is making a tool call, as the guardrails see it, or null when no run is active. */
-function guardContext(agentId: string | undefined, cwd: string): GuardContext | null {
+async function guardContext($: Engine, agentId: string | undefined, cwd: string): Promise<GuardContext | null> {
   const s = rt.state;
+  // A run this session does not own can end without it: the active file tells.
+  const { runId, root } = rt.watched ?? { runId: s?.runId, root: s?.integration.root };
+  if (!rt.owned && runId && root && (await activeRunId($, root).catch(() => runId)) !== runId) return null;
+  if (rt.watched) return { kind: 'main', integrationRoot: rt.watched.root, cwd };
   if (!s || s.status === 'complete') return null;
   const t = agentId ? m.findByAgent(s, agentId) : null;
   const pullRequests = m.prEnabled(s.config);
@@ -145,6 +150,8 @@ async function handle($: Engine, sub: string, rest: string[]): Promise<string> {
       case 'make': {
         // Reached only through the preview_run tool, which /inflow:make calls.
         const epic = rest[0] ?? null;
+        await look($);
+        if (rt.watched) return liveElsewhere();
         if (rt.state && rt.state.status !== 'complete') return `Run ${rt.state.runId} is ${rt.state.status}. Use /inflow status, or /inflow resume if it is paused.`;
         rt.planned = null; // The preview replaces the shown plan, whether or not it passes.
         const r = await preflightRun($, root, epic);
@@ -159,6 +166,8 @@ async function handle($: Engine, sub: string, rest: string[]): Promise<string> {
         return [preview(r.out, rt.pending.root), 'Tell me to start and I will call start_run, or /inflow cancel to discard the preview.', shown].filter(Boolean).join('\n\n');
       }
       case 'status': {
+        await look($);
+        if (rt.watched) return liveElsewhere();
         const unfinished = rt.state && rt.state.status !== 'complete';
         const shown = unfinished || rt.pending || rt.planned ? await openBoard($) : '';
         const text = unfinished
@@ -285,15 +294,17 @@ export const register: Register = (on) => {
       if (r.code === 0 && r.out?.status === 'installed') $.ui.toast(`inflow: installed bd ${r.out.version}`);
     })().catch(() => undefined);
 
-    // A run that was active when the session started or the mod reloaded waits for /inflow resume.
+    // A run that was active when the session started or the mod reloaded waits for /inflow resume. One that is live in
+    // another session is left alone.
     if (!rt.state) {
-      const s = await loadActive($, await repoRoot($)).catch(() => null);
+      await look($).catch(() => undefined);
+      const s = rt.state as RunState | null;
+      if (rt.watched) $.ui.toast(`inflow: run ${rt.watched.runId} is live in another session.`);
       if (s && s.status !== 'complete') {
-        s.status = 'paused';
-        rt.state = s;
         await registerAgentTypes($, s.config).catch(() => undefined);
-        // A failure here must not hide the toast and the board; /inflow resume saves again and gives the reason.
-        await save($, s).catch(() => undefined);
+        // Only after a reload: a new session owns the run once it resumes it. A failure here must not hide the toast
+        // and the board; /inflow resume saves again and gives the reason.
+        if (rt.owned) await save($, s).catch(() => undefined);
         $.ui.status(statusLine(s));
         $.ui.toast(`inflow: run ${s.runId} is paused. Run /inflow resume to continue.`);
         void openBoard($, { silent: true });
@@ -377,7 +388,7 @@ export const register: Register = (on) => {
   // Git guardrails, for workflow agents always and for the main conversation while a run is active.
   on('tool.call', { tool: ['Bash', 'Edit', 'Write', 'NotebookEdit'] }, async ($, e, next) => {
     const cwd = await $.session.cwd();
-    const ctx = guardContext(e.agentId, cwd);
+    const ctx = await guardContext($, e.agentId, cwd);
     if (!ctx) return next(e);
     const input = e as unknown as { tool: string; command?: string; file_path?: string; notebook_path?: string };
     const reason =
@@ -405,7 +416,7 @@ export const register: Register = (on) => {
     const summary = typeof input.summary === 'string' ? input.summary : '';
     const s = rt.state;
     const t = s && agentId ? m.findByAgent(s, agentId) : null;
-    if (!s || !agentId || !t) return { result: 'Error: this agent is not running a workflow step.', isError: true };
+    if (!s || !rt.owned || !agentId || !t) return { result: 'Error: this agent is not running a workflow step.', isError: true };
     const step = t.step!;
     const stage = step.kind === 'agent' ? step.stage : 'resolve_conflicts';
     const visit = step.kind === 'agent' || step.kind === 'resolve' ? step.visit : 0;
@@ -427,7 +438,7 @@ export const register: Register = (on) => {
     // A save failure nobody could be told about from a tool call.
     void sendSaveNotice($);
     const agentId = e.agentId;
-    if (agentId && rt.state) {
+    if (agentId && rt.state && rt.owned) {
       rt.timers[agentId]?.cancel();
       delete rt.timers[agentId];
       void mutate($, (s, now) => m.onAgentFinished(s, agentId, now, e.reason === 'answer'));

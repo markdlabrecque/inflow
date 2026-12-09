@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -235,6 +236,18 @@ test('merge: a second merge while one holds the lock is refused', async () => {
   await start('1');
   mkdirSync(join(repo, '.claude/inflow-runs', RUN, 'merge.lock'));
   await assert.rejects(merge('1'), /another merge is running/);
+});
+
+test('merge: the lock of a merge that died is removed, and a live one is respected', async () => {
+  const { repo, start, merge } = await setup();
+  commitFile((await start('1')).worktree, 'a.txt', 'a\n');
+  const lock = join(repo, '.claude/inflow-runs', RUN, 'merge.lock');
+  mkdirSync(lock);
+  writeFileSync(join(lock, 'pid'), String(process.pid));
+  await assert.rejects(merge('1'), /another merge is running/);
+  writeFileSync(join(lock, 'pid'), String(spawnSync('true').pid));
+  assert.equal((await merge('1')).status, 'merged');
+  assert.equal(existsSync(lock), false);
 });
 
 test('cleanup removes worktree and merged branch, and keeps unmerged branches only on request', async () => {
