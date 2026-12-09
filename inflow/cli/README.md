@@ -58,8 +58,8 @@ a commit the worktree had before.
 `inflow git merge --pull-request` merges exactly the commit `pr drive` reported ready and pushes the integration branch,
 never by force. The commit must still be the pull request's latest and contain origin's integration branch, and the
 gates must pass on it; the integration branch is never merged into the bead. Besides `merged` and `gate_failed` it
-prints `pr_changed` (`reason`) when either branch moved, also during the gates or at the push. Nothing is merged then,
-and no-mistakes has to check the bead again. It fails with `unseen_work`, `integration_diverged`, or `push_refused` after
+prints `pr_changed` (`reason`) when either branch moved, also during the gates or at the push, or a check no longer passes.
+Nothing is merged then, and the bead goes back to `pr drive`. It fails with `unseen_work`, `integration_diverged`, or `push_refused` after
 undoing the local merge. Run it again after a crash: it pushes if needed and returns the merge that is already there.
 
 `inflow pr complete` prints `completed` once the merge is on origin, GitHub shows the pull request as merged and the

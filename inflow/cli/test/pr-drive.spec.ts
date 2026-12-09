@@ -310,6 +310,19 @@ test('the CI limit starts over for a new head and does not count an earlier run'
   assert.equal((await drive(s, { ciTimeoutMs: 10_000 })).status, 'ready');
 });
 
+test('a check that runs again after CI passed gets the whole limit, and then times out', async () => {
+  const s = await setup();
+  s.script({ after: [{ status: statusText({ head: s.head, outcome: 'checks-passed' }), prs: [pr(s.head)] }] });
+  assert.equal((await drive(s)).status, 'ready');
+  s.writeRecord({ ...s.record(), ciHead: s.head, ciSince: 1 });
+  writeFileSync(join(s.bin, 'prs-1'), JSON.stringify([pr(s.head, { statusCheckRollup: running })]));
+  const began = Date.now();
+  const r = await drive(s, { ciTimeoutMs: 300 });
+  assert.ok(r.status === 'timed_out' && /checks to finish/.test(r.waitingFor), JSON.stringify(r));
+  assert.ok(Date.now() - began >= 300);
+  assert.equal(runs(s).length, 1);
+});
+
 test('the whole call has a limit', async () => {
   const s = await setup();
   s.script({ after: [{ status: statusText({ head: s.head, pr: '', steps: { review: 'running', test: 'pending', pr: 'pending', ci: 'pending' } }), prs: [] }] });

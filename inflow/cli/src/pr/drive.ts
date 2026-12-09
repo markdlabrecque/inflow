@@ -279,8 +279,10 @@ export async function driveBead(opts: DriveOptions): Promise<DriveResult> {
           } else if (v.kind !== 'settling' && run.steps.some((s) => s.step === 'pr' && s.status === 'completed')) {
             // Until this run's pr step is done, the pull request may still be on an earlier run's head.
             const head = pr?.headSha ?? run.head ?? '';
-            const timer = rec.ciHead === head ? rec : update({ ciHead: head, ciSince: now });
-            const counts = v.kind === 'green' ? refused !== null : rec.ciPassedHead !== head;
+            // A check that runs again after CI passed gets the whole limit again.
+            const again = v.kind === 'ci' && rec.ciPassedHead === head;
+            const timer = rec.ciHead === head && !again ? rec : update({ ciHead: head, ciSince: now, ...(again ? { ciPassedHead: null } : {}) });
+            const counts = v.kind === 'green' ? refused !== null : timer.ciPassedHead !== head;
             if (counts && now - (timer.ciSince ?? now) >= ciTimeoutMs) step = { status: 'timed_out', waitingFor, url };
           }
         }

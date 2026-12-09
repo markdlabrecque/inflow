@@ -342,7 +342,7 @@ the merge inflow reads no-mistakes' override reasons and each step's last round,
 step without such an approval escalates, and so does an override whose step can't be told. Approving never replaces CI:
 failing or missing checks on GitHub fail the bead even when the ci step was approved. Once they pass on that commit, a
 retry rejoins the same no-mistakes run and the approval still counts. The merge reads the checks again before and after the
-gates.
+gates; if one no longer passes the bead goes back to the stage, which counts as a recheck.
 
 **Evidence and visual beads.** `inflow pr evidence` writes one inflow comment on the pull request (gates, rounds,
 findings needing a decision, exceptions approved, with each failed step's commit, approver and reason, also for earlier
