@@ -16,6 +16,7 @@ export function groupOf(status: TicketStatus): Group {
       return 'queued';
     case 'merged':
     case 'dropped':
+    case 'cancelled':
       return 'completed';
     default: {
       const never: never = status;

@@ -1,7 +1,8 @@
 // Run state. This is what state.json holds: the one record of a run. Pure data, no engine calls.
 import type { Config } from '../../cli/src/config-types.ts';
 
-export type TicketStatus = 'waiting' | 'active' | 'escalated' | 'blocked' | 'merging' | 'merged' | 'dropped';
+/** cancelled: the run was cancelled before the bead merged; its worktree and branch are removed. */
+export type TicketStatus = 'waiting' | 'active' | 'escalated' | 'blocked' | 'merging' | 'merged' | 'dropped' | 'cancelled';
 
 /**
  * What a ticket is doing right now. `launched` flips when the executor has started the work. `remindedAgent` is the
@@ -137,8 +138,11 @@ export type Report = { outcome: string; summary: string; file: string };
 export type RunState = {
   version: 1;
   runId: string;
-  /** running: work continues. paused: loaded after a restart or reload, waiting for /inflow resume. */
-  status: 'running' | 'paused' | 'complete';
+  /**
+   * running: work continues. paused: loaded after a restart or reload, waiting for /inflow resume.
+   * complete: every bead merged or dropped. cancelled: stopped for good by /inflow cancel.
+   */
+  status: 'running' | 'paused' | 'complete' | 'cancelled';
   integration: { root: string; branch: string; startHead: string; lastMergeHead: string | null };
   /** The validated config at start. Routing never reads the YAML again during a run. */
   config: Config;
@@ -169,6 +173,9 @@ export type RunState = {
   createdAt: number;
   completedAt: number | null;
 };
+
+/** Whether the run has ended, completed or cancelled: nothing runs and nothing resumes it. */
+export const isOver = (s: Pick<RunState, 'status'>): boolean => s.status === 'complete' || s.status === 'cancelled';
 
 export function newTicket(t: {
   iid: string;

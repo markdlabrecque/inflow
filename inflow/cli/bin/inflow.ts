@@ -9,7 +9,7 @@ import { runGates } from '../src/gates.ts';
 import { isIgnored, repoRoot } from '../src/git.ts';
 import { init } from '../src/init.ts';
 import { applyLabelEvent, LABEL_EVENTS, type LabelEvent } from '../src/labels.ts';
-import { claimBead, closeBead, detachBead, dropBead, fetchBead, finishRun, outsideFields, runBeadIds, startRun, syncBeads } from '../src/make/beads.ts';
+import { claimBead, closeBead, detachBead, dropBead, fetchBead, finishRun, outsideFields, releaseBead, runBeadIds, startRun, syncBeads } from '../src/make/beads.ts';
 import { withOutsideCheck } from '../src/make/outside.ts';
 import { makePreflight } from '../src/make/preflight.ts';
 import { adoptPushed } from '../src/pr/adopt.ts';
@@ -60,13 +60,15 @@ const USAGE = `inflow: deterministic steps for /inflow:plan and /inflow:make. Ev
   inflow beads close  --bead ID --reason TEXT
   inflow beads drop   --bead ID --reason TEXT
   inflow beads detach --bead DEPENDENT --blocker ID --reason TEXT
+  inflow beads release --bead ID --reason TEXT    back to open and unassigned, with a note (a cancelled run)
   inflow beads sync   --run-id ID
 
   inflow git start   --run-id ID --bead ID --integration-branch BRANCH
   inflow git gate    --run-id ID --bead ID --gates test,lint [--reuse]
   inflow git merge   --run-id ID --bead ID --integration-branch BRANCH [--pull-request]
                                  --pull-request: merge only the commit pr drive reported ready, if it contains BRANCH, then push BRANCH
-  inflow git cleanup --run-id ID --bead ID --integration-branch BRANCH [--keep-branch] [--force]
+  inflow git cleanup --run-id ID --bead ID --integration-branch BRANCH [--keep-branch] [--force] [--discard-branch]
+                                 --discard-branch: delete the branch even when it is not merged (a cancelled run)
   inflow git reconcile --run-id ID
 
   inflow pr drive --run-id ID --bead ID --integration-branch BRANCH [--ci-timeout-ms N]
@@ -97,6 +99,7 @@ const OPTIONS = {
   event: { type: 'string' },
   reuse: { type: 'boolean' },
   'keep-branch': { type: 'boolean' },
+  'discard-branch': { type: 'boolean' },
   force: { type: 'boolean' },
   'dry-run': { type: 'boolean' },
   epic: { type: 'string' },
@@ -277,6 +280,9 @@ async function main(argv: string[]): Promise<{ code: number; out: unknown; raw?:
     case 'beads detach':
       return { code: 0, out: { ok: true, ...checked(repo, [bead()], () => detachBead(repo, bead(), checkBead(need(values, 'blocker')), need(values, 'reason'))) } };
 
+    case 'beads release':
+      return { code: 0, out: { ok: true, ...checked(repo, [bead()], () => releaseBead(repo, bead(), need(values, 'reason'))) } };
+
     case 'beads sync':
       return { code: 0, out: { ok: true, ...checked(repo, runBeadIds(repo, need(values, 'run-id')), () => syncBeads(repo, need(values, 'run-id'))) } };
 
@@ -315,6 +321,7 @@ async function main(argv: string[]): Promise<{ code: number; out: unknown; raw?:
         integrationBranch: need(values, 'integration-branch'),
         keepBranch: values['keep-branch'] ?? false,
         force: values.force ?? false,
+        discardBranch: values['discard-branch'] ?? false,
       });
       return { code: 0, out: { ok: true, ...r } };
     }

@@ -779,3 +779,75 @@ test('escalation and halted texts give the findings word for word and say to ask
   }
   assert.doesNotMatch(escalationText(s, t), /Decide with the resolve tool/);
 });
+
+test('cancelRun ends the run, stops its agents and lists the started beads to discard', () => {
+  const s = run({ '1': [], '2': [], '3': ['1'] });
+  m.schedule(s, 0); // 1 and 2 start (max_parallel 2); 3 waits on 1
+  m.onStarted(s, '1', { status: 'started' }, 1);
+  m.onStarted(s, '2', { status: 'started' }, 1);
+  m.schedule(s, 2);
+  m.onAgentSpawned(s, '1', 'a1');
+  // 2 is in a gate run: no agent.
+  s.tickets['2']!.step = { kind: 'gates', stage: 'verify', visit: 1, launched: true, startedAt: 2 };
+  s.tickets['2']!.ticket = 'group/app#2';
+  s.tickets['2']!.pr = { number: 7, url: 'u', ready: false, askUser: [], gate: null, decisions: [] };
+
+  const out = m.cancelRun(s, 10, 'command');
+  assert.equal(out.ok, true);
+  assert.equal(s.status, 'cancelled');
+  assert.equal(s.completedAt, 10);
+  assert.deepEqual(out.agents, ['a1']);
+  assert.deepEqual(out.discard, [{ iid: '1', pr: false }, { iid: '2', pr: true }]);
+  assert.deepEqual(out.starting, []);
+  assert.deepEqual(out.unlabel, ['group/app#2']);
+  for (const iid of ['1', '2', '3']) {
+    assert.equal(s.tickets[iid]!.status, 'cancelled');
+    assert.equal(s.tickets[iid]!.step, null);
+    assert.equal(s.tickets[iid]!.history.at(-1)!.event, 'cancelled');
+  }
+  assert.deepEqual(s.stopQueue, []);
+  // Nothing is scheduled again, and late results change nothing.
+  assert.deepEqual(m.schedule(s, 11), []);
+  m.onGatesFinished(s, '2', { status: 'pass', commit: 'c' }, 12);
+  m.onStepError(s, '1', 'boom', 12);
+  assert.equal(s.tickets['1']!.status, 'cancelled');
+  assert.equal(s.tickets['2']!.status, 'cancelled');
+  assert.equal(m.onAgentSpawned(s, '1', 'late'), false);
+});
+
+test('cancelRun keeps merged and dropped beads, and refuses while a merge runs', () => {
+  const s = run({ '1': [], '2': [] });
+  m.schedule(s, 0);
+  s.tickets['1']!.status = 'merged';
+  s.tickets['1']!.step = null;
+  s.tickets['2']!.step = { kind: 'merge', launched: true };
+  s.tickets['2']!.status = 'merging';
+  const refused = m.cancelRun(s, 5, 'command');
+  assert.equal(refused.ok, false);
+  assert.match(refused.message, /2 is merging/);
+  assert.equal(s.status, 'running');
+
+  s.tickets['2']!.step = null;
+  s.tickets['2']!.status = 'dropped';
+  const out = m.cancelRun(s, 6, 'command');
+  assert.equal(out.ok, true);
+  assert.deepEqual(out.discard, []);
+  assert.equal(s.tickets['1']!.status, 'merged');
+  assert.equal(s.tickets['2']!.status, 'dropped');
+  assert.equal(m.cancelRun(s, 7, 'command').ok, false); // Already over.
+});
+
+test('cancelRun leaves a bead still being set up to its start; a paused run has nothing in flight', () => {
+  const s = run({ '1': [] });
+  m.schedule(s, 0); // 1 is starting, launched
+  let out = m.cancelRun(s, 1, 'command');
+  assert.deepEqual(out.starting, ['1']);
+  assert.deepEqual(out.discard, []);
+
+  const p = run({ '1': [] });
+  m.schedule(p, 0);
+  p.status = 'paused';
+  out = m.cancelRun(p, 1, 'command');
+  assert.deepEqual(out.starting, []);
+  assert.deepEqual(out.discard, [{ iid: '1', pr: false }]);
+});

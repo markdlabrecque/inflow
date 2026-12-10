@@ -261,9 +261,18 @@ is ready and to run `/inflow:make`.
 /inflow resolve <bead> retry [guidance] | approve [reason] | goto <stage> [guidance] | block [reason]
 /inflow drop <bead> [--dependents=drop|detach] [reason]
 /inflow stop <bead>
-/inflow cancel
+/inflow cancel [--yes]
 /inflow sync-labels
 ```
+
+`/inflow cancel` discards a previewed run. On a running or paused run it first says what it would do and changes
+nothing; `/inflow cancel --yes` then ends the run for good. It stops every agent, and for a bead with a pull request
+it stops the no-mistakes run and closes the pull request. Beads that started but have not merged lose their work: their
+worktrees are removed even with uncommitted changes, and their branches are deleted, merged or not. Their beads go
+back to open and unassigned, and their tickets lose the in-progress label. Beads that never started are cancelled
+as well. Merged and dropped beads, and the integration branch, are not touched. A cancelled run cannot be resumed;
+a later `/inflow:make` runs the plan's open beads again. It refuses while a bead is merging or being dropped. Gate
+commands already running are not killed: their worktree is removed under them and their result is ignored.
 
 `/inflow init` writes `.claude/inflow.yaml` from what the repository holds: it picks gates from `package.json`,
 `composer.json`, phpunit, phpcs, phpstan, Cargo, Go, pytest, ruff or a Makefile, notes a DDEV project, and gitignores

@@ -4,10 +4,10 @@ import { checkBashIn, checkEdit, type GuardContext } from './core/guard.ts';
 import { handoffDir, REPORT_TOOL, worktree } from './core/prompt.ts';
 import { isOtherRepo } from './core/other-repo.ts';
 import { repoRoot } from './core/root.ts';
-import { newTicket, type Decision, type RunState } from './core/state.ts';
+import { isOver, newTicket, type Decision, type RunState } from './core/state.ts';
 import { liveElsewhere, look } from './owner.ts';
 import { activeRunId, board, mutate, pluginEnv, registerAgentTypes, rt, save, sendSaveNotice, statusLine, inflow, inflowError } from './runtime.ts';
-import { cancelPreview, decide, preflightRun, refusal, resume, showPlan, startRun, stopTicket, syncLabels } from './actions.ts';
+import { cancel, decide, preflightRun, refusal, resume, showPlan, startRun, stopTicket, syncLabels } from './actions.ts';
 import { renderBoard } from './board.tsx';
 import { bump, openBoard, resetBoardNote } from './board-state.ts';
 
@@ -30,7 +30,9 @@ Controls for a run:
   /inflow resolve <bead> block [reason]
   /inflow drop <bead> [--dependents=drop|detach] [reason]
   /inflow stop <bead>        stop an active bead and escalate it
-  /inflow cancel     discard a previewed run
+  /inflow cancel [--yes]   discard a previewed run, or end the active run for good:
+                           stop its agents, close its pull requests, delete the worktrees and
+                           branches of beads that had not merged (--yes confirms)
   /inflow sync-labels   retry failed tracker label writes`;
 
 /** Words after the ticket, as a decision. */
@@ -126,7 +128,7 @@ async function guardContext($: Engine, agentId: string | undefined, cwd: string)
   const { runId, root } = rt.watched ?? { runId: s?.runId, root: s?.integration.root };
   if (!rt.owned && runId && root && (await activeRunId($, root).catch(() => runId)) !== runId) return null;
   if (rt.watched) return { kind: 'main', integrationRoot: rt.watched.root, cwd };
-  if (!s || s.status === 'complete') return null;
+  if (!s || isOver(s)) return null;
   const t = agentId ? m.findByAgent(s, agentId) : null;
   const pullRequests = m.prEnabled(s.config);
   if (t) {
@@ -155,7 +157,7 @@ async function handle($: Engine, sub: string, rest: string[]): Promise<string> {
         const epic = rest[0] ?? null;
         await look($);
         if (rt.watched) return liveElsewhere();
-        if (rt.state && rt.state.status !== 'complete') return `Run ${rt.state.runId} is ${rt.state.status}. Use /inflow status, or /inflow resume if it is paused.`;
+        if (rt.state && !isOver(rt.state)) return `Run ${rt.state.runId} is ${rt.state.status}. Use /inflow status, or /inflow resume if it is paused.`;
         rt.planned = null; // The preview replaces the shown plan, whether or not it passes.
         const r = await preflightRun($, root, epic);
         if (r.out?.error || !r.out?.ok) {
@@ -171,7 +173,7 @@ async function handle($: Engine, sub: string, rest: string[]): Promise<string> {
       case 'status': {
         await look($);
         if (rt.watched) return liveElsewhere();
-        const unfinished = rt.state && rt.state.status !== 'complete';
+        const unfinished = rt.state && !isOver(rt.state);
         const shown = unfinished || rt.pending || rt.planned ? await openBoard($) : '';
         const text = unfinished
           ? board(rt.state!)
@@ -185,7 +187,7 @@ async function handle($: Engine, sub: string, rest: string[]): Promise<string> {
         return [text, shown].filter(Boolean).join('\n\n');
       }
       case 'cancel':
-        return cancelPreview($);
+        return cancel($, rest.includes('--yes'));
       case 'sync-labels':
         return syncLabels($);
       case 'stop': {
@@ -304,7 +306,7 @@ export const register: Register = (on) => {
       await look($).catch(() => undefined);
       const s = rt.state as RunState | null;
       if (rt.watched) $.ui.toast(`inflow: run ${rt.watched.runId} is live in another session.`);
-      if (s && s.status !== 'complete') {
+      if (s && !isOver(s)) {
         await registerAgentTypes($, s.config).catch(() => undefined);
         // Only after a reload: a new session owns the run once it resumes it. A failure here must not hide the toast
         // and the board; /inflow resume saves again and gives the reason.

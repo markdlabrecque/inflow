@@ -49,7 +49,8 @@ export type CleanupResult = {
 
 /**
  * Run worktree.teardown, remove the worktree and delete the branch.
- * Refuses to delete a branch that isn't merged into the integration branch unless keepBranch is set.
+ * Refuses to delete a branch that isn't merged into the integration branch unless keepBranch is set, or
+ * discardBranch is: a cancelled run throws away the work of its unmerged beads.
  */
 export async function cleanupTicket(opts: {
   repo: string;
@@ -59,6 +60,8 @@ export async function cleanupTicket(opts: {
   integrationBranch: string;
   keepBranch: boolean;
   force: boolean;
+  /** Delete the branch even when it is not merged into the integration branch. */
+  discardBranch?: boolean;
 }): Promise<CleanupResult> {
   const { repo, cfg, runId, ticket } = opts;
   const branch = branchName(cfg, runId, ticket);
@@ -112,7 +115,7 @@ export async function cleanupTicket(opts: {
   }
   let branchDeleted = false;
   if (!opts.keepBranch && branchExists(repo, branch)) {
-    if (!isAncestor(repo, branch, opts.integrationBranch)) {
+    if (!opts.discardBranch && !isAncestor(repo, branch, opts.integrationBranch)) {
       throw new InflowError('branch_unmerged', `${branch} is not merged into ${opts.integrationBranch}; use --keep-branch`);
     }
     git(repo, ['branch', '-D', branch]);
