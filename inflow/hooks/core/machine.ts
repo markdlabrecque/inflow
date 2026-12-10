@@ -518,15 +518,18 @@ export function onStarted(s: RunState, iid: string, r: StartResult, now: number)
 /** What the engine's agent list shows for a stage's agent. A resume knows an agent whose id was never saved by it. */
 export const agentDescription = (t: Ticket, stage: string | null, visit: number): string => `${t.ref} ${stage ?? 'resolve_conflicts'}${visit > 1 ? ` (visit ${visit})` : ''}`;
 
-/** The agent was spawned, and has the guidance in its prompt. */
-export function onAgentSpawned(s: RunState, iid: string, agentId: string): void {
+/**
+ * The agent was spawned, and has the guidance in its prompt. False when the ticket no longer waits for it (stopped,
+ * dropped or cancelled while it started): the caller must stop it.
+ */
+export function onAgentSpawned(s: RunState, iid: string, agentId: string): boolean {
   const t = ticket(s, iid);
   const step = t.step;
-  if (step?.kind === 'agent' || step?.kind === 'resolve') {
-    step.agentId = agentId;
-    if (t.guidance) step.guidance = t.guidance;
-  }
+  if (s.status === 'cancelled' || (step?.kind !== 'agent' && step?.kind !== 'resolve') || step.agentId) return false;
+  step.agentId = agentId;
+  if (t.guidance) step.guidance = t.guidance;
   t.guidance = null;
+  return true;
 }
 
 /** Validate and store a report-tool call. Returns an error message for the agent, or null. */
@@ -658,6 +661,7 @@ export function onFinished(s: RunState, iid: string, warnings: string[], now: nu
 /** A step's executor call failed outright (inflow could not run, the spawn was refused). */
 export function onStepError(s: RunState, iid: string, message: string, now: number): void {
   const t = ticket(s, iid);
+  if (s.status === 'cancelled' || t.status === 'cancelled') return; // The cancel already ended the step.
   // A merged bead is never escalated: the merge is in the integration branch.
   if (t.mergeCommit) {
     t.warnings.push(message);
@@ -916,4 +920,68 @@ export function stopByPerson(s: RunState, iid: string, now: number, source: Sour
   if (t.status !== 'active') return { ok: false, message: `${iid} is ${t.status}, not active.` };
   escalate(s, t, 'stopped by person', now, source);
   return { ok: true, message: `Stopped ${iid}; it is escalated until you decide.` };
+}
+
+/** A bead the cancel must clean up: its pull request (when it has one), worktree, branch and bead. */
+export type Discard = { iid: string; pr: boolean };
+
+export type CancelOutcome = Outcome & {
+  /** Agents to stop. */
+  agents: string[];
+  /** Beads whose worktree may exist now. */
+  discard: Discard[];
+  /** Beads whose worktree is being created right now: the start cleans them up when it returns. */
+  starting: string[];
+  /** Tickets to take the in-progress label off. */
+  unlabel: string[];
+};
+
+/**
+ * End the run for good. Every bead that has not merged or been dropped is cancelled; agents are stopped and
+ * nothing is scheduled again. Refuses while a merge, a merged bead's finish or a drop's cleanup is under way:
+ * the merge is half-pushed, and a drop's bead and label writes would be lost.
+ */
+export function cancelRun(s: RunState, now: number, source: Source): CancelOutcome {
+  const none = { agents: [], discard: [], starting: [], unlabel: [] };
+  if (s.status !== 'running' && s.status !== 'paused') return { ok: false, message: `Run ${s.runId} is ${s.status}; there is nothing to cancel.`, ...none };
+  // A paused run has nothing in flight in this session: a launched step there is left over from the last one.
+  const running = s.status === 'running';
+  const busy = Object.values(s.tickets).find((t) => (t.step?.kind === 'merge' && t.step.launched) || t.step?.kind === 'finishing' || t.step?.kind === 'dropping');
+  if (busy) {
+    const what = busy.step!.kind === 'dropping' ? 'being dropped' : 'merging';
+    const then = running ? 'once that finishes' : 'after /inflow resume lets it finish';
+    return { ok: false, message: `${busy.iid} is ${what}. Try /inflow cancel again ${then}. Nothing changed.`, ...none };
+  }
+  const discard: Discard[] = [];
+  const starting: string[] = [];
+  const labelled = new Set<string>();
+  for (const iid of s.order) {
+    const t = ticket(s, iid);
+    if (t.status === 'merged' || t.status === 'dropped') continue;
+    const started = t.status !== 'waiting' || t.step !== null || t.history.some((h) => h.event === 'started');
+    if (running && t.step?.kind === 'starting' && t.step.launched) starting.push(iid);
+    else if (started) discard.push({ iid, pr: !!t.pr });
+    if (started && t.ticket) labelled.add(t.ticket);
+    leaveStep(s, t);
+    t.status = 'cancelled';
+    t.stage = null;
+    t.escalation = null;
+    log(t, now, source, 'cancelled', { detail: 'the run was cancelled' });
+  }
+  const agents = [...new Set(s.stopQueue ?? [])];
+  s.stopQueue = [];
+  s.remindQueue = [];
+  s.mergeQueue = [];
+  if (s.prQueue) s.prQueue = [];
+  s.status = 'cancelled';
+  s.completedAt = now;
+  const n = discard.length + starting.length;
+  return {
+    ok: true,
+    message: `Cancelled run ${s.runId}.${n ? '' : ' No bead had started, so there was nothing to clean up.'}`,
+    agents,
+    discard,
+    starting,
+    unlabel: [...labelled],
+  };
 }

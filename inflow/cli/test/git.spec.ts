@@ -427,3 +427,16 @@ test('merge: if the integration branch moves while gates run, it merges the new 
   assert.equal(sh(repo, 'log', '-1', '--format=%s', 'HEAD^1'), 'moved');
   assert.equal(r.integrationHead, sh(repo, 'rev-parse', 'HEAD^1'));
 });
+
+test('cleanup with force and discardBranch removes a dirty worktree and its unmerged branch, and leaves the integration branch', async () => {
+  const { repo, cfg, start } = await setup();
+  const mainBefore = sh(repo, 'rev-parse', 'main');
+  const a = await start('1');
+  commitFile(a.worktree, 'a.txt', 'a\n');
+  writeFileSync(join(a.worktree, 'scratch.txt'), 'uncommitted');
+  const r = await cleanupTicket({ repo, cfg, runId: RUN, ticket: '1', integrationBranch: 'main', keepBranch: false, force: true, discardBranch: true });
+  assert.deepEqual([r.worktreeRemoved, r.branchDeleted], [true, true]);
+  assert.ok(!existsSync(a.worktree));
+  assert.equal(sh(repo, 'branch', '--list', 'inflow/run1/1'), '');
+  assert.equal(sh(repo, 'rev-parse', 'main'), mainBefore);
+});

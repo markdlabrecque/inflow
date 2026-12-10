@@ -6,6 +6,7 @@ import type { EngineInterface as Engine } from 'claude-code';
 // The same value board-state.ts names; the scan reads atoms defined in the file that uses them.
 const rev = atom({ plugin: 'inflow', key: 'rev' } as const, 0);
 import { boardRow, groupOf, shorten, type Group } from './core/groups.ts';
+import { isOver } from './core/state.ts';
 import { rt } from './runtime.ts';
 
 export async function renderBoard($: Engine, e: any) {
@@ -15,7 +16,7 @@ export async function renderBoard($: Engine, e: any) {
   const p = rt.pending;
 
   const pl = rt.planned;
-  const unfinished = !!s && s.status !== 'complete';
+  const unfinished = !!s && !isOver(s);
   // An unfinished run, a preview, a shown plan, then the empty text. A finished run is not drawn.
   const mode = unfinished ? 'run' : p ? 'preview' : pl ? 'plan' : 'none';
   if (mode === 'none') return <Text dimColor>No workflow run. Run /inflow:make to preview one.</Text>;

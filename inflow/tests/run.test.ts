@@ -395,6 +395,73 @@ test('a saved run pauses on session start, resumes, and finishes a bead through 
   expect(state.tickets['app-1'].status).toBe('merged')
 })
 
+test('/inflow cancel warns first; with --yes it stops the agent, closes the pull request, deletes the worktree and branch, and ends the run', async ($: any, on: any) => {
+  const h = engine(on, { 'pr drop': { ok: true, status: 'dropped', adopted: 'adopted', closed: 7, warnings: [] }, 'beads release': { ok: true, status: 'open' } })
+  const stops: string[] = []
+  on('tool.call', { tool: 'TaskStop' }, (_: unknown, e: any) => {
+    stops.push(e.task_id)
+    return { result: 'stopped' }
+  })
+  const saved: any = savedRun()
+  saved.tickets['app-1'].pr = { number: 7, url: 'https://github.com/o/r/pull/7', ready: false, askUser: [], gate: null, decisions: [] }
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
+  await $.session.start(start())
+  await $.command.run({ command: 'inflow', args: 'resume' })
+  const before = h.inflowCalls.length
+
+  const warned = await $.command.run({ command: 'inflow', args: 'cancel' })
+  expect(warned.text).toContain('ends run r1 for good')
+  expect(warned.text).toContain('- app-1 One (its no-mistakes run is stopped and its pull request closed: https://github.com/o/r/pull/7)')
+  expect(warned.text).toContain('Never starts: app-2.')
+  expect(warned.text).toContain('/inflow cancel --yes')
+  expect(h.inflowCalls.length).toBe(before)
+  expect(stops).toEqual([])
+
+  const r = await $.command.run({ command: 'inflow', args: 'cancel --yes' })
+  expect(r.text).toContain('Cancelled run r1.')
+  expect(r.text).toContain('Stopped 1 agent.')
+  expect(r.text).toContain('Removed the worktrees and branches of app-1')
+  expect(stops).toEqual(['ag-1'])
+  expect(h.inflowCalls.slice(before)).toEqual(['pr drop app-1', 'git cleanup app-1', 'beads release app-1', 'tracker label group/app#1', 'make finish'])
+  const cleanup = h.inflowArgv.find((a) => a[0] === 'git' && a[1] === 'cleanup')!
+  expect(cleanup).toContain('--force')
+  expect(cleanup).toContain('--discard-branch')
+  expect(cleanup).not.toContain('--keep-branch')
+  const label = h.inflowArgv.find((a) => a[0] === 'tracker' && a[1] === 'label' && a.includes('group/app#1') && a.includes('dropped'))
+  expect(label).toBeDefined()
+  expect(h.files.has('/repo/.claude/inflow-runs/active')).toBe(false)
+  const state = JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!)
+  expect(state.status).toBe('cancelled')
+  expect(state.tickets['app-1'].status).toBe('cancelled')
+  expect(state.tickets['app-2'].status).toBe('cancelled')
+
+  // The stopped agent's late report and turn end change nothing; nothing else starts.
+  const late = await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'x', agentId: 'ag-1' })
+  expect(String(late.result)).toContain('not running a workflow step')
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
+  await settle()
+  expect(h.inflowCalls.slice(before).length).toBe(5)
+  expect((await $.command.run({ command: 'inflow', args: 'resume' })).text).toContain('Run r1 is already cancelled.')
+  expect((await $.command.run({ command: 'inflow', args: 'cancel --yes' })).text).toContain('no previewed run to cancel')
+})
+
+test('/inflow cancel --yes on a paused run cleans up what it had started and reports what it could not', async ($: any, on: any) => {
+  const h = engine(on, { 'beads release': { ok: true, status: 'open' }, 'git cleanup': { ok: false, error: { kind: 'x', message: 'git refused' } } })
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(savedRun()))
+  await $.session.start(start())
+  expect((await $.command.run({ command: 'inflow', args: 'status' })).text).toContain('paused')
+  const r = await $.command.run({ command: 'inflow', args: 'cancel --yes' })
+  expect(r.text).toContain('Cancelled run r1.')
+  expect(r.text).toContain('Not everything could be cleaned up:')
+  expect(r.text).toContain('- app-1: its worktree and branch were not removed: git refused')
+  expect(h.inflowCalls).toEqual(['git cleanup app-1', 'beads release app-1', 'tracker label group/app#1', 'make finish'])
+  const state = JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!)
+  expect(state.status).toBe('cancelled')
+  expect(state.tickets['app-1'].warnings).toContain('its worktree and branch were not removed: git refused')
+})
+
 for (const isDelivered of [true, false]) {
   test(`an agent that ends without reporting is ${isDelivered ? 'reminded, and no second agent starts' : 'replaced when the reminder cannot be sent'}`, async ($: any, on: any) => {
     const h = engine(on)
@@ -2049,4 +2116,23 @@ test('a started run is owned by its session', async ($: any, on: any) => {
   await settle()
   expect(JSON.parse(h.files.get('/repo/.claude/inflow-runs/20261203-120000/owner.json')!)).toMatchObject({ pid: 100, sessionId: 'me' })
   expect(await command($, 'status')).toContain('Run 20261203-120000 into main')
+})
+
+test('a cancel whose state cannot be saved does not happen: nothing is stopped or deleted, and the run can be cancelled once saves work', async ($: any, on: any) => {
+  const h = await resumed($, on, undefined, { 'beads release': { ok: true, status: 'open' } })
+  const before = h.inflowCalls.length
+  h.failSaves = 1000
+  const r = await $.command.run({ command: 'inflow', args: 'cancel --yes' })
+  expect(r.text).toContain('Run r1 was not cancelled: its state could not be saved. Nothing was stopped or deleted.')
+  expect(h.inflowCalls.length).toBe(before)
+  const status = (await $.command.run({ command: 'inflow', args: 'status' })).text
+  expect(status).toContain('paused')
+  expect(status).toContain('app-1 One: active in implement')
+
+  h.failSaves = 0
+  expect((await $.command.run({ command: 'inflow', args: 'resume' })).text).toContain('Resumed run r1')
+  const done = await $.command.run({ command: 'inflow', args: 'cancel --yes' })
+  expect(done.text).toContain('Cancelled run r1.')
+  expect(h.inflowCalls).toContain('git cleanup app-1')
+  expect(JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!).status).toBe('cancelled')
 })

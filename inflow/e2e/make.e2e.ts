@@ -365,6 +365,19 @@ test('a change made behind the run\'s back is reported once, with the bead and f
   assert.equal(ok(main, 'plan', 'context').activeRun, null);
 });
 
+test('a cancelled run puts its bead back to open and unassigned, without the dropped label', () => {
+  ok(linked, 'beads', 'claim', '--bead', ids.ui!);
+  assert.equal(bead(main, ids.ui!).status, 'in_progress');
+  const r = ok(linked, 'beads', 'release', '--bead', ids.ui!, '--reason', 'Cancelled with inflow run e2e-cancel.');
+  assert.equal(r.status, 'open');
+  const b = bead(main, ids.ui!);
+  assert.equal(b.status, 'open');
+  assert.ok(!b.labels.includes('inflow:dropped'));
+  const raw = JSON.parse(spawnSync(process.execPath, [BIN, 'bd', '--', 'show', ids.ui!, '--json'], { cwd: main, encoding: 'utf8' }).stdout)[0];
+  assert.ok(!raw.assignee, `assignee cleared, got ${raw.assignee}`);
+  assert.match(raw.notes ?? '', /Cancelled with inflow run e2e-cancel/);
+});
+
 test('nothing leaked: main untouched, merges only on feature, beads never in git, HOME clean', () => {
   assert.equal(sh(main, 'log', '-1', '--format=%s', 'main'), 'initial');
   assert.equal(sh(main, 'status', '--porcelain'), '');

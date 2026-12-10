@@ -68,7 +68,7 @@ are gone. The `/inflow` command keeps the controls of a run that exists:
 /inflow resolve <bead> retry [guidance] | approve [reason] | goto <stage> [guidance] | block [reason]
 /inflow drop <bead> [--dependents=drop|detach] [reason]
 /inflow stop <bead>       stop an active bead and escalate it
-/inflow cancel            discard a previewed run
+/inflow cancel [--yes]    discard a previewed run, or end the active run for good (--yes confirms)
 /inflow sync-labels       retry failed tracker label writes
 ```
 

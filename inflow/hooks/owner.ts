@@ -4,7 +4,7 @@ import type { EngineInterface as Engine } from 'claude-code';
 import { bump } from './board-state.ts';
 import { runDir } from './core/prompt.ts';
 import { repoRoot } from './core/root.ts';
-import type { RunState } from './core/state.ts';
+import { isOver, type RunState } from './core/state.ts';
 import { activeRunId, loadRun, rt, statusLine } from './runtime.ts';
 
 type Owner = { pid: number; sessionId: string | null; at: number };
@@ -92,14 +92,14 @@ export function liveElsewhere(): string {
 
 async function lookNow($: Engine): Promise<void> {
   const s = rt.state;
-  if (s && rt.owned && s.status !== 'complete') return;
+  if (s && rt.owned && !isOver(s)) return;
   const known = rt.watched?.root ?? (s && !rt.owned ? s.integration.root : null);
   const root = known && (await activeRunId($, known)) ? known : await repoRoot($);
   const runId = await activeRunId($, root);
   // A run that finished here stays, until another one starts.
   if (s && rt.owned && (!runId || runId === s.runId)) return;
   const found = runId ? await loadRun($, root, runId) : null;
-  if (!found || found.status === 'complete') {
+  if (!found || isOver(found)) {
     rt.watched = null;
     if (!rt.owned) rt.state = null;
     return;
@@ -115,7 +115,7 @@ async function lookNow($: Engine): Promise<void> {
 async function takeNow($: Engine): Promise<string> {
   await lookNow($);
   const s = rt.state;
-  if (rt.watched || !s || s.status === 'complete') return liveElsewhere();
+  if (rt.watched || !s || isOver(s)) return liveElsewhere();
   const owner = await claim($, s);
   if (owner.state === 'other') {
     watch(s, owner.pid);
@@ -124,7 +124,7 @@ async function takeNow($: Engine): Promise<string> {
   if (!rt.owned) {
     // Another session may have moved the run on since this one read it.
     const found = await loadRun($, s.integration.root, s.runId);
-    if (found && found.status !== 'complete') found.status = 'paused';
+    if (found && !isOver(found)) found.status = 'paused';
     rt.state = found;
     rt.owned = true;
   }
@@ -140,7 +140,7 @@ function serial<T>($: Engine, fn: () => Promise<T>): Promise<T> {
     if (rt.state !== before) {
       // The board and the status line show what was found.
       await bump($);
-      $.ui.status(rt.state && rt.state.status !== 'complete' ? statusLine(rt.state) : undefined);
+      $.ui.status(rt.state && !isOver(rt.state) ? statusLine(rt.state) : undefined);
     }
     return value;
   });

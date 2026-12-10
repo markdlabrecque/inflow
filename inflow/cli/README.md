@@ -30,10 +30,15 @@ bead's position in the plan file is saved with it.
 
 ## Bead writes during a run
 
-`beads claim | close | drop | detach | sync` and `make finish` print `{ ok: true, ... }`. When something other than the
+`beads claim | close | drop | detach | release | sync` and `make finish` print `{ ok: true, ... }`. When something other than the
 run changed the project's beads since the run's last bead write, the output also has
 `changedOutside: [{ id, change: 'added' | 'deleted' | 'changed', fields }]`, reported once. If the check itself fails,
 the write still counts and the output has `outsideCheckError`, next to any changes found before the write. Beads the run wrote are left out of the next check. The run's own writes are never reported.
+
+`beads release` is for a cancelled run: the bead goes back to open and unassigned, with the reason as a note, and
+loses the dropped label if it had one. A closed bead stays closed. `git cleanup --discard-branch` deletes the bead's
+branch even when it is not merged into the integration branch; with `--force` the worktree goes even with uncommitted
+changes. Only `/inflow cancel --yes` uses them.
 
 ## Pull requests
 

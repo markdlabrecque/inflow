@@ -4,17 +4,17 @@ import * as m from './core/machine.ts';
 import { repoRoot } from './core/root.ts';
 import { buildRunState, runIdAt } from './core/start.ts';
 import type { Group } from './core/groups.ts';
-import { type Decision, type RunState } from './core/state.ts';
-import { bump, openBoard } from './board-state.ts';
+import { isOver, type Decision, type RunState } from './core/state.ts';
+import { bump, closeBoard, openBoard } from './board-state.ts';
 import { personLines } from './core/summary.ts';
 import { claim, liveElsewhere, look, take } from './owner.ts';
-import { activeFile, beadWrite, board, continueRun, mutate, registerAgentTypes, retryKeptWorktrees, rt, saveFailureReply, saveWithRetry, statusLine, inflow, inflowError } from './runtime.ts';
+import { activeFile, beadWrite, board, continueRun, discardBead, mutate, registerAgentTypes, retryKeptWorktrees, rt, saveFailureReply, saveWithRetry, statusLine, stopAgent, inflow, inflowError, unlabelCancelled } from './runtime.ts';
 
 /** Apply a decision from a command or the resolve tool: the one resolver. */
 export async function decide($: Engine, iid: string, d: Decision, source: 'command' | 'main'): Promise<string> {
   const refused = await take($);
   if (refused) return refused;
-  if (!rt.state || rt.state.status === 'complete') return 'No workflow run is active in this session.';
+  if (!rt.state || isOver(rt.state)) return 'No workflow run is active in this session.';
   const id = iid.replace(/^#/, '');
   const out = await mutate($, (st, now) => m.resolve(st, id, d, now, source), { held: true });
   if (!out) return 'No workflow run is active in this session.';
@@ -44,7 +44,7 @@ export async function startRun($: Engine): Promise<string> {
   if (!p) return 'Nothing to start. Run /inflow:make to preview a run first.';
   await look($);
   if (rt.watched) return liveElsewhere();
-  if (rt.state && rt.state.status !== 'complete') return `Run ${rt.state.runId} is still ${rt.state.status}.`;
+  if (rt.state && !isOver(rt.state)) return `Run ${rt.state.runId} is still ${rt.state.status}.`;
   // Check again: the checkout, the plan or its approval can change between the preview and the start.
   const fresh = await preflightRun($, p.root, p.epic);
   if (fresh.out?.error || !fresh.out?.ok) {
@@ -95,7 +95,7 @@ export async function startRun($: Engine): Promise<string> {
 export async function showPlan($: Engine, epic: string | null): Promise<string> {
   await look($);
   if (rt.watched) return liveElsewhere();
-  if (rt.state && rt.state.status !== 'complete') return `Run ${rt.state.runId} is ${rt.state.status} and is on the board, so the plan was not shown.`;
+  if (rt.state && !isOver(rt.state)) return `Run ${rt.state.runId} is ${rt.state.status} and is on the board, so the plan was not shown.`;
   const root = await repoRoot($);
   const r = await inflow($, root, ['plan', 'show', ...(epic ? ['--epic', epic] : [])]);
   if (r.code !== 0 || r.out?.error) return `The plan could not be shown: ${inflowError(r)}`;
@@ -146,7 +146,7 @@ export async function resume($: Engine): Promise<string> {
   if (refused) return refused;
   const s = rt.state;
   if (!s) return 'No run to resume in this repository.';
-  if (s.status === 'complete') return `Run ${s.runId} is already complete.`;
+  if (isOver(s)) return `Run ${s.runId} is already ${s.status}.`;
   // Reconcile reads state.json from disk: save what the run knows first.
   const failed = await saveWithRetry($, s);
   if (failed) {
@@ -183,11 +183,108 @@ export async function cancelPreview($: Engine): Promise<string> {
   return 'Preview discarded. Nothing was written to git, beads or the tracker.';
 }
 
+/** Whether a bead has done anything a cancel must clean up. */
+const hasStarted = (t: RunState['tickets'][string]) => t.status !== 'waiting' || t.step !== null || t.history.some((h) => h.event === 'started');
+
+/** What /inflow cancel --yes would do to this run, for the person to confirm. */
+export function cancelWarning(s: RunState): string {
+  const ts = s.order.map((i) => s.tickets[i]!);
+  const started = ts.filter((t) => t.status !== 'merged' && t.status !== 'dropped' && hasStarted(t));
+  const waiting = ts.filter((t) => t.status !== 'merged' && t.status !== 'dropped' && !hasStarted(t));
+  const merged = ts.filter((t) => t.status === 'merged');
+  const lines = [`/inflow cancel ends run ${s.runId} for good. It cannot be resumed.`];
+  if (started.length) {
+    lines.push('', 'Stops these beads and deletes their work: their agents are stopped, their worktrees removed even with uncommitted changes, and their branches deleted, merged or not:');
+    for (const t of started) lines.push(`- ${t.ref} ${t.title}${t.pr ? ` (its no-mistakes run is stopped and its pull request closed${t.pr.url ? `: ${t.pr.url}` : ''})` : ''}`);
+  }
+  if (waiting.length) lines.push('', `Never starts: ${waiting.map((t) => t.ref).join(', ')}.`);
+  if (merged.length) lines.push('', `Already merged into ${s.integration.branch} and kept there: ${merged.map((t) => t.ref).join(', ')}.`);
+  lines.push('', `The integration branch ${s.integration.branch} is not touched. Cancelled beads go back to open in beads, so a later /inflow:make can run them again.`, '', 'Run /inflow cancel --yes to cancel the run.');
+  const saveNote = saveFailureReply(s);
+  if (saveNote) lines.push('', saveNote);
+  return lines.join('\n');
+}
+
+/**
+ * /inflow cancel: discard a previewed run, or, confirmed, end the active run for good. Stops every agent and
+ * no-mistakes run, closes the pull requests, removes the worktrees and branches of beads that had not merged,
+ * and puts their beads back to open. Merged beads and the integration branch stay as they are.
+ */
+export async function cancel($: Engine, confirmed: boolean): Promise<string> {
+  await look($);
+  if (rt.watched) return liveElsewhere();
+  if (!rt.state || isOver(rt.state)) return cancelPreview($);
+  if (!confirmed) return cancelWarning(rt.state);
+  const refused = await take($);
+  if (refused) return refused;
+  const s0 = rt.state;
+  if (!s0 || isOver(s0)) return cancelPreview($);
+  const before = structuredClone(s0);
+  const out = await mutate($, (st, now) => m.cancelRun(st, now, 'command'), { held: true });
+  if (!out) return 'No workflow run is active in this session.';
+  if (!out.ok) return out.message;
+  const s = rt.state!;
+  if (s.status !== 'cancelled') {
+    // The cancel could not be saved, so it did not happen: the run goes back to how it was, paused, and nothing is deleted.
+    Object.assign(s, before, { status: 'paused', completedAt: null });
+    await bump($);
+    return [`Run ${s.runId} was not cancelled: its state could not be saved. Nothing was stopped or deleted.`, saveFailureReply(s)].filter(Boolean).join('\n\n');
+  }
+  for (const agentId of Object.keys(rt.timers)) {
+    rt.timers[agentId]?.cancel();
+    delete rt.timers[agentId];
+  }
+  await Promise.all(out.agents.map((id) => stopAgent($, id)));
+  const warnings: Record<string, string[]> = {};
+  const removed: string[] = [];
+  try {
+    for (const d of out.discard) {
+      const w = await discardBead($, s, d.iid, d.pr);
+      if (w.length) warnings[d.iid] = w;
+      else removed.push(d.iid);
+    }
+    const labelWarnings: string[] = [];
+    for (const ticket of out.unlabel) {
+      const w = await unlabelCancelled($, s, ticket);
+      if (w) labelWarnings.push(w);
+    }
+    await mutate($, (st) => {
+      for (const [iid, w] of Object.entries(warnings)) st.tickets[iid]?.warnings.push(...w);
+    }, { held: true });
+    // Worktrees merged beads kept, waiting for their pull request to show as merged.
+    await retryKeptWorktrees($, { held: true });
+    if (labelWarnings.length) warnings['labels'] = labelWarnings;
+  } finally {
+    const finished = await beadWrite($, s.integration.root, ['make', 'finish', '--run-id', s.runId, ...(s.epic ? ['--epic', s.epic.id] : [])]).catch((e: Error) => ({ code: 1, out: { error: { message: e.message } } }));
+    if (finished.code !== 0) (warnings['run'] ??= []).push(`the run's active marker was not cleared in beads: ${inflowError(finished)}`);
+    try {
+      await $.fs.remove(activeFile(s.integration.root));
+    } catch {
+      // Already gone.
+    }
+    void closeBoard($);
+  }
+  const lines = [out.message];
+  if (out.agents.length) lines.push(`Stopped ${out.agents.length} agent${out.agents.length === 1 ? '' : 's'}.`);
+  if (removed.length) lines.push(`Removed the worktrees and branches of ${removed.join(', ')}, and put their beads back to open.`);
+  if (out.starting.length) lines.push(`${out.starting.join(', ')} ${out.starting.length === 1 ? 'was' : 'were'} still being set up; ${out.starting.length === 1 ? 'its worktree and branch are' : 'their worktrees and branches are'} removed as soon as that ends.`);
+  const merged = s.order.filter((i) => s.tickets[i]!.status === 'merged');
+  if (merged.length) lines.push(`${merged.join(', ')} stay${merged.length === 1 ? 's' : ''} merged into ${s.integration.branch}.`);
+  const left = Object.entries(warnings);
+  if (left.length) {
+    lines.push('', 'Not everything could be cleaned up:');
+    for (const [what, ws] of left) for (const w of ws) lines.push(`- ${what}: ${w}`);
+  }
+  const saveNote = saveFailureReply(s);
+  if (saveNote) lines.push('', saveNote);
+  return lines.join('\n');
+}
+
 /** A person stops an active ticket; it escalates with "stopped by person". */
 export async function stopTicket($: Engine, iid: string, source: 'command'): Promise<string> {
   const refused = await take($);
   if (refused) return refused;
-  if (!rt.state || rt.state.status === 'complete') return 'No workflow run is active in this session.';
+  if (!rt.state || isOver(rt.state)) return 'No workflow run is active in this session.';
   const out = await mutate($, (st, now) => m.stopByPerson(st, iid, now, source), { held: true });
   if (!out) return 'No workflow run is active in this session.';
   return [out.message, saveFailureReply(rt.state)].filter(Boolean).join('\n\n');
