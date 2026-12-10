@@ -29,7 +29,7 @@ test('start creates the branch and worktree from the integration head', async ()
   const { repo, start } = await setup();
   const r = await start('1');
   assert.equal(r.branch, 'inflow/run1/1');
-  assert.equal(r.worktree, join(repo, '.claude/worktrees/run1/1'));
+  assert.equal(r.worktree, `${repo}-worktrees/run1/1`);
   assert.equal(r.base, sh(repo, 'rev-parse', 'main'));
   assert.equal(sh(r.worktree, 'branch', '--show-current'), 'inflow/run1/1');
 });
@@ -324,7 +324,7 @@ test('cleanup removes ignored files and the then-empty run folder', async () => 
   writeFileSync(join(a.worktree, 'out', 'x.log'), 'x');
   const r = await cleanupTicket({ repo, cfg, runId: RUN, ticket: '1', integrationBranch: 'main', keepBranch: false, force: false });
   assert.equal(r.worktreeRemoved, true);
-  assert.ok(!existsSync(join(repo, '.claude/worktrees', RUN)), 'empty run folder removed');
+  assert.ok(!existsSync(join(`${repo}-worktrees`, RUN)), 'empty run folder removed');
 });
 
 test('cleanup leaves the run folder while another worktree is in it', async () => {

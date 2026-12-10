@@ -276,7 +276,13 @@ commands already running are not killed: their worktree is removed under them an
 
 `/inflow init` writes `.claude/inflow.yaml` from what the repository holds: it picks gates from `package.json`,
 `composer.json`, phpunit, phpcs, phpstan, Cargo, Go, pytest, ruff or a Makefile, notes a DDEV project, and gitignores
-the run folders. With no test command found, it writes a placeholder gate that fails until you replace it.
+`.claude/inflow-runs/`. With no test command found, it writes a placeholder gate that fails until you replace it.
+
+Worktrees go in `<worktree.root>/<run-id>/<bead>`. Without `worktree.root` they go next to the checkout you run from, in
+a folder named after it: a run in `~/code/app` puts them in `~/code/app-worktrees/`. `worktree.root` can be any path:
+`~` or `~/...` starts at your home folder, a relative path starts at the checkout, and an absolute path is used as it is.
+A root inside the checkout should be gitignored; `/inflow check` warns if it is not. During a run, the main conversation
+may not change files in the run's worktrees, and an agent may change only its own.
 
 If the repository root has no checks, init looks up to two levels down, skipping `node_modules`, `vendor`, hidden
 folders, git-ignored files and folders named `example(s)`, `fixture(s)`, `test` or `tests`. One package keeps plain gate

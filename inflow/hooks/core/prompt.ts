@@ -11,7 +11,10 @@ const join = (...parts: string[]) => parts.join('/').replace(/\/+/g, '/');
 export const runDir = (s: RunState) => join(s.integration.root, '.claude/inflow-runs', s.runId);
 export const beadDir = (s: RunState, iid: string) => join(runDir(s), iid);
 export const handoffDir = (s: RunState, iid: string) => join(beadDir(s, iid), 'handoff');
-export const worktree = (s: RunState, iid: string) => join(s.integration.root, s.config.worktree.root, s.runId, iid);
+/** The run's worktrees folder. worktree.root is absolute; a relative one, saved by an older run, starts from the checkout. */
+export const runWorktrees = (s: RunState) =>
+  join(s.config.worktree.root.startsWith('/') ? '' : s.integration.root, s.config.worktree.root, s.runId);
+export const worktree = (s: RunState, iid: string) => join(runWorktrees(s), iid);
 export const branch = (s: RunState, iid: string) => `${s.config.branchPrefix}/${s.runId}/${iid}`;
 
 /** The registered agent type's short name for a stage. */

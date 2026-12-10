@@ -29,7 +29,7 @@ test('a session in a linked worktree runs in that worktree and branch, not the m
   const root = await repoRoot(session(linked, main));
   const { json } = runInflow(['git', 'start', '--run-id', 'r1', '--bead', 'b-1', '--integration-branch', 'feature', '--repo', root], { cwd: main });
   assert.equal(json.ok, true, JSON.stringify(json));
-  assert.ok(json.worktree.startsWith(`${linked}/`));
+  assert.ok(json.worktree.startsWith(`${linked}-worktrees/`), json.worktree);
   assert.equal(json.base, sh(linked, 'rev-parse', 'feature'));
 });
 

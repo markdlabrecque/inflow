@@ -17,7 +17,7 @@ tracker:
     done: "inflow::done"
 
 worktree:
-  root: .claude/worktrees
+  # root: ~/worktrees/my-project   # default: <checkout>-worktrees next to the checkout; ~ is your home folder
   # setup: "./scripts/wt-setup.sh"
   # teardown: "./scripts/wt-teardown.sh"
 

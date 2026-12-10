@@ -7,10 +7,11 @@ import { bdRunner, dbState, describeForeign, type BdRunner } from '../bd/run.ts'
 import { loadConfig, type Config, type Problem } from '../config.ts';
 import { InflowError } from '../errors.ts';
 import { exec } from '../exec.ts';
-import { currentBranch, headCommit, isIgnored, mergeInProgress, trackedChanges } from '../git.ts';
+import { currentBranch, headCommit, mergeInProgress, trackedChanges } from '../git.ts';
 import { DROPPED_LABEL, listPlans, loadPlan, planHash, planProblems, topoOrder, type Bead, type BeadModel, type Plan } from '../plan/model.ts';
 import { makePullRequestHost } from '../pr/index.ts';
 import { compareIntegration } from '../pr/remote.ts';
+import { unignoredRunDirs } from '../paths.ts';
 import { activeRun } from '../run-marker.ts';
 import { describeTracker, makeTracker, type Detected } from '../tracker/index.ts';
 
@@ -170,9 +171,7 @@ export async function makePreflight(repo: string, opts: { epic?: string; dataDir
   if (dirty.length) r.problems.push(`the checkout has uncommitted changes to ${dirty.length} tracked file(s)`);
   if (branch) r.integration = { root: repo, branch, head: headCommit(repo) };
   if (r.config) {
-    for (const path of [join('.claude', 'inflow-runs', 'x'), join(r.config.worktree.root, 'x')]) {
-      if (!isIgnored(repo, path)) r.warnings.push(`${join(path, '..')} is not gitignored`);
-    }
+    for (const dir of unignoredRunDirs(repo, r.config)) r.warnings.push(`${dir} is not gitignored`);
   }
 
   // 3b. Pull requests: only when the workflow asks for them. Reads GitHub and fetches; changes nothing.

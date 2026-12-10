@@ -44,6 +44,7 @@ export type Config = {
   version: 1;
   defaults: Defaults;
   tracker: { provider: 'auto' | 'gitlab' | 'github'; labels: { inProgress: string; done: string } };
+  /** root: the absolute folder worktrees go in, from worktree.root (~ expanded) or <repo>-worktrees next to the repository. */
   worktree: { root: string; setup: string | null; teardown: string | null };
   branchPrefix: string;
   gates: Record<string, Gate>;

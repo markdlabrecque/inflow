@@ -1,12 +1,11 @@
 #!/usr/bin/env node
 import { readFileSync, realpathSync } from 'node:fs';
-import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { bdEnsure, bdPassthrough, bdStatus } from '../src/bd/commands.ts';
 import { loadConfig, requireConfig } from '../src/config.ts';
 import { InflowError } from '../src/errors.ts';
 import { runGates } from '../src/gates.ts';
-import { isIgnored, repoRoot } from '../src/git.ts';
+import { repoRoot } from '../src/git.ts';
 import { init } from '../src/init.ts';
 import { applyLabelEvent, LABEL_EVENTS, type LabelEvent } from '../src/labels.ts';
 import { claimBead, closeBead, detachBead, dropBead, fetchBead, finishRun, outsideFields, releaseBead, runBeadIds, startRun, syncBeads } from '../src/make/beads.ts';
@@ -21,7 +20,7 @@ import { dropPullRequest } from '../src/pr/drop.ts';
 import { asOnlyDrive, stopDrive } from '../src/pr/stop-drive.ts';
 import { syncIntegration } from '../src/pr/remote.ts';
 import { mergeTicket } from '../src/merge.ts';
-import { checkBead } from '../src/paths.ts';
+import { checkBead, unignoredRunDirs } from '../src/paths.ts';
 import { planApprove, planContext, planShow } from '../src/plan/commands.ts';
 import { createTicket, readTickets, updateTicket } from '../src/plan/tickets.ts';
 import { dryRunPlan, writePlan, type PlanFile } from '../src/plan/write.ts';
@@ -186,9 +185,7 @@ async function main(argv: string[]): Promise<{ code: number; out: unknown; raw?:
       const v = loadConfig(repo);
       const warnings = [...v.warnings];
       if (v.config) {
-        for (const path of [join('.claude', 'inflow-runs', 'x'), join(v.config.worktree.root, 'x')]) {
-          if (!isIgnored(repo, path)) warnings.push({ path: join(path, '..'), message: 'should be gitignored' });
-        }
+        for (const dir of unignoredRunDirs(repo, v.config)) warnings.push({ path: dir, message: 'should be gitignored' });
       }
       return { code: v.errors.length ? 1 : 0, out: { ok: v.errors.length === 0, errors: v.errors, warnings, config: v.config } };
     }

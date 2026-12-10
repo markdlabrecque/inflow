@@ -7,6 +7,9 @@ import { agentPrompt } from '../hooks/core/prompt.ts';
 import { escalationText } from '../hooks/core/summary.ts';
 import { newTicket, type RunState } from '../hooks/core/state.ts';
 
+/** Where validateConfig places worktree.root: the default is /repo-worktrees. */
+const TEST_BASE = { repo: '/repo', home: '/home/me' };
+
 const YAML = `version: 1
 defaults: { max_parallel: 3 }
 tracker: { labels: { in_progress: ip, done: done } }
@@ -24,7 +27,7 @@ merge: { on_gate_fail: implement }
 `;
 
 function run(deps: Record<string, string[]>): RunState {
-  const config = validateConfig(parse(YAML)).config!;
+  const config = validateConfig(parse(YAML), TEST_BASE).config!;
   return {
     version: 1,
     runId: 'r1',
@@ -172,7 +175,7 @@ const overridden = (more: object = {}): m.PrResult => ({ status: 'ready', number
 /** Bead 1 in the pull_request stage, with no-mistakes' results fed in. */
 function inPr() {
   const s = run({ '1': [] });
-  s.config = validateConfig(parse(`${YAML}pull_requests: { enabled: true }\n`)).config!;
+  s.config = validateConfig(parse(`${YAML}pull_requests: { enabled: true }\n`), TEST_BASE).config!;
   const t = s.tickets['1']!;
   m.goTo(s, t, 'review', 0, 'gates');
   const feed = (r: m.PrResult) => {
