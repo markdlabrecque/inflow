@@ -1,6 +1,6 @@
 {
   "name": "inflow",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "inflow for Claude Code: /inflow:plan writes a beads task graph, /inflow:make runs it",
   "license": "Apache-2.0",
