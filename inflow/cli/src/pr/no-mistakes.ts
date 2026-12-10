@@ -12,7 +12,11 @@ export type NoMistakesRun = {
   /** Set while the run waits at a gate for a decision, such as "parked 12s". */
   awaiting: string | null;
   steps: NoMistakesStep[];
+  /** Only an ended run has one. */
   outcome: string | null;
+  /** Why a failing test or CI was accepted. */
+  testOverrideReason: string | null;
+  ciOverrideReason: string | null;
 };
 
 export type NoMistakesStatus = {
@@ -22,17 +26,25 @@ export type NoMistakesStatus = {
   recoverCustody: boolean;
 };
 
-export type Finding = { id: string; action: 'auto-fix' | 'no-op' | 'ask-user'; severity: string; file?: string; line?: number; description: string };
-export type Round = { round: number; findings: Finding[]; selected_finding_ids?: string[]; selection_source?: string; user_findings?: unknown[] };
+export type Finding = { id: string; /** Blank for a failed test or lint command. */ action: 'auto-fix' | 'no-op' | 'ask-user' | ''; severity: string; file?: string; line?: number; description: string };
+export type Round = { round: number; findings: Finding[]; selected_finding_ids?: string[]; selection_source?: string; user_findings?: unknown[]; /** Seconds since 1970. */ created_at?: number };
 
 /** A finding with where it was raised: ids are only unique within a round. */
 export type OpenFinding = Finding & { step: string; round: number; runId: string };
 
-const ENDED = ['completed', 'passed', 'failed', 'cancelled', 'canceled', 'aborted'];
+/** A step that did not pass and was let through. head is the commit the run ended on. */
+export type Override = { step: string; round: number; runId: string; head: string | null; /** What no-mistakes noted. */ reason: string | null; description: string };
+
+const ENDED = ['completed', 'passed', 'failed', 'cancelled', 'canceled', 'aborted', 'handed_off', 'checks_passed', 'ci_monitor_interrupted'];
 const ENDED_OUTCOMES = ['failed', 'cancelled', 'canceled', 'aborted'];
 
-/** Whether the daemon still works on the run. It stays active after checks pass, watching the pull request. */
+/** Whether the daemon still works on the run. It stays active after checks pass, watching the pull request, until "axi handoff". */
 export const isActive = (run: NoMistakesRun) => !ENDED.includes(run.status) && !ENDED_OUTCOMES.includes(run.outcome ?? '');
+
+const PASSED = ['passed', 'checks-passed', 'handed-off', 'passed-with-override'];
+
+/** Whether the run ended with every check passed or overridden. overriddenSteps says which were overridden. */
+export const endedWell = (run: NoMistakesRun) => !isActive(run) && PASSED.includes(run.outcome ?? run.status.replaceAll('_', '-'));
 
 function unquote(raw: string): string {
   const s = raw.trim();
@@ -90,6 +102,8 @@ export function parseStatus(text: string): NoMistakesStatus {
       awaiting: value(fields.awaiting_agent),
       steps,
       outcome: value(top.outcome),
+      testOverrideReason: value(fields.test_override_reason ?? top.test_override_reason),
+      ciOverrideReason: value(top.ci_override_reason ?? fields.ci_override_reason),
     },
     recoverCustody,
   };
@@ -117,6 +131,33 @@ export function unfixedAskUser(rounds: Round[]): (Finding & { round: number })[]
       .filter((f) => !later.some((l) => (l.findings ?? []).some((x) => same(x, f) && (selected(l, x) || x.action === 'ask-user'))))
       .map((f) => ({ ...f, round: r.round }));
   });
+}
+
+/**
+ * The steps that did not pass and were let through, one entry each: those with an override reason, and any except
+ * review whose last round has a finding that is not no-op and was not selected for a fix. An approved lint failure shows
+ * only there. When the run says something was overridden and nothing shows what, the entry's step is "override".
+ */
+export function overriddenSteps(run: NoMistakesRun, rounds: (step: string) => Round[]): Override[] {
+  const reasons: Record<string, string | null> = { test: run.testOverrideReason, ci: run.ciOverrideReason };
+  const ran = run.steps.filter((s) => s.status !== 'pending' && s.status !== 'skipped').map((s) => s.step);
+  const found = [...new Set([...ran, ...Object.keys(reasons).filter((s) => reasons[s])])].flatMap((step): Override[] => {
+    if (step === 'review') return [];
+    const reason = reasons[step] ?? null;
+    const last = rounds(step).at(-1);
+    const open = (last?.findings ?? []).filter((f) => f.action !== 'no-op' && !(last!.selected_finding_ids ?? []).includes(f.id));
+    if (!reason && !open.length) return [];
+    const description = open.map((f) => f.description).join('\n') || `The ${step} step did not pass.`;
+    return [{ step, round: last?.round ?? 0, runId: run.id, head: run.head, reason, description }];
+  });
+  if (found.length || run.outcome !== 'passed-with-override') return found;
+  return [{ step: 'override', round: 0, runId: run.id, head: run.head, reason: null, description: 'no-mistakes passed with an override, but does not show which step was overridden.' }];
+}
+
+/** Whether a CI repair was pushed after the last test round: no-mistakes does not review or test one. Without times to compare, it counts as unchecked. */
+export function uncheckedRepair(ci: Round[], test: Round[]): boolean {
+  const tested = test.at(-1)?.created_at ?? NaN;
+  return ci.some((r) => !!r.selected_finding_ids?.length && !((r.created_at ?? NaN) < tested));
 }
 
 const said = (r: ExecResult) => (r.stderr.trim() || r.stdout.trim()).slice(-2000);
@@ -156,6 +197,18 @@ export class NoMistakes {
   start(base: string, intentFile: string): string | null {
     const r = this.axi(['run', '--base-branch', base, '--intent-file', intentFile, '--wait', '10s'], 5 * 60_000);
     return r.code === 0 ? null : said(r) || `exit code ${r.code}`;
+  }
+
+  /** End a run that watches a green pull request, leaving the pull request open. Returns why it was refused, or null. */
+  handoff(): string | null {
+    try {
+      const r = this.axi(['handoff']);
+      return r.code === 0 ? null : said(r) || `exit code ${r.code}`;
+    } catch (e) {
+      // It hung. The next look shows whether it worked.
+      if (!(e instanceof InflowError) || e.kind !== 'exec_failed') throw e;
+      return e.message;
+    }
   }
 
   abort(runId: string): ExecResult {

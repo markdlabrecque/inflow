@@ -66,17 +66,20 @@ test('drop stops a pr drive that still waits, and so does a second drive', async
   saveState(s);
   const busy = { status: statusText({ head: s.head, pr: '', steps: { review: 'running', test: 'pending', pr: 'pending', ci: 'pending' } }), prs: [] };
   s.script({ after: [busy] });
-  const start = async () => {
+  const start = () => {
     const child = spawn(process.execPath, [INFLOW_BIN, 'pr', 'drive', '--run-id', RUN, '--bead', BEAD, '--integration-branch', 'main'], { cwd: s.repo, stdio: ['ignore', 'pipe', 'inherit'] });
     const result = { out: '' };
     child.stdout.on('data', (d) => (result.out += d));
-    const seen = s.calls().length;
-    while (s.calls().length < seen + 5 && child.exitCode === null) await sleep(20);
-    return { result, closed: once(child, 'close') };
+    return { child, result, closed: once(child, 'close') };
   };
-  const first = await start();
-  const second = await start();
+  const first = start();
+  while (s.calls().length < 5 && first.child.exitCode === null) await sleep(20);
+  const second = start();
   await first.closed;
+  // Each look asks no-mistakes, then gh. After its second look the drive sleeps, so it can't read the scene set below.
+  const looks = () => s.calls('gh').filter((c) => c.startsWith('pr list')).length;
+  const seen = looks();
+  while (looks() < seen + 2 && second.child.exitCode === null) await sleep(20);
   assert.equal(JSON.parse(first.result.out).status, 'stopped');
   s.script({ before: busy, after: [{ status: statusText({ ...CANCELLED, head: s.head }), prs: [] }] });
   assert.deepEqual(drop(s).warnings, []);
@@ -110,22 +113,19 @@ test('unfixedAskUser: declined, approved, fixed later, and left out of an automa
   assert.deepEqual(ids({ round: 1, findings: [f1], selection_source: 'auto_fix' }), ['1:f1']);
 });
 
-test('drive lists unfixed findings when ready, and for an override until state.json has the person\'s decision', async () => {
+test('drive lists unfixed findings and overridden steps when ready, and copies the saved decisions', async () => {
   const s = await setup();
   const drive = () => driveBead({ ...s.args, integrationBranch: 'main', pollMs: 5, settleMs: 0, maxMs: 20_000 }) as Promise<any>;
   const steps = Object.fromEntries(['intent', 'rebase', 'document', 'lint', 'push', 'ci'].map((x) => [x, 'skipped']));
   s.script({ after: [{ status: statusText({ head: s.head, outcome: 'passed-with-override', steps }), prs: [pr(s.head)] }] });
   const plain = await drive();
-  assert.deepEqual([plain.status, plain.unfixed.map((f: any) => f.id)], ['failed', ['override']]);
+  assert.deepEqual([plain.status, plain.unfixed, plain.overrides.map((o: any) => o.step)], ['ready', undefined, ['override']]);
+  saveState(s, [{ by: 'person', runId: 'nm-1', step: 'review', round: 1, id: 'f1', note: 'fine' }]);
   s.script({ rounds: { rounds: [{ round: 1, findings: [finding('f1')] }] } });
   const r = await drive();
-  assert.equal(r.status, 'failed');
-  assert.deepEqual(r.unfixed[0], { ...finding('f1'), round: 1, step: 'review', runId: 'nm-1' });
-  saveState(s, [{ by: 'person', runId: 'nm-1', step: 'review', round: 1, id: 'f1', note: 'fine' }]);
-  const ready = await drive();
-  assert.deepEqual([ready.status, ready.unfixed.map((f: any) => f.step)], ['ready', ['review', 'test', 'pr']]);
+  // A finding of an overridden step is covered by the override.
+  assert.deepEqual(r.unfixed, [{ ...finding('f1'), round: 1, step: 'review', runId: 'nm-1' }]);
+  assert.deepEqual(r.overrides.map((o: any) => o.step), ['test', 'pr']);
   assert.equal(s.record().decisions[0]!.note, 'fine');
-  rmSync(join(s.bin, 'rounds'));
-  assert.equal((await drive()).unfixed, undefined);
   assert.equal(existsSync(join(s.dir, 'drive.pid')), false);
 });

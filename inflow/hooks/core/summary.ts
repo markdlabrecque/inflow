@@ -24,11 +24,18 @@ export function keptLines(ts: Ticket[]): string[] {
 export function personLines(t: Ticket): string[] {
   const open = t.status === 'escalated' ? t.escalation?.needsPerson : undefined;
   if (!open?.length) return [];
-  return [`${t.ref} needs the person's decision on:`, ...open.flatMap(findingLines)];
+  const step = t.escalation!.failedStep?.step;
+  return [
+    `${t.ref} needs the person's decision on:`,
+    ...open.flatMap(findingLines),
+    ...(step
+      ? [`Only "/inflow resolve ${t.iid} approve [reason]", or the resolve tool's approve once the person said so, accepts the ${step === 'override' ? 'step' : `${step} step`} as it is, for this no-mistakes run and commit only. Retry never does. The reason is published on the pull request.${step === 'ci' ? ' The checks on GitHub still have to pass on this commit before the bead merges.' : ''}`]
+      : []),
+  ];
 }
 
 const ASK_PERSON =
-  'Do not decide these findings yourself. Call the resolve tool with ask_user, then ask the person, giving them each finding word for word. Until then retry, goto, block and drop are refused. Pass their answer on as guidance.';
+  'Do not decide these findings yourself. Call the resolve tool with ask_user, then ask the person, giving them each finding word for word. Until then retry, approve, goto, block and drop are refused. Pass their answer on as guidance, or as the reason of an approve when they accept a failed step.';
 
 const ordered = (s: RunState) => s.order.map((i) => s.tickets[i]!);
 

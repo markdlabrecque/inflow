@@ -50,7 +50,7 @@ test('renderEvidence says None where there is nothing, and adds the merge after 
   assert.doesNotMatch(text, /After the merge/);
   const after = renderEvidence({ gates: [], steps: [], decisions: [], merge: { mergeCommit: SHA, mergeGates: [] } });
   assert.match(after, new RegExp(`Merge commit: \`${SHA}\``));
-  assert.match(after, /combined code: None/);
+  assert.match(after, /merged content: None/);
 });
 
 const round = { round: 1, findings: [{ id: 'f1', action: 'ask-user', severity: 'high', file: 'a.ts', line: 3, description: 'Deletes old rows. Keep them?' }, { id: 'f2', action: 'auto-fix', severity: 'low', description: 'Typo' }] };
@@ -106,7 +106,7 @@ test('after the merge the same comment has the merge commit and the gates that p
   assert.deepEqual([r.json.status, r.json.created], ['ok', false]);
   assert.equal(comments(s).length, 1);
   assert.match(comments(s)[0]!.body, new RegExp(`Merge commit: \`${commit}\``));
-  assert.match(comments(s)[0]!.body, /combined code: test\n/);
+  assert.match(comments(s)[0]!.body, /merged content: test\n/);
 });
 
 const ask = (id: string, description: string) => ({ id, action: 'ask-user' as const, severity: 'high', description });
@@ -114,28 +114,39 @@ const person = (step: string, round: number, id: string, description: string, no
 
 test('an ask-user finding left unfixed is an exception, with the person who decided it', () => {
   const steps = [{ step: 'test', rounds: [{ round: 1, findings: [ask('test-1', 'Slow test')] }] }];
-  const text = renderEvidence({ gates: [], steps, decisions: [person('test', 1, 'test-1', 'Slow test', 'Fine for now')], nmRun: 'nm-1', outcome: 'passed-with-override' });
+  const text = renderEvidence({ gates: [], steps, decisions: [person('test', 1, 'test-1', 'Slow test', 'Fine for now')], nmRun: 'nm-1' });
   assert.match(text, /### Approved exceptions\n- test round 1: Slow test: left unfixed, the person decided: Fine for now\n$/);
 });
 
-test('with passed-with-override, the person\'s decisions in the run are the exceptions; a decision to fix is not', () => {
-  const steps = [{ step: 'test', rounds: [{ round: 1, findings: [ask('test-1', 'Flaky'), ask('test-2', 'Wrong total')], selected_finding_ids: ['test-2'] }] }];
-  const decisions = [person('test', 1, 'test-1', 'Flaky', 'Approve it'), person('test', 1, 'test-2', 'Wrong total', 'fix it'), person('test', 1, 'test-1', 'Flaky', 'old run', 'nm-0')];
-  const text = renderEvidence({ gates: [], steps, decisions, nmRun: 'nm-1', outcome: 'passed-with-override' });
-  assert.match(section(text), /test round 1: Flaky: left unfixed, the person decided: Approve it/);
-  assert.doesNotMatch(section(text), /Wrong total|old run/);
-  const gone = renderEvidence({ gates: [], steps: [{ step: 'test', rounds: [] }], decisions: [person('test', 1, 'test-9', 'Slow', 'ok')], nmRun: 'nm-1', outcome: 'passed-with-override' });
-  assert.match(gone, /test round 1: Slow: approved by the person\. Reason: ok/);
-  const none = renderEvidence({ gates: [], steps: [{ step: 'test', rounds: [] }], decisions, nmRun: 'nm-1', outcome: 'checks-passed' });
-  assert.match(none, /### Approved exceptions\n- None/);
-  const override = renderEvidence({ gates: [], steps: [], decisions: [{ ...person('override', 0, 'override', 'The test step was approved', 'Flaky on CI') }], nmRun: 'nm-1', outcome: 'passed-with-override' });
-  assert.match(override, /- The test step was approved: approved by the person\. Reason: Flaky on CI/);
+const approval = (step: string, note: string, head: string, runId = 'nm-1') => ({ ...person(step, 1, step, `${step} failed`, note, runId), approved: true, head });
+const override = (step: string, more: object = {}) => ({ step, round: 1, runId: 'nm-1', head: SHA, reason: null, description: `${step} failed`, ...more });
+
+test('every overridden step is listed with its commit, who approved it and why, and so are approvals of earlier commits', () => {
+  const old = '2'.repeat(40);
+  const steps = [{ step: 'lint', rounds: [{ round: 1, findings: [ask('lint-1', 'lint failed')] }] }];
+  const decisions = [approval('test', 'Flaky', SHA), approval('test', 'First try', old, 'nm-0'), person('lint', 1, 'lint-1', 'lint failed', 'retry, with no comment')];
+  const text = renderEvidence({ gates: [], steps, decisions, nmRun: 'nm-1', overrides: [override('test', { reason: 'known flake' }), override('lint')] });
+  assert.equal(
+    section(text),
+    [
+      `- test step did not pass on commit \`${SHA}\`: test failed (no-mistakes noted: known flake): approved by the person. Reason: Flaky`,
+      `- lint step did not pass on commit \`${SHA}\`: lint failed: not approved by the person`,
+      `- test step did not pass on commit \`${old}\` (no-mistakes run nm-0): test failed: approved by the person. Reason: First try`,
+      '',
+    ].join('\n'),
+  );
+  assert.doesNotMatch(text.split('### Approved exceptions')[0]!, /First try|Flaky/);
+  // An approval for another commit or run is not this one's.
+  for (const d of [approval('test', 'x', old), approval('test', 'x', SHA, 'nm-0'), approval('lint', 'x', SHA)]) {
+    assert.match(section(renderEvidence({ gates: [], steps: [], decisions: [d], nmRun: 'nm-1', overrides: [override('test')] })), /test failed: not approved by the person/);
+  }
+  assert.match(section(renderEvidence({ gates: [], steps: [], decisions: [], nmRun: 'nm-1', overrides: [override('override')] })), /^- a step did not pass on commit/);
 });
 
 test('a decision from an earlier no-mistakes run is not shown as the decision on this run\'s finding', () => {
   const steps = [{ step: 'review', rounds: [{ round: 1, findings: [ask('review-1', 'drops the users table')] }] }];
   const decisions = [person('review', 1, 'review-1', 'Rename the flag?', 'Keep the name.', 'nm-1')];
-  const text = renderEvidence({ gates: [], steps, decisions, nmRun: 'nm-2', outcome: null });
+  const text = renderEvidence({ gates: [], steps, decisions, nmRun: 'nm-2' });
   assert.match(text, /review round 1: drops the users table \(high\): no decision recorded/);
   assert.match(text, /review round 1 \(earlier no-mistakes run nm-1\): Rename the flag\?: decided by the person: Keep the name\./);
   assert.doesNotMatch(text, /drops the users table[^\n]*Keep the name/);
@@ -147,24 +158,9 @@ test('a finding raised again shows the person\'s latest decision, not the agent\
   const rounds = [1, 2, 3, 4].map((n) => ({ round: n, findings: [ask(`review-${n}`, 'Drop rows?')], ...(n < 4 ? { selected_finding_ids: [`review-${n}`] } : {}) }));
   const agent = { ...person('review', 1, 'review-1', 'Drop rows?', 'fix, keep the rows'), by: 'agent' as const };
   const decisions = [agent, person('review', 2, 'review-2', 'Drop rows?', 'Not sure yet'), person('review', 3, 'review-3', 'Drop rows?', 'Leave it, dropping is intended')];
-  const text = renderEvidence({ gates: [], steps: [{ step: 'review', rounds }], decisions, nmRun: 'nm-1', outcome: 'checks-passed' });
+  const text = renderEvidence({ gates: [], steps: [{ step: 'review', rounds }], decisions, nmRun: 'nm-1' });
   assert.match(text, /review round 4: Drop rows\? \(high\): decided by the person: Leave it/);
   assert.equal(section(text), '- review round 4: Drop rows?: left unfixed, the person decided: Leave it, dropping is intended\n');
-});
-
-test('a person\'s "Fix it" is no exception whatever the finding\'s action; approving it in a later round is', () => {
-  const auto = (id: string, description: string) => ({ id, action: 'auto-fix' as const, severity: 'high', description });
-  const base = { gates: [], nmRun: 'nm-1', outcome: 'passed-with-override' };
-  const first = { round: 1, findings: [auto('test-1', 'Total is wrong')], selected_finding_ids: ['test-1'] };
-  const fix = person('test', 1, 'test-1', 'Total is wrong', 'Fix it');
-  // Round 2 uses the same id for another finding.
-  const other = renderEvidence({ ...base, steps: [{ step: 'test', rounds: [first, { round: 2, findings: [auto('test-1', 'Flaky')] }] }], decisions: [fix, person('test', 2, 'test-1', 'Flaky', 'Approve')] });
-  assert.equal(section(other), '- test round 2: Flaky: approved by the person. Reason: Approve\n');
-  const again = [first, { round: 2, findings: [auto('test-1', 'Total is wrong')] }];
-  const later = renderEvidence({ ...base, steps: [{ step: 'test', rounds: again }], decisions: [fix, person('test', 2, 'test-1', 'Total is wrong', 'Approve after all')] });
-  assert.equal(section(later), '- test round 2: Total is wrong: approved by the person. Reason: Approve after all\n');
-  // An override never reads as None.
-  assert.match(section(renderEvidence({ ...base, steps: [{ step: 'test', rounds: again }], decisions: [fix] })), /^- no-mistakes passed with an override, but no recorded decision/);
 });
 
 test('addMerge keeps the text and replaces an earlier merge section', () => {
@@ -172,16 +168,19 @@ test('addMerge keeps the text and replaces an earlier merge section', () => {
   const once = addMerge(before, { mergeCommit: 'abc', mergeGates: [] });
   assert.ok(once.startsWith(before.trimEnd()));
   const twice = addMerge(once, { mergeCommit: SHA, mergeGates: ['test'] });
-  assert.equal(twice, `${before}\n### After the merge\n- Merge commit: \`${SHA}\`\n- Gates that passed on the combined code: test\n`);
+  assert.equal(twice, `${before}\n### After the merge\n- Merge commit: \`${SHA}\`\n- Gates that passed on the merged content: test\n`);
 });
 
 test('approved exceptions stay after the merge when no-mistakes can no longer be read', async () => {
   const s = await setup();
-  prepare(s, { outcome: 'passed-with-override' });
-  s.writeRecord({ ...s.record(), decisions: [person('test', 1, 'test', 'The test step stopped', 'Approve, flaky')] });
+  // A handed-off run never says it passed with an override: its rounds do.
+  prepare(s, { outcome: 'handed-off' });
+  writeFileSync(join(s.bin, 'before'), statusText({ outcome: 'handed-off', head: SHA }));
+  writeFileSync(join(s.bin, 'rounds-test'), JSON.stringify({ rounds: [{ round: 1, findings: [{ id: 'test-1', action: '', severity: 'high', description: 'test failed' }], selected_finding_ids: [], selection_source: 'user_declined' }] }));
+  s.writeRecord({ ...s.record(), decisions: [approval('test', 'Approve, flaky', SHA)] });
   assert.equal(evidence(s).code, 0);
   const before = comments(s)[0]!.body;
-  assert.match(before, /The test step stopped: approved by the person\. Reason: Approve, flaky/);
+  assert.match(section(before), /test step did not pass on commit `1+`: test failed: approved by the person\. Reason: Approve, flaky/);
   writeFileSync(join(s.bin, 'before'), statusText(null));
   writeFileSync(join(s.bin, 'rounds-review'), 'not json');
   assert.equal(evidence(s, '--merge-commit', SHA).code, 0);
@@ -190,8 +189,8 @@ test('approved exceptions stay after the merge when no-mistakes can no longer be
   // With no earlier comment, what is unknown is not called None.
   writeFileSync(join(s.bin, 'comments.json'), '[]');
   assert.equal(evidence(s, '--merge-commit', SHA).code, 0);
-  assert.match(section(comments(s)[0]!.body), /^- review: could not be read \(no-mistakes reports no run/);
-  assert.match(comments(s)[0]!.body, /The test step stopped: decided by the person: Approve, flaky/);
+  assert.match(section(comments(s)[0]!.body), /^- review: could not be read \(no-mistakes reports no run/m);
+  assert.match(section(comments(s)[0]!.body), /test step did not pass on commit `1+` .*approved by the person\. Reason: Approve, flaky/);
 });
 
 test('before the merge, a run that can not be read, is missing or is another one fails the command', async () => {
@@ -211,11 +210,12 @@ test('before the merge, a run that can not be read, is missing or is another one
 test('an exception in a step other than review and test is listed', async () => {
   const s = await setup();
   prepare(s);
-  writeFileSync(join(s.bin, 'rounds-document'), JSON.stringify({ rounds: [{ round: 1, findings: [ask('document-1', 'README is out of date')] }] }));
+  // Declined in round 1, so round 2 no longer raises it: the step passed in the end.
+  writeFileSync(join(s.bin, 'rounds-document'), JSON.stringify({ rounds: [{ round: 1, findings: [ask('document-1', 'README is out of date')] }, { round: 2, findings: [] }] }));
   s.writeRecord({ ...s.record(), decisions: [person('document', 1, 'document-1', 'README is out of date', 'Later')] });
   assert.equal(evidence(s).code, 0);
   const body = comments(s)[0]!.body;
-  assert.match(body, /- document: 1 round, 1 finding /);
+  assert.match(body, /- document: 2 rounds, 1 finding /);
   assert.doesNotMatch(body, /- lint: (no|\d+) round/);
   assert.match(section(body), /- document round 1: README is out of date: left unfixed, the person decided: Later/);
 });

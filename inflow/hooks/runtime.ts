@@ -5,19 +5,29 @@ import type { Config } from '../cli/src/config-types.ts';
 import * as m from './core/machine.ts';
 import { bump, closeBoard } from './board-state.ts';
 import { blockReason, completeText, escalationText, haltedText, personLines, type FinishOutcome } from './core/summary.ts';
-import { agentPrompt, agentTypeName, AGENT_SYSTEM_PROMPT, handoffDir, runDir, worktree } from './core/prompt.ts';
+import { agentPrompt, agentTypeName, AGENT_SYSTEM_PROMPT, handoffDir, reportReminder, runDir, worktree } from './core/prompt.ts';
 import type { Group } from './core/groups.ts';
-import type { RunState, Ticket, TicketStatus } from './core/state.ts';
+import { isOver, type RunState, type Ticket, type TicketStatus } from './core/state.ts';
 
 export type InflowOut = { code: number; out: any };
 
 export const rt: {
   state: RunState | null;
+  /** This session owns the run in `state` (owner.ts). Without it the run is only shown: nothing changes or saves it. */
+  owned?: boolean;
+  /** The checkout's run, when it is live in another session; `state` is then null. */
+  watched?: { runId: string; root: string; branch: string; pid: number | null } | null;
   nodeBin: string | null;
   reportTool: string | null;
   agentTypes: Record<string, string>;
   timers: Record<string, Timer>;
   chain: Promise<unknown>;
+  /** Steps whose work is running in this session now. A resume leaves them alone. */
+  busy: Set<object>;
+  /** Why the last save failed; null once a save works again. */
+  saveError?: string | null;
+  /** The message about a save failure, while the person has not got it yet. */
+  saveNotice?: string | null;
   /** Bead writes, one at a time. */
   beadChain: Promise<unknown>;
   /** The plugin environment for CLI calls; undefined until first asked. */
@@ -28,7 +38,7 @@ export const rt: {
   cliChain?: Promise<unknown>;
   /** An approved plan shown on the board, nothing started. */
   planned: { epic: string; title: string; branch: string | null; beads: { id: string; title: string; group: Group }[] } | null;
-} = { state: null, nodeBin: null, reportTool: null, agentTypes: {}, timers: {}, chain: Promise.resolve(), beadChain: Promise.resolve(), pending: null, planned: null };
+} = { state: null, nodeBin: null, reportTool: null, agentTypes: {}, timers: {}, chain: Promise.resolve(), busy: new Set(), beadChain: Promise.resolve(), pending: null, planned: null };
 
 export const runsRoot = (root: string) => `${root}/.claude/inflow-runs`;
 export const activeFile = (root: string) => `${runsRoot(root)}/active`;
@@ -38,12 +48,12 @@ export const stateFile = (s: RunState) => `${runDir(s)}/state.json`;
 async function nodeBin($: Engine): Promise<string> {
   if (rt.nodeBin) return rt.nodeBin;
   try {
-    const r = await $.process.run(['node', '--version'], { timeoutMs: 10_000 });
+    const r = await $.process.run(['node', '--version'], { cwd: '/', timeoutMs: 10_000 });
     if (r.exitCode === 0) return (rt.nodeBin = 'node');
   } catch {
     // Not on PATH.
   }
-  const r = await $.process.run(['/bin/zsh', '-lic', 'command -v node'], { timeoutMs: 20_000 });
+  const r = await $.process.run(['/bin/zsh', '-lic', 'command -v node'], { cwd: '/', timeoutMs: 20_000 });
   const found = r.stdout.trim().split('\n').pop() ?? '';
   if (r.exitCode !== 0 || !found.startsWith('/')) throw new Error('inflow: cannot find node (22.18 or later) on PATH');
   return (rt.nodeBin = found);
@@ -71,7 +81,7 @@ export async function pluginEnv($: Engine): Promise<Record<string, string> | nul
 export async function inflow($: Engine, root: string, args: string[]): Promise<InflowOut> {
   const node = await nodeBin($);
   const env = await pluginEnv($);
-  const stream = $.process.spawn({ argv: [node, `${$.plugin.root}/cli/bin/inflow.ts`, ...args, '--repo', root], ...(env ? { env } : {}) });
+  const stream = $.process.spawn({ argv: [node, `${$.plugin.root}/cli/bin/inflow.ts`, ...args, '--repo', root], cwd: root, ...(env ? { env } : {}) });
   let stdout = '';
   let stderr = '';
   for await (const chunk of stream) {
@@ -88,18 +98,42 @@ export async function inflow($: Engine, root: string, args: string[]): Promise<I
 
 export const inflowError = (r: InflowOut) => r.out?.error?.message ?? `inflow exited with ${r.code}`;
 
-export async function mkdirs($: Engine, dir: string) {
-  await $.process.run(['mkdir', '-p', dir], { timeoutMs: 10_000 });
+let saving: Promise<unknown> = Promise.resolve();
+/**
+ * Replace state.json in one step, so a crash never leaves half a file. One save at a time: they share the temporary
+ * file. $.fs.write creates the folders it needs.
+ */
+export function save($: Engine, s: RunState): Promise<void> {
+  const work = saving.then(async () => {
+    const tmp = `${stateFile(s)}.tmp`;
+    await $.fs.write(tmp, JSON.stringify(s, null, 2) + '\n');
+    await $.fs.rename(tmp, stateFile(s));
+  });
+  saving = work.catch(() => undefined);
+  return work;
 }
 
-export async function save($: Engine, s: RunState) {
-  await mkdirs($, runDir(s));
-  await $.fs.write(stateFile(s), JSON.stringify(s, null, 2) + '\n');
+/** Save, trying 3 times with waits of 1s and 3s. Null when it worked, else the last error's message. */
+export async function saveWithRetry($: Engine, s: RunState): Promise<string | null> {
+  const waits = [1000, 3000];
+  for (let i = 0; ; i++) {
+    try {
+      await save($, s);
+      return (rt.saveError = null);
+    } catch (e) {
+      if (i >= waits.length) return (rt.saveError = (e as Error).message || String(e));
+      await $.clock.sleep(waits[i]!);
+    }
+  }
 }
 
-export async function loadActive($: Engine, root: string): Promise<RunState | null> {
+/** The run the checkout's active file names. */
+export async function activeRunId($: Engine, root: string): Promise<string | null> {
   if (!(await $.fs.exists(activeFile(root)))) return null;
-  const runId = (await $.fs.read(activeFile(root))).trim();
+  return (await $.fs.read(activeFile(root))).trim() || null;
+}
+
+export async function loadRun($: Engine, root: string, runId: string): Promise<RunState | null> {
   const file = `${runsRoot(root)}/${runId}/state.json`;
   if (!(await $.fs.exists(file))) return null;
   return JSON.parse(await $.fs.read(file)) as RunState;
@@ -134,7 +168,7 @@ const counts = (s: RunState) => {
 
 export function statusLine(s: RunState): string {
   const c = counts(s);
-  const parts = (['active', 'merging', 'waiting', 'escalated', 'blocked', 'merged', 'dropped'] as TicketStatus[])
+  const parts = (['active', 'merging', 'waiting', 'escalated', 'blocked', 'merged', 'dropped', 'cancelled'] as TicketStatus[])
     .filter((k) => c[k])
     .map((k) => `${c[k]} ${k}`);
   return `inflow ${s.runId}${s.status === 'running' ? '' : ` (${s.status})`}: ${parts.join(' · ')}`;
@@ -145,14 +179,18 @@ export function board(s: RunState): string {
   for (const iid of s.order) {
     const t = s.tickets[iid]!;
     let where = '';
+    const behind = m.waitsBehind(s, t);
     if (t.status === 'waiting') where = m.waitingFor(s, t);
     else if (t.status === 'escalated') where = `${t.status} at ${t.escalation?.stage ?? 'start'}: ${t.escalation?.reason ?? ''}`;
     else if (t.status === 'merged') where = `${t.status} as ${t.mergeCommit?.slice(0, 10) ?? ''}`;
     else if (t.status === 'dropped') where = `${t.status} (${t.dropped?.reason ?? ''}; branch kept)`;
+    else if (t.status === 'cancelled') where = 'cancelled with the run';
     else if (t.status === 'blocked') {
       const reason = blockReason(t);
       where = `${t.status}${reason ? ` (${reason})` : ''} until you retry, send it to a stage or drop it`;
     }
+    else if (behind.length) where = `${t.status} in ${t.stage}, waiting for its turn behind ${behind.join(', ')}`;
+    else if (s.status === 'paused' && t.step && !t.step.launched) where = `${t.stage ?? t.step.kind}, not started (run paused)`;
     else if (t.stage) where = `${t.status} in ${t.stage}${t.visits[t.stage] ? ` (visit ${t.visits[t.stage]})` : ''}`;
     else where = t.status;
     lines.push(`- ${t.ref} ${t.title}: ${where}`);
@@ -192,23 +230,78 @@ export async function wake($: Engine, text: string): Promise<void> {
   }
 }
 
+const saveFailureText = (s: RunState, reason: string) =>
+  isOver(s)
+    ? `Inflow run ${s.runId} is ${s.status}, but a later change to its state could not be saved (${reason}).`
+    : `Inflow run ${s.runId} is paused: its state could not be saved (${reason}). Work already running keeps going, nothing new starts. Fix the problem, then run /inflow resume.`;
+
+/**
+ * Send the waiting message about a save failure, if there is one. A refused prompt keeps the message for the
+ * next turn.complete. Never awaited, like wake.
+ */
+export async function sendSaveNotice($: Engine): Promise<void> {
+  const text = rt.saveNotice;
+  if (!text) return;
+  // Taken before the first await, so two callers never both send it.
+  rt.saveNotice = null;
+  if (rt.state?.status !== 'paused') return; // Resumed meanwhile.
+  try {
+    const r = await $.prompt.submit({ text });
+    if (r && r.drop === undefined) return;
+  } catch {
+    // Refused.
+  }
+  rt.saveNotice ??= text;
+  $.ui.toast(text);
+}
+
+/** For the reply to a command or tool: the save failure going on now, or ''. The reply is then the message. */
+export function saveFailureReply(s: RunState): string {
+  if (!rt.saveError) return '';
+  rt.saveNotice = null;
+  return saveFailureText(s, rt.saveError);
+}
+
 /**
  * Change the state through the machine, save it, then start whatever the schedule says.
  * Every change goes through this queue, so changes never interleave.
+ * held: the caller is a command or tool hook, where the engine refuses a prompt. A save failure is then told by
+ * the caller's reply (saveFailureReply), or else at the next turn.complete.
  */
-export function mutate<T>($: Engine, fn: (s: RunState, now: number) => T): Promise<T | undefined> {
+export function mutate<T>($: Engine, fn: (s: RunState, now: number) => T | Promise<T>, opts: { held?: boolean } = {}): Promise<T | undefined> {
   const work = rt.chain.then(async () => {
     const s = rt.state;
-    if (!s) return undefined;
+    if (!s || !rt.owned) return undefined;
     const now = await $.clock.now();
     const before = Object.fromEntries(Object.values(s.tickets).map((t) => [t.iid, t.status]));
-    const wasComplete = s.status === 'complete';
+    const wasComplete = isOver(s);
     const wasHalted = m.isHalted(s);
-    const value = fn(s, now);
+    const value = await fn(s, now);
     const actions = m.schedule(s, now);
-    await save($, s);
+    const alreadyFailing = !!rt.saveError;
+    const failed = await saveWithRetry($, s);
+    if (failed) {
+      // Nothing was saved, so the launched work is taken back and nothing new starts until /inflow resume.
+      m.undoLaunch(s, actions);
+      if (wasComplete) {
+        // The run had already finished, and that was saved: a later failure never reopens it.
+        await bump($);
+        if (!alreadyFailing) $.ui.toast(saveFailureText(s, failed));
+        return value;
+      }
+      s.status = 'paused';
+      s.completedAt = null;
+      await bump($);
+      $.ui.status(statusLine(s));
+      // One message until a save works again.
+      if (!alreadyFailing) {
+        rt.saveNotice = saveFailureText(s, failed);
+        if (!opts.held) void sendSaveNotice($);
+      }
+      return value;
+    }
     await bump($);
-    $.ui.status(s.status === 'complete' ? undefined : statusLine(s));
+    $.ui.status(isOver(s) ? undefined : statusLine(s));
     // A run that halts gets one prompt with the summary, which covers any escalation of this change.
     const halted = !wasHalted && m.isHalted(s);
     if (halted) void wake($, haltedText(s));
@@ -263,8 +356,8 @@ function kept(s: RunState, iid: string, r: InflowOut, keepBranch: boolean): NonN
 }
 
 type CleanupPass = { runId: string; cleared: string[]; failed: Record<string, string>; warnings: Record<string, string> };
-/** wait: give GitHub and no-mistakes up to a minute per bead to show the pull request as merged. */
-type CleanupOptions = { only?: string; except?: string; wait?: boolean };
+/** wait: give GitHub and no-mistakes up to a minute per bead to show the pull request as merged. held: as for mutate. */
+type CleanupOptions = { only?: string; except?: string; wait?: boolean; held?: boolean };
 
 /**
  * Try every kept worktree again with "inflow git cleanup" (never --force). A merged bead with a pull request must be
@@ -336,15 +429,14 @@ export async function retryKeptWorktrees($: Engine, opts: CleanupOptions = {}): 
     if (!pass.cleared.length && !Object.keys(pass.failed).length) return;
     await mutate($, (st) => {
       applyPass(st, pass);
-    });
+    }, opts);
   } catch {
     // Kept worktrees stay kept.
   }
 }
 
-/** Carry out one action from the schedule and feed its result back through mutate. */
 /** Stop an agent the run no longer waits for. Best effort: the engine offers no stop of its own, so this asks TaskStop. */
-async function stopAgent($: Engine, agentId: string): Promise<void> {
+export async function stopAgent($: Engine, agentId: string): Promise<void> {
   rt.timers[agentId]?.cancel();
   delete rt.timers[agentId];
   try {
@@ -352,6 +444,27 @@ async function stopAgent($: Engine, agentId: string): Promise<void> {
   } catch {
     // Already finished, or not stoppable: its completion is ignored either way.
   }
+}
+
+/** Escalate the bead if this agent's turn runs past its stage's timeout. usedMs: time it already had, before a reload. */
+function startTimer($: Engine, s: RunState, iid: string, stage: string | null, agentId: string, usedMs = 0): void {
+  const timeoutMs = stage === null ? s.config.resolveConflicts.timeoutMs : m.isPrStage(s.config, stage) ? m.prAgentSettings(s.config).timeoutMs : s.config.stages[stage]!.timeoutMs;
+  rt.timers[agentId] = $.clock.after(usedMs ? Math.max(1000, timeoutMs - usedMs) : timeoutMs, () => {
+    delete rt.timers[agentId];
+    void mutate($, (st, now) => m.onTimeout(st, iid, agentId, now));
+  });
+}
+
+/** Continue the run: keep the agents still running, with the rest of their time, and start a new one for each that died. */
+export function continueRun($: Engine): Promise<void> {
+  return mutate($, async (s, now) => {
+    // Before the list: a reminder in flight wakes an agent the list still shows as ended.
+    const busy = new Set(rt.busy);
+    const agents = (await $.agent.list()).filter((a) => ['pending', 'running', 'waiting', 'idle'].includes(a.status));
+    for (const k of m.prepareResume(s, now, busy, agents)) {
+      if (!rt.timers[k.agentId]) startTimer($, s, k.iid, k.stage, k.agentId, k.startedAt === null ? 0 : now - k.startedAt);
+    }
+  }, { held: true });
 }
 
 /** The text of the notice that something other than the run changed beads. */
@@ -390,12 +503,55 @@ export function beadWrite($: Engine, root: string, args: string[]): Promise<Infl
   return work;
 }
 
+export const CANCEL_REASON = 'the run was cancelled';
+
+/**
+ * Throw away a cancelled bead's work: stop its no-mistakes run and close its pull request, force-remove its
+ * worktree, delete its branch (merged or not) and put its bead back to open. Every step is tried; the
+ * warnings say what was not done.
+ */
+export async function discardBead($: Engine, s: RunState, iid: string, pr: boolean): Promise<string[]> {
+  const root = s.integration.root;
+  const run = ['--run-id', s.runId, '--bead', iid];
+  const warnings: string[] = [];
+  const attempt = async (what: string, args: string[], write = false) => {
+    try {
+      const r = write ? await beadWrite($, root, args) : await inflow($, root, args);
+      if (r.code !== 0) warnings.push(`${what}: ${inflowError(r)}`);
+      return r;
+    } catch (e) {
+      warnings.push(`${what}: ${(e as Error).message}`);
+      return null;
+    }
+  };
+  if (pr) {
+    const dropped = await attempt('its no-mistakes run and pull request were not stopped', ['pr', 'drop', ...run, '--reason', CANCEL_REASON]);
+    if (dropped?.code === 0 && Array.isArray(dropped.out?.warnings)) warnings.push(...dropped.out.warnings.map(String));
+  }
+  await attempt('its worktree and branch were not removed', ['git', 'cleanup', ...run, '--integration-branch', s.integration.branch, '--force', '--discard-branch']);
+  await attempt('its bead was not put back to open', ['beads', 'release', '--bead', iid, '--reason', `Cancelled with inflow run ${s.runId}; its branch was deleted.`], true);
+  return warnings;
+}
+
+/** Take the in-progress label off a ticket of a cancelled run. A warning when it failed, else null. */
+export async function unlabelCancelled($: Engine, s: RunState, ticket: string): Promise<string | null> {
+  try {
+    const r = await inflow($, s.integration.root, ['tracker', 'label', '--ticket', ticket, '--event', 'dropped']);
+    return r.code === 0 ? null : `in-progress label not removed from ${ticket}: ${inflowError(r)}`;
+  } catch (e) {
+    return `in-progress label not removed from ${ticket}: ${(e as Error).message}`;
+  }
+}
+
+/** Carry out one action from the schedule and feed its result back through mutate. */
 export async function execute($: Engine, a: m.Action): Promise<void> {
   const s = rt.state;
   if (!s) return;
   const root = s.integration.root;
   if (a.kind === 'stop') return stopAgent($, a.agentId);
   const run = ['--run-id', s.runId, '--bead', a.iid];
+  const step = s.tickets[a.iid]?.step;
+  if (step) rt.busy.add(step);
   try {
     switch (a.kind) {
       case 'start': {
@@ -424,6 +580,7 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
           if (startFailed) (st.tickets[a.iid]!.labelFailures ??= []).push('start');
           m.onStarted(st, a.iid, result, now);
         });
+        if (s.status === 'cancelled') await discardStarted($, s, a.iid, a.label);
         return;
       }
 
@@ -447,30 +604,41 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
         }
         let head: string | null = null;
         try {
-          const r = await $.process.run(['git', '-C', worktree(s, a.iid), 'rev-parse', 'HEAD'], { timeoutMs: 10_000 });
+          const r = await $.process.run(['git', '-C', worktree(s, a.iid), 'rev-parse', 'HEAD'], { cwd: '/', timeoutMs: 10_000 });
           if (r.exitCode === 0) head = String(r.stdout ?? '').trim() || null;
         } catch {
           // HEAD unreadable: the passed-gates note is left out.
         }
-        const prompt = agentPrompt({ s, t, stage: a.stage, visit: a.visit, outcomes: m.allowedOutcomes(s.config, t), handoffFiles, nudge: a.nudge, head });
+        const prompt = agentPrompt({ s, t, stage: a.stage, visit: a.visit, outcomes: m.allowedOutcomes(s.config, t), handoffFiles, nudge: a.nudge, interrupted: a.interrupted, head });
         const spawned = await $.agent.spawn({
           subagentType: type,
           prompt,
-          description: `${t.ref} ${a.stage ?? 'resolve_conflicts'}`,
+          description: m.agentDescription(t, a.stage, a.visit),
           cwd: worktree(s, a.iid),
           ...(a.model ? { model: a.model } : {}),
         });
         if (spawned.deny || !spawned.agentId) throw new Error(`the agent was not started: ${spawned.deny ?? 'no agent id'}`);
         const agentId = spawned.agentId;
-        const timeoutMs = a.stage === null ? s.config.resolveConflicts.timeoutMs : isPr ? m.prAgentSettings(s.config).timeoutMs : s.config.stages[a.stage]!.timeoutMs;
-        rt.timers[agentId] = $.clock.after(timeoutMs, () => {
-          delete rt.timers[agentId];
-          void mutate($, (st, now) => m.onTimeout(st, a.iid, agentId, now));
-        });
-        await mutate($, (st) => {
-          m.onAgentSpawned(st, a.iid, agentId);
-          if (st.tickets[a.iid]!.guidance) st.tickets[a.iid]!.guidance = null;
-        });
+        startTimer($, s, a.iid, a.stage, agentId);
+        const attached = await mutate($, (st) => m.onAgentSpawned(st, a.iid, agentId));
+        // Stopped, dropped or cancelled while it started: nothing waits for it.
+        if (!attached) await stopAgent($, agentId);
+        return;
+      }
+
+      case 'remind': {
+        // The resumed turn gets the stage's timeout again. Set before the send: the turn may end before it resolves.
+        startTimer($, s, a.iid, a.stage, a.agentId);
+        let sent = false;
+        try {
+          sent = (await $.session.send({ to: { agentId: a.agentId }, text: reportReminder(a.outcomes) })).isDelivered;
+        } catch {
+          // Not sent.
+        }
+        if (sent) return;
+        rt.timers[a.agentId]?.cancel();
+        delete rt.timers[a.agentId];
+        await mutate($, (st, now) => m.onAgentFinished(st, a.agentId, now, false));
         return;
       }
 
@@ -531,7 +699,7 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
             st.tickets[a.iid]!.keptWorktree = { path: worktree(st, a.iid), reason: 'waiting for its pull request to show as merged', keepBranch: false };
             m.onFinished(st, a.iid, warnings, now);
           });
-          if (s.status === 'complete') return;
+          if (isOver(s)) return;
           await retryKeptWorktrees($, { only: a.iid, wait: true });
           await retryKeptWorktrees($, { except: a.iid });
           return;
@@ -586,8 +754,36 @@ export async function execute($: Engine, a: m.Action): Promise<void> {
     }
   } catch (e) {
     const message = (e as Error).message;
-    if (a.kind === 'drop') await mutate($, (st, now) => m.onDropped(st, a.iid, [message], now));
+    if (a.kind === 'start' && s.status === 'cancelled') return discardStarted($, s, a.iid, a.label);
+    if (a.kind === 'finish') {
+      // Merged already: the error is a warning, and the worktree stays for a later cleanup try.
+      await mutate($, (st, now) => {
+        const t = st.tickets[a.iid]!;
+        if (t.step?.kind !== 'finishing') {
+          t.warnings.push(message);
+          return;
+        }
+        t.keptWorktree = { path: worktree(st, a.iid), reason: message, keepBranch: false };
+        m.onFinished(st, a.iid, [message], now);
+      });
+    } else if (a.kind === 'drop') await mutate($, (st, now) => m.onDropped(st, a.iid, [message], now));
     else if (a.kind === 'pr') await mutate($, (st, now) => m.onPrFinished(st, a.iid, a.visit, { status: 'failed', reason: message, url: null }, now));
     else await mutate($, (st, now) => m.onStepError(st, a.iid, message, now));
+  } finally {
+    if (step) rt.busy.delete(step);
   }
+}
+
+/** A bead's start returned after the run was cancelled: clean up what it made, as the cancel did for the rest. */
+async function discardStarted($: Engine, s: RunState, iid: string, label: string | null): Promise<void> {
+  const warnings = await discardBead($, s, iid, false);
+  if (label) {
+    const w = await unlabelCancelled($, s, label);
+    if (w) warnings.push(w);
+  }
+  if (!warnings.length) return;
+  await mutate($, (st) => {
+    st.tickets[iid]?.warnings.push(...warnings);
+  }).catch(() => undefined);
+  await notify($, `inflow: cleaning up ${iid} after the cancel left work behind:\n${warnings.map((w) => `- ${w}`).join('\n')}`, false);
 }

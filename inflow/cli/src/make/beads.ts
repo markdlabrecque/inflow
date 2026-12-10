@@ -66,6 +66,19 @@ export function dropBead(repo: string, id: string, reason: string): { id: string
   return { id, status: 'open' };
 }
 
+/**
+ * A bead of a cancelled run goes back to open and unassigned, with a note, and loses the dropped label if an
+ * earlier run left it: the next /inflow:make can run it again. A closed bead stays closed.
+ */
+export function releaseBead(repo: string, id: string, reason: string): { id: string; status: string } {
+  const bd = bdRunner(repo);
+  const b = show(bd, id);
+  if (b.status === 'closed') return { id, status: 'closed' };
+  const dropped = b.labels.includes(DROPPED_LABEL) ? [`--remove-label=${DROPPED_LABEL}`] : [];
+  bd.json(['update', checkBead(id), '--status', 'open', '--assignee=', ...dropped, `--append-notes=${reason}`]);
+  return { id, status: 'open' };
+}
+
 /** Remove the edge dependent -> blocker in beads, with a note, so the dependent can go on without it. */
 export function detachBead(repo: string, dependent: string, blocker: string, reason: string): { dependent: string; blocker: string } {
   const bd = bdRunner(repo);
@@ -84,7 +97,7 @@ type SavedRun = {
   runId: string;
   status: string;
   epic?: string;
-  tickets: Record<string, { status: string; mergeCommit?: string | null; dropped?: { reason: string } | null }>;
+  tickets: Record<string, { status: string; step?: { kind?: string } | null; mergeCommit?: string | null; dropped?: { reason: string } | null }>;
 };
 
 /** What beads should say for a run state. */
@@ -94,11 +107,15 @@ function wanted(t: SavedRun['tickets'][string]): { status: string; dropped: bool
     case 'escalated':
     case 'blocked':
     case 'merging':
+      // The merge is already in the integration branch while its finish step runs; closing is idempotent.
+      if (t.step?.kind === 'finishing' || t.mergeCommit) return { status: 'closed', dropped: false };
       return { status: 'in_progress', dropped: false };
     case 'merged':
       return { status: 'closed', dropped: false };
     case 'dropped':
       return { status: 'open', dropped: true };
+    case 'cancelled':
+      return { status: 'open', dropped: false };
     default:
       return null; // waiting: whatever beads says is fine
   }
@@ -123,7 +140,7 @@ export function syncBeads(repo: string, runId: string): { corrected: { id: strin
     const from = `${b.status}${isDropped ? ' (dropped)' : ''}`;
     if (want.status === 'closed') closeBead(repo, id, `merged as ${t.mergeCommit ?? 'unknown'} in inflow run ${runId}`);
     else if (want.dropped) dropBead(repo, id, t.dropped?.reason ?? 'dropped');
-    else bd.json(['update', id, '--status', want.status, `--assignee=${RUN_ACTOR}`, ...(isDropped ? [`--remove-label=${DROPPED_LABEL}`] : [])]);
+    else bd.json(['update', id, '--status', want.status, `--assignee=${want.status === 'in_progress' ? RUN_ACTOR : ''}`, ...(isDropped ? [`--remove-label=${DROPPED_LABEL}`] : [])]);
     corrected.push({ id, from, to: `${want.status}${want.dropped ? ' (dropped)' : ''}` });
   }
   return { corrected };

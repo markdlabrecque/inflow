@@ -84,13 +84,37 @@ type Harness = {
   opened: number
   /** What `git rev-parse HEAD` answers in a worktree; undefined keeps the default answer. */
   head?: string
+  /** Answers a git call, by its argv, with stdout; undefined keeps the default answer. */
+  git?: (argv: string[]) => string | undefined
   /** Milliseconds a call waits before it answers, keyed like inflowCalls (`git cleanup app-1`). */
   delays?: Record<string, number>
+  /** How many writes of a state.json fail before they work again. */
+  failSaves?: number
+  /** Every toast, as JSON. */
+  toasts?: string[]
+  /** Writing the active file fails. */
+  failActive?: boolean
+  /** Calls that cannot be spawned, keyed like inflowCalls. */
+  failSpawns?: string[]
+  /** What $.agent.list() answers. */
+  agents: { id: string; type: string; description: string; status: string }[]
+  /** Other processes that exist, by number, with what ps says they started at. This session is 100. */
+  procs: Record<string, string>
+  /** ps is missing. */
+  noPs?: boolean
+  /** The time limit of each timer set. */
+  timers: number[]
+  /** Every path written, renamed to or removed. */
+  changed: string[]
+  /** Runs just before a write with ifVersion, as another session would. */
+  beforeClaim?: () => void
 }
+
+const liveAgent = (id: string, description = 'app-1 implement', status = 'running') => ({ id, type: 'inflow:stage-implement', description, status })
 
 /** Stand-ins for everything beneath the mod. inflow answers come from `answers`, keyed by command. */
 function engine(on: any, answers: Record<string, unknown> = {}): Harness {
-  const h: Harness = { inflowCalls: [], inflowArgv: [], files: new Map(), spawned: [], registeredAgents: [], notices: [], prompts: [], closed: 0, opened: 0 }
+  const h: Harness = { inflowCalls: [], inflowArgv: [], files: new Map(), spawned: [], registeredAgents: [], notices: [], prompts: [], closed: 0, opened: 0, agents: [liveAgent('ag-1'), liveAgent('ag-2', 'app-2 implement')], procs: {}, timers: [], changed: [] }
   let merges = 0
   let now = Date.UTC(2026, 11, 3, 12, 0, 0)
   on('command.register', (_: unknown, e: any) => ({ value: { command: e.name } }))
@@ -101,7 +125,12 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
   })
   on('session.start', (_: unknown, e: any) => ({ cwd: e.cwd }))
   on('clock.now', () => ({ value: now++ }))
-  on('clock.after', () => ({ value: { cancel() {} } }))
+  on('clock.after', (_: unknown, e: any) => {
+    h.timers.push(e.ms)
+    return { value: { cancel() {} } }
+  })
+  on('agent.list', () => ({ value: h.agents }))
+  on('process.hookEnv', () => ({ value: { CLAUDE_PID: '100', CLAUDE_CODE_SESSION_ID: 'me' } }))
   // The session is in a linked worktree, /repo: the engine's session.repo() answers the main checkout there.
   on('session.repo', () => ({ value: { root: '/main-checkout', remote: null, internal: false, name: null } }))
   on('session.root', () => ({ value: '/repo' }))
@@ -111,7 +140,10 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
   })
   on('turn.complete', (_: unknown, e: any) => ({ text: e.answer }))
   on('ui.status', () => ({ value: undefined }))
-  on('ui.toast', () => ({ value: undefined }))
+  on('ui.toast', (_: unknown, e: any) => {
+    ;(h.toasts ??= []).push(JSON.stringify(e))
+    return { value: undefined }
+  })
   // answers['prompt.submit']: 'hang' never settles, 'fail' rejects, 'drop' answers { drop }.
   on('prompt.submit', async (_: unknown, e: any) => {
     h.prompts.push(e.text)
@@ -128,14 +160,35 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
     h.opened++
     return { value: answers['ui.open'] ?? { isPlaced: true } }
   })
+  /** A number that follows the content; 0 for no file. */
+  const version = (path: string) => [...(h.files.get(path) ?? '')].reduce((n, c) => (n * 31 + c.charCodeAt(0)) % 1_000_003, 0)
   on('fs.exists', (_: unknown, e: any) => ({ value: h.files.has(e.path ?? e) }))
+  on('clock.sleep', () => ({ value: undefined }))
   on('fs.write', (_: unknown, e: any) => {
+    if (String(e.path).endsWith('state.json.tmp') && (h.failSaves ?? 0) > 0) {
+      h.failSaves!--
+      throw new Error('disk full')
+    }
+    if (h.failActive && String(e.path).endsWith('/active')) throw new Error('disk full')
+    if (e.ifVersion !== undefined) {
+      h.beforeClaim?.()
+      if (version(e.path) !== e.ifVersion) return { value: { isSet: false, version: version(e.path) } }
+    }
     h.files.set(e.path, e.text)
+    h.changed.push(e.path)
+    return { value: e.ifVersion === undefined ? undefined : { isSet: true, version: version(e.path) } }
+  })
+  on('fs.stat', (_: unknown, e: any) => ({ value: { kind: 'file', size: 1, mtimeMs: 1, isLink: false, version: version(e.path) } }))
+  on('fs.rename', (_: unknown, e: any) => {
+    h.files.set(e.to, h.files.get(e.from)!)
+    h.files.delete(e.from)
+    h.changed.push(e.to)
     return { value: undefined }
   })
   on('fs.read', (_: unknown, e: any) => ({ value: h.files.get(e.path) ?? '' }))
   on('fs.remove', (_: unknown, e: any) => {
     h.files.delete(e.path ?? e)
+    h.changed.push(e.path ?? e)
     return { value: undefined }
   })
   on('fs.list', () => ({ value: [] }))
@@ -144,16 +197,32 @@ function engine(on: any, answers: Record<string, unknown> = {}): Harness {
     h.spawned.push({ prompt: e.prompt, cwd: e.cwd, subagentType: e.subagentType ?? e.subagent_type, model: e.model })
     return { model: 'opus' }
   })
-  on('process.run', (_: unknown, e: any) => ({ value: { exitCode: 0, stdout: e.argv.includes('rev-parse') && e.argv.includes('HEAD') && h.head !== undefined ? `${h.head}\n` : e.argv[0] === 'git' ? '/repo\n' : 'v24\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  const exit = (exitCode: number, stdout = '') => ({ value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
+  on('process.run', (_: unknown, e: any) => {
+    const procs: Record<string, string> = { '100': 'Thu Dec  3 11:00:00 2026', ...h.procs }
+    if (e.argv[0] === 'ps') {
+      expect(e.init.env).toEqual({ LC_ALL: 'C', TZ: 'UTC' })
+      if (h.noPs) return exit(127)
+      const started = procs[e.argv.at(-1)]
+      return started ? exit(0, `${started}\n`) : exit(1)
+    }
+    if (e.argv[0] === '/bin/sh') return exit(procs[e.argv[2].split(' ').at(-1)] ? 0 : 1)
+    expect(e.init.cwd).toBe('/')
+    const head = e.argv.includes('rev-parse') && e.argv.includes('HEAD') && h.head !== undefined ? `${h.head}\n` : undefined
+    return exit(0, h.git?.(e.argv) ?? head ?? (e.argv[0] === 'git' ? '/repo\n' : 'v24\n'))
+  })
   on('process.spawn', async function* (_: unknown, e: any) {
     const argv: string[] = e.argv
     const args = argv.slice(2, argv.indexOf('--repo'))
     expect(argv[argv.indexOf('--repo') + 1]).toBe('/repo')
+    // Not the session's folder, which can be deleted.
+    expect(e.cwd).toBe('/repo')
     const cmd = ['check', 'init'].includes(args[0]!) ? args[0]! : `${args[0]} ${args[1]}`
     const flag = args.includes('--bead') ? '--bead' : args.includes('--ticket') ? '--ticket' : null
     const id = flag ? ` ${args[args.indexOf(flag) + 1]}` : ''
     h.inflowCalls.push(`${cmd}${id}`)
     h.inflowArgv.push(args)
+    if (h.failSpawns?.includes(`${cmd}${id}`)) throw new Error('spawn failed')
     const wait = h.delays?.[`${cmd}${id}`]
     if (wait) await new Promise<void>((r) => setTimeout(() => r(), wait))
     const defaults: Record<string, unknown> = {
@@ -326,6 +395,102 @@ test('a saved run pauses on session start, resumes, and finishes a bead through 
   expect(state.tickets['app-1'].status).toBe('merged')
 })
 
+test('/inflow cancel warns first; with --yes it stops the agent, closes the pull request, deletes the worktree and branch, and ends the run', async ($: any, on: any) => {
+  const h = engine(on, { 'pr drop': { ok: true, status: 'dropped', adopted: 'adopted', closed: 7, warnings: [] }, 'beads release': { ok: true, status: 'open' } })
+  const stops: string[] = []
+  on('tool.call', { tool: 'TaskStop' }, (_: unknown, e: any) => {
+    stops.push(e.task_id)
+    return { result: 'stopped' }
+  })
+  const saved: any = savedRun()
+  saved.tickets['app-1'].pr = { number: 7, url: 'https://github.com/o/r/pull/7', ready: false, askUser: [], gate: null, decisions: [] }
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(saved))
+  await $.session.start(start())
+  await $.command.run({ command: 'inflow', args: 'resume' })
+  const before = h.inflowCalls.length
+
+  const warned = await $.command.run({ command: 'inflow', args: 'cancel' })
+  expect(warned.text).toContain('ends run r1 for good')
+  expect(warned.text).toContain('- app-1 One (its no-mistakes run is stopped and its pull request closed: https://github.com/o/r/pull/7)')
+  expect(warned.text).toContain('Never starts: app-2.')
+  expect(warned.text).toContain('/inflow cancel --yes')
+  expect(h.inflowCalls.length).toBe(before)
+  expect(stops).toEqual([])
+
+  const r = await $.command.run({ command: 'inflow', args: 'cancel --yes' })
+  expect(r.text).toContain('Cancelled run r1.')
+  expect(r.text).toContain('Stopped 1 agent.')
+  expect(r.text).toContain('Removed the worktrees and branches of app-1')
+  expect(stops).toEqual(['ag-1'])
+  expect(h.inflowCalls.slice(before)).toEqual(['pr drop app-1', 'git cleanup app-1', 'beads release app-1', 'tracker label group/app#1', 'make finish'])
+  const cleanup = h.inflowArgv.find((a) => a[0] === 'git' && a[1] === 'cleanup')!
+  expect(cleanup).toContain('--force')
+  expect(cleanup).toContain('--discard-branch')
+  expect(cleanup).not.toContain('--keep-branch')
+  const label = h.inflowArgv.find((a) => a[0] === 'tracker' && a[1] === 'label' && a.includes('group/app#1') && a.includes('dropped'))
+  expect(label).toBeDefined()
+  expect(h.files.has('/repo/.claude/inflow-runs/active')).toBe(false)
+  const state = JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!)
+  expect(state.status).toBe('cancelled')
+  expect(state.tickets['app-1'].status).toBe('cancelled')
+  expect(state.tickets['app-2'].status).toBe('cancelled')
+
+  // The stopped agent's late report and turn end change nothing; nothing else starts.
+  const late = await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'x', agentId: 'ag-1' })
+  expect(String(late.result)).toContain('not running a workflow step')
+  await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
+  await settle()
+  expect(h.inflowCalls.slice(before).length).toBe(5)
+  expect((await $.command.run({ command: 'inflow', args: 'resume' })).text).toContain('Run r1 is already cancelled.')
+  expect((await $.command.run({ command: 'inflow', args: 'cancel --yes' })).text).toContain('no previewed run to cancel')
+})
+
+test('/inflow cancel --yes on a paused run cleans up what it had started and reports what it could not', async ($: any, on: any) => {
+  const h = engine(on, { 'beads release': { ok: true, status: 'open' }, 'git cleanup': { ok: false, error: { kind: 'x', message: 'git refused' } } })
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(savedRun()))
+  await $.session.start(start())
+  expect((await $.command.run({ command: 'inflow', args: 'status' })).text).toContain('paused')
+  const r = await $.command.run({ command: 'inflow', args: 'cancel --yes' })
+  expect(r.text).toContain('Cancelled run r1.')
+  expect(r.text).toContain('Not everything could be cleaned up:')
+  expect(r.text).toContain('- app-1: its worktree and branch were not removed: git refused')
+  expect(h.inflowCalls).toEqual(['git cleanup app-1', 'beads release app-1', 'tracker label group/app#1', 'make finish'])
+  const state = JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!)
+  expect(state.status).toBe('cancelled')
+  expect(state.tickets['app-1'].warnings).toContain('its worktree and branch were not removed: git refused')
+})
+
+for (const isDelivered of [true, false]) {
+  test(`an agent that ends without reporting is ${isDelivered ? 'reminded, and no second agent starts' : 'replaced when the reminder cannot be sent'}`, async ($: any, on: any) => {
+    const h = engine(on)
+    const sent: any[] = []
+    on('session.send', (_: unknown, e: any) => {
+      sent.push(e)
+      return isDelivered ? { isDelivered } : { isDelivered, reason: 'gone' }
+    })
+    h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+    h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(savedRun()))
+    await $.session.start(start())
+    await $.command.run({ command: 'inflow', args: 'resume' })
+    const end = async () => {
+      await $.turn.complete({ answer: 'All done.', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
+      await settle()
+    }
+    await end()
+    expect(sent.length).toBe(1)
+    expect(sent[0].to).toBe('ag-1')
+    expect(sent[0].text).toContain('without calling the report tool')
+    expect(h.spawned.length).toBe(isDelivered ? 0 : 1)
+    if (!isDelivered) return
+    const r = await $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'Implemented.', agentId: 'ag-1' })
+    expect(String(r.result)).toContain('Recorded outcome "done"')
+    await end()
+    expect(JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!).tickets['app-1'].status).toBe('merged')
+  })
+}
+
 test('a resume brings beads in line with the run, and lists escalated beads and what waits on them', async ($: any, on: any) => {
   const h = engine(on, { 'beads sync': { ok: true, corrected: [{ id: 'app-1', from: 'open', to: 'in_progress' }] } })
   const saved = savedRun()
@@ -415,6 +580,43 @@ test('chat tools preview and start a run; guardrails hold during it; dropping ma
   ])
   expect(h.prompts.at(-1)).toContain('dropped app-1')
   expect(h.prompts.at(-1)).toContain('Dropped beads stay open in the plan')
+})
+
+test('git checkout in another repository is allowed when git says it is another repository, for the main conversation and an agent', async ($: any, on: any) => {
+  const h = engine(on)
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(savedRun()))
+  on('session.cwd', () => ({ value: '/repo' }))
+  on('tool.call', () => ({ result: 'ran' }))
+  // Scripted git: the run's repository is /repo; a folder named in a -C chain ending in `target` is wherever `answers` puts it.
+  let target = '/clone'
+  const asked: string[][] = []
+  const where = (top: string) => `${top}\n${top}/.git\n${top}/.git/refs/heads\n`
+  h.git = (argv) => {
+    if (argv[0] !== 'git') return undefined
+    if (argv.includes('worktree')) return 'worktree /repo\n'
+    if (!argv.includes('--git-common-dir')) return undefined
+    const folders = argv.flatMap((a, i) => (argv[i - 1] === '-C' ? [a] : []))
+    asked.push(folders)
+    return where(folders.length === 1 && folders[0] === '/repo' ? '/repo' : target)
+  }
+  await $.session.start(start())
+
+  for (const agentId of [undefined, 'ag-1']) {
+    target = '/clone'
+    const ok = await $.tool.call({ tool: 'Bash', command: 'git -C /clone checkout --detach abc', agentId })
+    expect(ok.deny).toBeUndefined()
+    expect(asked.at(-1)).toEqual(agentId ? ['/clone'] : ['/repo', '/clone'])
+    target = '/repo'
+    const refused = await $.tool.call({ tool: 'Bash', command: 'git -C /clone checkout --detach abc', agentId })
+    expect(refused.deny).toContain('git -C /absolute/path checkout')
+  }
+  // A folder the run does not know as an agent counts as an ended agent of the main conversation: no start folder.
+  target = '/clone'
+  asked.length = 0
+  expect((await $.tool.call({ tool: 'Bash', command: 'git checkout --detach abc', agentId: 'ag-unknown' })).deny).toContain('git checkout')
+  expect(asked).toEqual([])
+  expect((await $.tool.call({ tool: 'Bash', command: 'git -C /clone checkout abc && git merge x' })).deny).toContain('git merge')
 })
 
 test('dropping with --dependents=detach removes the edge in beads and the dependent starts', async ($: any, on: any) => {
@@ -999,6 +1201,8 @@ test('an escalation in a paused run sends the notice only and wakes nothing', as
   const h = engine(on)
   h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
   h.files.set('/repo/.claude/inflow-runs/r1/state.json', JSON.stringify(parallelRun()))
+  // After a reload: the run's agents are still this session's.
+  h.files.set('/repo/.claude/inflow-runs/r1/owner.json', JSON.stringify({ pid: 100, sessionId: 'me', at: Date.UTC(2026, 11, 3, 11, 30) }))
   await $.session.start(start())
   expect((await $.command.run({ command: 'inflow', args: 'status' })).text).toContain('paused')
   await escalate($, 'ag-2', 'cannot decide')
@@ -1232,6 +1436,22 @@ test('with pull requests a bead goes through pr drive instead of review, and its
   expect(t.warnings).toEqual(['its branch was kept on GitHub: it has more commits'])
 })
 
+test('an agent answering findings that ends without reporting is reminded, not replaced', async ($: any, on: any) => {
+  const h = engine(on)
+  const sent: any[] = []
+  on('session.send', (_: unknown, e: any) => {
+    sent.push(e)
+    return { isDelivered: true }
+  })
+  await resumeSaved($, h, answering())
+  await $.turn.complete({ answer: 'All done.', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
+  await settle()
+  expect(sent.length).toBe(1)
+  expect(sent[0].text).toContain('answered, ask_person, escalate')
+  expect(h.spawned.length).toBe(0)
+  expect(stateOf(h).tickets['app-1'].status).toBe('active')
+})
+
 test('the evidence comment is asked for before the merge and again with the merge commit', async ($: any, on: any) => {
   const h = engine(on, { 'pr drive': PR_READY, 'pr complete': { ok: true, status: 'completed', branchKept: null, deletedRefs: [] } })
   await resumeSaved($, h, prSaved())
@@ -1353,6 +1573,48 @@ test('dropping a bead with a pull request calls pr drop before the worktree is r
   expect(stateOf(h).tickets['app-1'].warnings).toEqual(['not adopted'])
 })
 
+test('status says who a bead waits behind, also after a resume of a run saved without a queue, and only the first is driven', async ($: any, on: any) => {
+  const h = engine(on, { 'pr drive': PR_READY, 'pr complete': { ok: true, status: 'completed', branchKept: null, deletedRefs: [] }, 'pr finish': { ok: true, status: 'nothing' } })
+  h.delays = { 'pr drive app-1': 600 }
+  const waiting = { status: 'active', stage: 'pull_request', visits: { pull_request: 1 }, pr: PR_STATE, step: { kind: 'pr', visit: 1, launched: true, startedAt: 0 } }
+  const saved = prSaved(waiting)
+  saved.tickets['app-2'] = { ...saved.tickets['app-2'], ...waiting, dependsOn: [] }
+  await resumeSaved($, h, saved)
+  expect((await $.command.run({ command: 'inflow', args: 'status' })).text).toContain('app-2 Two: active in pull_request, waiting for its turn behind app-1')
+  expect(h.inflowCalls.filter((c) => c.startsWith('pr drive'))).toEqual(['pr drive app-1'])
+  expect(stateOf(h).prQueue.map((q: any) => q.iid)).toEqual(['app-1', 'app-2'])
+  await settle()
+  await settle()
+  expect(h.inflowCalls.indexOf('pr drive app-2')).toBeGreaterThan(h.inflowCalls.indexOf('git merge app-1'))
+  expect(stateOf(h).prQueue).toEqual([])
+})
+
+for (const via of ['command', 'tool']) {
+  test(`a failed step is accepted by approve (${via}), and only then may the agent approve it`, async ($: any, on: any) => {
+    const gate = { ...PR_GATE, step: 'test', head: 'a'.repeat(40), findings: [{ id: 'test-1', action: '', severity: 'high', description: 'npm test failed' }] }
+    const h = engine(on, { 'pr drive': gate })
+    on('session.cwd', () => ({ value: '/repo' }))
+    on('tool.call', { tool: 'Bash' }, () => ({ result: 'ran' }))
+    const saved = answering()
+    saved.tickets['app-1'].pr = { ...PR_STATE, askUser: [], gate: { step: 'test', round: 1, runId: 'nm-1', head: gate.head, findings: gate.findings.map((f) => ({ ...f, step: 'test', round: 1, runId: 'nm-1' })) } }
+    await resumeSaved($, h, saved)
+    expect((await $.tool.call({ tool: 'Bash', command: 'no-mistakes axi respond --action approve', agentId: 'ag-1' })).deny).toContain('only the person can accept')
+    await finishAgent($, 'ask_person', 'test-1: accept it?')
+    expect(h.prompts.at(-1)).toContain('/inflow resolve app-1 approve [reason]')
+    const tool = (decision: string, more: object = {}) => $.tool.call({ tool: 'mcp__inflow__resolve', ticket: 'app-1', decision, ...more })
+    if (via === 'command') {
+      await $.command.run({ command: 'inflow', args: 'resolve app-1 approve known flake' })
+    } else {
+      expect((await tool('approve')).result).toContain("needs the person's decision")
+      await tool('ask_user')
+      await tool('approve', { reason: 'known flake' })
+    }
+    await settle()
+    expect(stateOf(h).tickets['app-1'].pr.decisions).toEqual([{ id: 'test', step: 'test', round: 1, runId: 'nm-1', head: gate.head, description: 'npm test failed', by: 'person', approved: true, note: 'known flake' }])
+    expect(h.spawned.at(-1)!.prompt).toContain('The person approved the failed test step as it is.')
+  })
+}
+
 /** The last bead of a run with pull requests on merges; pr finish answers as given. */
 async function lastBeadWithPullRequests($: any, on: any, answer: unknown) {
   const h = engine(on, { 'pr drive': PR_READY, 'pr complete': { ok: true, status: 'completed', branchKept: null, deletedRefs: [] }, 'pr finish': answer })
@@ -1406,4 +1668,471 @@ test('with the setting off the run never calls pr finish and still says nothing 
   await settle()
   expect(h.inflowCalls).not.toContain('pr finish')
   expect(h.prompts[0]).toContain('nothing was pushed')
+})
+
+const statePath = '/repo/.claude/inflow-runs/r1/state.json'
+const diskState = (h: Harness) => JSON.parse(h.files.get(statePath)!)
+/** A session that starts with a saved run, which it loads as paused. */
+const loaded = async ($: any, on: any, saved: any = savedRun(), answers = {}) => {
+  const h = engine(on, answers)
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set(statePath, JSON.stringify(saved))
+  await $.session.start(start())
+  return h
+}
+const resumed = async ($: any, on: any, saved?: any, answers?: any) => {
+  const h = await loaded($, on, saved, answers)
+  await $.command.run({ command: 'inflow', args: 'resume' })
+  return h
+}
+/** The saved run with app-2 merged already, so app-1 is the last bead. */
+const onlyApp1Left = () => {
+  const saved = savedRun()
+  saved.tickets['app-2'] = { ...saved.tickets['app-2'], status: 'merged', mergeCommit: 'c0' } as any
+  return saved
+}
+const report = ($: any) => $.tool.call({ tool: 'mcp__inflow__report', outcome: 'done', summary: 'Done.', agentId: 'ag-1' })
+const endTurn = ($: any) => $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't1', agentId: 'ag-1', reason: 'answer' })
+
+test('a save that fails once is tried again and the run goes on', async ($: any, on: any) => {
+  const h = await resumed($, on)
+  h.failSaves = 1
+  await report($)
+  await endTurn($)
+  await settle()
+  expect(h.failSaves).toBe(0)
+  expect(diskState(h).tickets['app-1'].status).toBe('merged')
+  expect(h.prompts.some((p) => p.includes('paused'))).toBe(false)
+})
+
+test('a save that keeps failing after a merge pauses the run once, starts nothing, and resume in the same session finishes without a second merge', async ($: any, on: any) => {
+  const h = await resumed($, on)
+  h.delays = { 'git merge app-1': 150 }
+  await report($)
+  await endTurn($)
+  await new Promise<void>((r) => setTimeout(() => r(), 60))
+  h.failSaves = 1000
+  await settle()
+  await new Promise<void>((r) => setTimeout(() => r(), 200))
+  await settle()
+  expect(h.inflowCalls).toContain('git merge app-1')
+  expect(h.inflowCalls).not.toContain('beads close app-1')
+  expect(h.inflowCalls).not.toContain('beads fetch app-2')
+  expect(h.prompts.length).toBe(1)
+  expect(h.prompts[0]).toContain('could not be saved')
+  expect(h.prompts[0]).toContain('/inflow resume')
+  const status = (await $.command.run({ command: 'inflow', args: 'status' })).text
+  expect(status).toContain('paused')
+  expect(status).toContain('not started (run paused)')
+  expect(status).toContain('app-2 Two: waiting')
+
+  // Still failing: the resume says why and starts nothing.
+  const refused = await $.command.run({ command: 'inflow', args: 'resume' })
+  expect(refused.text).toContain('could not be saved')
+  expect(h.inflowCalls).not.toContain('beads close app-1')
+
+  h.failSaves = 0
+  const ok = await $.command.run({ command: 'inflow', args: 'resume' })
+  expect(ok.text).toContain('Resumed run r1')
+  await settle()
+  expect(h.inflowCalls.filter((c) => c === 'git merge app-1').length).toBe(1)
+  expect(h.inflowCalls).toContain('beads close app-1')
+  expect(h.inflowCalls).toContain('git start app-2')
+  expect(diskState(h).tickets['app-1'].status).toBe('merged')
+})
+
+test('a gate still running when the run pauses is not started again by a resume, and its result is used', async ($: any, on: any) => {
+  const h = await resumed($, on)
+  h.delays = { 'git gate app-1': 200 }
+  await report($)
+  await endTurn($)
+  await settle()
+  h.failSaves = 1000
+  const dropped = await $.command.run({ command: 'inflow', args: 'drop app-2' })
+  expect(dropped.text).toContain('could not be saved')
+  expect(diskState(h).status).toBe('running')
+  h.failSaves = 0
+  // Typed while the gate is still running.
+  const r = await $.command.run({ command: 'inflow', args: 'resume' })
+  expect(r.text).toContain('Resumed run r1')
+  await new Promise<void>((r) => setTimeout(() => r(), 400))
+  await settle()
+  expect(h.inflowCalls.filter((c) => c === 'git gate app-1').length).toBe(1)
+  expect(diskState(h).tickets['app-1'].status).toBe('merged')
+})
+
+test('if the first save of a new run fails nothing is started and the marker is cleared', async ($: any, on: any) => {
+  const h = engine(on)
+  await $.session.start(start())
+  await preview($)
+  h.failSaves = 1000
+  const r = await startRun($)
+  expect(r.result).toContain('Nothing was started')
+  expect(h.inflowCalls).toContain('make finish')
+  expect(h.inflowArgv.find((a) => a[0] === 'make' && a[1] === 'finish')).not.toContain('--epic')
+  expect(h.inflowCalls).not.toContain('beads fetch app-1')
+  expect(h.files.has('/repo/.claude/inflow-runs/active')).toBe(false)
+})
+
+for (const recovers of [false, true]) {
+  test(`a save that fails during an agent's report is told once, when its turn ends (saves ${recovers ? 'work again' : 'still fail'})`, async ($: any, on: any) => {
+    const h = await resumed($, on)
+    h.failSaves = 1000
+    await report($)
+    await settle()
+    expect(h.prompts).toEqual([])
+    if (recovers) h.failSaves = 0
+    await endTurn($)
+    await settle()
+    expect(h.prompts.length).toBe(1)
+    expect(h.prompts[0]).toContain('could not be saved')
+    expect(h.prompts[0]).toContain('/inflow resume')
+    expect(h.notices).toEqual([])
+    await endTurn($)
+    await settle()
+    expect(h.prompts.length).toBe(1)
+    expect(h.inflowCalls).not.toContain('git gate app-1')
+  })
+}
+
+test('a save failure reported by an agent is not told after a resume', async ($: any, on: any) => {
+  const h = await resumed($, on)
+  h.failSaves = 3
+  await report($)
+  expect(h.failSaves).toBe(0)
+  expect((await $.command.run({ command: 'inflow', args: 'resume' })).text).toContain('Resumed run r1')
+  await endTurn($)
+  await settle()
+  expect(h.prompts.some((p) => p.includes('could not be saved'))).toBe(false)
+  expect(diskState(h).tickets['app-1'].status).toBe('merged')
+})
+
+test('a refused save-failure prompt is tried again at the next turn end', async ($: any, on: any) => {
+  const answers: Record<string, unknown> = { 'prompt.submit': 'drop' }
+  const h = await resumed($, on, undefined, answers)
+  h.failSaves = 1000
+  await report($)
+  await endTurn($)
+  await settle()
+  expect(h.prompts.length).toBe(1)
+  delete answers['prompt.submit']
+  await endTurn($)
+  await settle()
+  expect(h.prompts.length).toBe(2)
+  await endTurn($)
+  await settle()
+  expect(h.prompts.length).toBe(2)
+})
+
+test('a command whose change cannot be saved says so in its reply, also in a run loaded as paused', async ($: any, on: any) => {
+  const h = await loaded($, on)
+  h.failSaves = 1000
+  const r = await $.command.run({ command: 'inflow', args: 'drop app-2' })
+  expect(r.text).toContain('could not be saved')
+  expect(r.text).toContain('/inflow resume')
+  // The reply was the message: a second failing change sends nothing more.
+  await report($)
+  await endTurn($)
+  await settle()
+  expect(h.prompts).toEqual([])
+  expect(h.notices).toEqual([])
+})
+
+test('a make finish that cannot be started after the last bead finished is one warning', async ($: any, on: any) => {
+  const h = await resumed($, on, onlyApp1Left())
+  h.failSpawns = ['make finish']
+  await report($)
+  await endTurn($)
+  await settle()
+  const s = diskState(h)
+  expect(s.status).toBe('complete')
+  expect(s.tickets['app-1'].status).toBe('merged')
+  expect(s.tickets['app-1'].keptWorktree ?? null).toBe(null)
+  expect(s.tickets['app-1'].warnings.length).toBe(1)
+})
+
+test('a cleanup that cannot be started leaves the bead merged, with its worktree kept and one warning', async ($: any, on: any) => {
+  const h = await resumed($, on)
+  h.failSpawns = ['git cleanup app-1']
+  await report($)
+  await endTurn($)
+  await settle()
+  const t = diskState(h).tickets['app-1']
+  expect(t.status).toBe('merged')
+  expect(t.keptWorktree.path).toContain('app-1')
+  expect(t.warnings.length).toBe(1)
+})
+
+test('if the active file of a new run cannot be written nothing is started and the marker is cleared', async ($: any, on: any) => {
+  const h = engine(on)
+  await $.session.start(start())
+  await preview($)
+  h.failActive = true
+  const r = await startRun($)
+  expect(r.result).toContain('Nothing was started')
+  expect(h.inflowCalls).toContain('make finish')
+  expect(h.inflowCalls).not.toContain('beads fetch app-1')
+})
+
+test('a save that fails after the run completed leaves it complete', async ($: any, on: any) => {
+  const saved = onlyApp1Left()
+  Object.assign(saved.tickets['app-2'], { ticket: '#2', labelFailures: ['merged'] })
+  const h = await resumed($, on, saved)
+  await report($)
+  await endTurn($)
+  await settle()
+  expect(diskState(h).status).toBe('complete')
+  const prompts = h.prompts.length
+  h.failSaves = 6
+  for (let i = 0; i < 2; i++) {
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 't2', agentId: 'unrelated', reason: 'answer' })
+    await settle()
+  }
+  expect(h.failSaves).toBe(0)
+  expect(h.prompts.length).toBe(prompts)
+  expect(h.toasts!.filter((t) => t.includes('could not be saved')).length).toBe(1)
+  expect((await $.command.run({ command: 'inflow', args: 'status' })).text).toContain('complete')
+
+  h.failSaves = 3
+  const labels = (await $.command.run({ command: 'inflow', args: 'sync-labels' })).text
+  expect(labels).toContain('could not be saved')
+  expect(labels).not.toContain('paused')
+  expect((await $.command.run({ command: 'inflow', args: 'resume' })).text).toContain('already complete')
+  expect(h.inflowCalls.filter((c) => c === 'make finish').length).toBe(1)
+  expect((await preview($)).result).not.toContain('Run r1 is')
+})
+
+test('a save that fails in the change that completes the run pauses it, and resume completes it', async ($: any, on: any) => {
+  const h = await resumed($, on, onlyApp1Left())
+  h.delays = { 'git cleanup app-1': 150 }
+  await report($)
+  await endTurn($)
+  for (let i = 0; i < 100 && !h.inflowCalls.includes('git cleanup app-1'); i++) await new Promise<void>((r) => setTimeout(() => r(), 5))
+  expect(h.inflowCalls).toContain('git cleanup app-1')
+  h.failSaves = 3
+  await new Promise<void>((r) => setTimeout(() => r(), 250))
+  await settle()
+  expect(h.failSaves).toBe(0)
+  expect(h.inflowCalls).not.toContain('make finish')
+  expect(h.prompts.length).toBe(1)
+  expect(h.prompts[0]).toContain('is paused')
+  await $.command.run({ command: 'inflow', args: 'resume' })
+  await settle()
+  expect(diskState(h).status).toBe('complete')
+  expect(h.inflowCalls.filter((c) => c === 'make finish').length).toBe(1)
+})
+
+test('a resume typed in a running run whose save fails pauses the run', async ($: any, on: any) => {
+  const h = await resumed($, on)
+  h.failSaves = 3
+  const r = await $.command.run({ command: 'inflow', args: 'resume' })
+  expect(r.text).toContain('is paused and was not resumed')
+  expect(r.text).toContain('could not be saved (')
+  await report($)
+  await endTurn($)
+  await settle()
+  expect(h.inflowCalls).not.toContain('git gate app-1')
+  expect((await $.command.run({ command: 'inflow', args: 'resume' })).text).toContain('Resumed run r1')
+  await settle()
+  expect(diskState(h).tickets['app-1'].status).toBe('merged')
+})
+
+const ownerPath = '/repo/.claude/inflow-runs/r1/owner.json'
+const OWNED_AT = Date.UTC(2026, 11, 3, 11, 30)
+const ownedBy = (h: Harness, pid: number) => h.files.set(ownerPath, JSON.stringify({ pid, sessionId: 'x', at: OWNED_AT }))
+const command = async ($: any, args: string) => (await $.command.run({ command: 'inflow', args })).text as string
+/** A saved run, with everything a test sets up before the session starts. */
+const before = (on: any, setup: (h: Harness) => void = () => {}, saved: any = savedRun()) => {
+  const h = engine(on)
+  h.files.set('/repo/.claude/inflow-runs/active', 'r1\n')
+  h.files.set(statePath, JSON.stringify(saved))
+  setup(h)
+  return h
+}
+
+test('a failed save after a reload still shows that the run is paused', async ($: any, on: any) => {
+  const h = before(on, (x) => ownedBy(x, 100))
+  h.failSaves = 1
+  await $.session.start(start())
+  expect(h.failSaves).toBe(0)
+  expect(h.toasts!.some((t) => t.includes('run r1 is paused'))).toBe(true)
+})
+
+test('state.json is replaced by renaming a temporary file over it', async ($: any, on: any) => {
+  const h = await resumed($, on)
+  const to: string[] = []
+  expect(h.changed).toContain(`${statePath}.tmp`)
+  for (const [i, p] of h.changed.entries()) if (p === statePath) to.push(h.changed[i - 1]!)
+  expect(to.length > 0 && to.every((p) => p === `${statePath}.tmp`)).toBe(true)
+  expect(h.files.has(`${statePath}.tmp`)).toBe(false)
+})
+
+for (const saved of ['saved', 'never saved']) {
+  test(`after a crash resume starts a new agent in the same worktree and visit, the dead one's id ${saved}`, async ($: any, on: any) => {
+    const run = savedRun()
+    const step = run.tickets['app-1'].step as any
+    step.guidance = 'Use the old API.'
+    if (saved !== 'saved') step.agentId = null
+    const h = before(on, (x) => ((x.agents = []), ownedBy(x, 200)), run)
+    await $.session.start(start())
+    // Nothing is written before the resume.
+    expect(h.changed).toEqual([])
+    expect(await command($, 'resume')).toContain('Resumed run r1')
+    expect(JSON.parse(h.files.get(ownerPath)!).pid).toBe(100)
+    await settle()
+    expect(h.spawned.length).toBe(1)
+    expect(h.spawned[0]!.cwd).toBe('/repo/.claude/worktrees/r1/app-1')
+    expect(h.spawned[0]!.subagentType).toBe('inflow:stage-implement')
+    expect(h.spawned[0]!.prompt).toContain('Stage: implement (visit 1)')
+    expect(h.spawned[0]!.prompt).toContain('An earlier agent was interrupted')
+    expect(h.spawned[0]!.prompt).toContain('unfinished work')
+    expect(h.spawned[0]!.prompt).toContain('Use the old API.')
+    const s = diskState(h)
+    expect(s.tickets['app-1'].visits.implement).toBe(1)
+    expect(s.abandonedAgents).toEqual(saved === 'saved' ? ['ag-1'] : [])
+  })
+}
+
+test('after a crash the saved report of a dead agent is used and no agent starts', async ($: any, on: any) => {
+  const run: any = savedRun()
+  run.reports = { 'ag-1': { outcome: 'done', summary: 'Done.', file: '/h.md' } }
+  const h = before(on, (x) => (x.agents = [liveAgent('ag-1', 'app-1 implement', 'killed')]), run)
+  await $.session.start(start())
+  await command($, 'resume')
+  for (let i = 0; i < 100 && !h.inflowCalls.includes('git merge app-1'); i++) await new Promise<void>((r) => setTimeout(() => r(), 5))
+  expect(h.inflowCalls).toContain('git gate app-1')
+  await settle()
+  expect(h.spawned.filter((x) => x.cwd.endsWith('app-1'))).toEqual([])
+})
+
+for (const id of ['ag-1', null]) {
+  test(`after a reload a running agent is kept with the rest of its time (${id ? 'id saved' : 'id never saved'})`, async ($: any, on: any) => {
+    const run = savedRun()
+    Object.assign(run.tickets['app-1'].step as any, { agentId: id, startedAt: Date.UTC(2026, 11, 3, 11, 50) })
+    const h = before(on, (x) => ownedBy(x, 100), run)
+    await $.session.start(start())
+    expect(diskState(h).status).toBe('paused')
+    await command($, 'resume')
+    await settle()
+    expect(h.spawned).toEqual([])
+    expect(diskState(h).tickets['app-1'].step.agentId).toBe('ag-1')
+    // 10 of 30 minutes were used; the stand-in clock moves a millisecond a look.
+    expect(h.timers.length).toBe(1)
+    expect(Math.round(h.timers[0]! / 1000)).toBe(1200)
+    // A second resume keeps the timer it has.
+    await command($, 'resume')
+    expect(h.timers.length).toBe(1)
+    await report($)
+    await endTurn($)
+    await settle()
+    expect(diskState(h).tickets['app-1'].status).toBe('merged')
+  })
+}
+
+test('a kept agent whose time is used up gets one more second', async ($: any, on: any) => {
+  const h = before(on, (x) => ownedBy(x, 100))
+  h.files.set(statePath, h.files.get(statePath)!.replace('"startedAt":0', '"startedAt":1'))
+  await $.session.start(start())
+  await command($, 'resume')
+  expect(h.timers).toEqual([1000])
+  await settle()
+})
+
+for (const noPs of [false, true]) {
+  test(`a run live in another session is left alone: nothing written, commands refused, guardrails on${noPs ? ' (no ps)' : ''}`, async ($: any, on: any) => {
+    on('tool.call', { tool: 'Bash' }, () => ({ result: 'ran' }))
+    on('session.cwd', () => ({ value: '/repo' }))
+    const h = before(on, (x) => {
+      ownedBy(x, 200)
+      x.procs['200'] = 'Thu Dec  3 11:30:40 2026' // Within the slack.
+      x.noPs = noPs
+    })
+    await $.session.start(start())
+    expect(h.toasts!.some((t) => t.includes('live in another session'))).toBe(true)
+    for (const args of ['status', 'resume', 'resolve app-1 retry', 'drop app-2', 'stop app-1', 'sync-labels']) {
+      expect(await command($, args)).toContain('Run r1 into main is live in another session (process 200)')
+    }
+    expect((await $.tool.call({ tool: 'mcp__inflow__resolve', ticket: 'app-1', decision: 'retry' })).result).toContain('live in another session')
+    expect((await preview($)).result).toContain('live in another session')
+    expect((await showPlan($)).result).toContain('Run r1 into main')
+    await endTurn($)
+    await settle()
+    expect(h.changed).toEqual([])
+    expect(h.inflowCalls).toEqual([])
+    const reset = () => $.tool.call({ tool: 'Bash', command: 'git reset --hard HEAD~1' })
+    expect((await reset()).deny).toBeTruthy()
+    // The run ended in its own session.
+    h.files.delete('/repo/.claude/inflow-runs/active')
+    expect((await reset()).deny).toBeUndefined()
+    expect(await command($, 'status')).toContain('No workflow run in this session')
+  })
+}
+
+test('once the other session is gone, resume reads what it saved last; a reused process number does not block it', async ($: any, on: any) => {
+  const h = before(on, (x) => {
+    ownedBy(x, 200)
+    x.procs['200'] = 'Thu Dec  3 11:00:00 2026'
+  })
+  await $.session.start(start())
+  expect(await command($, 'resume')).toContain('live in another session')
+  const moved = savedRun()
+  moved.tickets['app-1'] = { ...moved.tickets['app-1'], status: 'merged', step: null, stage: null, mergeCommit: 'c9' } as any
+  h.files.set(statePath, JSON.stringify(moved))
+  // After a reboot another program has the number.
+  h.procs['200'] = 'Thu Dec  3 11:45:00 2026'
+  const text = await command($, 'resume')
+  await settle()
+  expect(text).toContain('Resumed run r1')
+  expect(text).toContain('app-1 One: merged as c9')
+})
+
+test('a run loaded as paused, then resumed in another session, is neither shown nor changed from memory', async ($: any, on: any) => {
+  const h = before(on)
+  await $.session.start(start())
+  expect(await command($, 'status')).toContain('paused')
+  ownedBy(h, 200)
+  h.procs['200'] = 'Thu Dec  3 11:00:00 2026'
+  await endTurn($)
+  await settle()
+  expect(await command($, 'drop app-2')).toContain('live in another session')
+  expect(h.changed).toEqual([])
+})
+
+test('when two sessions resume at once, the one whose claim comes second is refused', async ($: any, on: any) => {
+  const h = before(on)
+  await $.session.start(start())
+  h.procs['200'] = 'Thu Dec  3 11:00:00 2026'
+  h.beforeClaim = () => ownedBy(h, 200)
+  expect(await command($, 'resume')).toContain('live in another session')
+  expect(h.changed).toEqual([])
+  expect(h.inflowCalls).toEqual([])
+})
+
+test('a started run is owned by its session', async ($: any, on: any) => {
+  const h = engine(on)
+  await $.session.start(start())
+  await preview($)
+  await startRun($)
+  await settle()
+  expect(JSON.parse(h.files.get('/repo/.claude/inflow-runs/20261203-120000/owner.json')!)).toMatchObject({ pid: 100, sessionId: 'me' })
+  expect(await command($, 'status')).toContain('Run 20261203-120000 into main')
+})
+
+test('a cancel whose state cannot be saved does not happen: nothing is stopped or deleted, and the run can be cancelled once saves work', async ($: any, on: any) => {
+  const h = await resumed($, on, undefined, { 'beads release': { ok: true, status: 'open' } })
+  const before = h.inflowCalls.length
+  h.failSaves = 1000
+  const r = await $.command.run({ command: 'inflow', args: 'cancel --yes' })
+  expect(r.text).toContain('Run r1 was not cancelled: its state could not be saved. Nothing was stopped or deleted.')
+  expect(h.inflowCalls.length).toBe(before)
+  const status = (await $.command.run({ command: 'inflow', args: 'status' })).text
+  expect(status).toContain('paused')
+  expect(status).toContain('app-1 One: active in implement')
+
+  h.failSaves = 0
+  expect((await $.command.run({ command: 'inflow', args: 'resume' })).text).toContain('Resumed run r1')
+  const done = await $.command.run({ command: 'inflow', args: 'cancel --yes' })
+  expect(done.text).toContain('Cancelled run r1.')
+  expect(h.inflowCalls).toContain('git cleanup app-1')
+  expect(JSON.parse(h.files.get('/repo/.claude/inflow-runs/r1/state.json')!).status).toBe('cancelled')
 })

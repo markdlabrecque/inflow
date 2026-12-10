@@ -6,6 +6,7 @@ import type { Config } from '../config.ts';
 import { InflowError } from '../errors.ts';
 import { sleepSync } from '../exec.ts';
 import { runDir } from '../paths.ts';
+import { oneLine, plain } from '../plain.ts';
 import type { PullRequestHost } from './host.ts';
 import { makePullRequestHost } from './index.ts';
 import { readPrRecord } from './record.ts';
@@ -36,19 +37,6 @@ type Bead = { id: string; title: string; url: string | null };
 
 const startMarker = (runId: string) => `<!-- inflow-run:${runId} -->`;
 const endMarker = (runId: string) => `<!-- /inflow-run:${runId} -->`;
-
-const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
-
-/**
- * Free text for the description or a comment: no "#12", "GH-12", "owner/repo#12" or issue link that GitHub could read as a reference
- * (a closing keyword before one would close that ticket), and no "@name" that would notify someone. A zero-width space breaks each.
- */
-export const plain = (text: string): string =>
-  oneLine(text)
-    .replace(/https?:\/\//gi, (m) => `${m}\u200b`)
-    .replace(/#(?=\d)/g, '#\u200b')
-    .replace(/\bgh-(?=\d)/gi, (m) => `${m}\u200b`)
-    .replace(/@/g, '@\u200b');
 
 /** The ticket keys whose beads in this run all merged and that have no open bead elsewhere: the same rule as the done label. */
 export function finishedTickets(s: Pick<State, 'tickets' | 'trackerTickets'>): string[] {

@@ -1,14 +1,19 @@
 // Run state. This is what state.json holds: the one record of a run. Pure data, no engine calls.
 import type { Config } from '../../cli/src/config-types.ts';
 
-export type TicketStatus = 'waiting' | 'active' | 'escalated' | 'blocked' | 'merging' | 'merged' | 'dropped';
+/** cancelled: the run was cancelled before the bead merged; its worktree and branch are removed. */
+export type TicketStatus = 'waiting' | 'active' | 'escalated' | 'blocked' | 'merging' | 'merged' | 'dropped' | 'cancelled';
 
-/** What a ticket is doing right now. `launched` flips when the executor has started the work. */
+/**
+ * What a ticket is doing right now. `launched` flips when the executor has started the work. `remindedAgent` is the
+ * agent already reminded to report; `nudged` says a fresh agent took over from one that still didn't; `interrupted`
+ * that one took over from an agent that died with its session. `guidance` is what the agent was given, for that case.
+ */
 export type Step =
   | { kind: 'starting'; launched: boolean }
-  | { kind: 'agent'; stage: string; visit: number; launched: boolean; agentId: string | null; nudged: boolean; startedAt: number | null }
+  | { kind: 'agent'; stage: string; visit: number; launched: boolean; agentId: string | null; nudged: boolean; remindedAgent?: string; interrupted?: boolean; guidance?: string; startedAt: number | null }
   | { kind: 'gates'; stage: string; visit: number; launched: boolean; startedAt: number | null }
-  | { kind: 'resolve'; visit: number; launched: boolean; agentId: string | null; nudged: boolean; startedAt: number | null }
+  | { kind: 'resolve'; visit: number; launched: boolean; agentId: string | null; nudged: boolean; remindedAgent?: string; interrupted?: boolean; guidance?: string; startedAt: number | null }
   /** Waiting for no-mistakes and the pull request (the pull_request stage). Its decisions are an agent step. */
   | { kind: 'pr'; visit: number; launched: boolean; startedAt: number | null }
   | { kind: 'merge'; launched: boolean }
@@ -22,6 +27,8 @@ export type Step =
 /** A decision on an escalated or blocked ticket. */
 export type Decision =
   | { kind: 'retry'; guidance?: string }
+  /** Accept the failed no-mistakes step the escalation names. */
+  | { kind: 'approve'; reason?: string }
   | { kind: 'goto'; stage: string; guidance?: string }
   | { kind: 'block'; reason?: string }
   | { kind: 'drop'; dependents?: 'drop' | 'detach'; reason?: string }
@@ -49,7 +56,16 @@ export type ModelState = {
 export type PrFinding = { id: string; action: string; severity: string; file?: string; line?: number; description: string; step: string; round: number; runId: string };
 
 /** Who decided a finding. runId is the no-mistakes run. "pr drive" copies these to pr.json. */
-export type PrDecision = Pick<PrFinding, 'id' | 'step' | 'round' | 'runId' | 'file' | 'description'> & { by: 'agent' | 'person'; note: string };
+export type PrDecision = Pick<PrFinding, 'id' | 'step' | 'round' | 'runId' | 'file' | 'description'> & {
+  by: 'agent' | 'person';
+  note: string;
+  /** The person accepted the failed step. It counts for this no-mistakes run, step and commit (head) only. */
+  approved?: true;
+  head?: string | null;
+};
+
+/** A no-mistakes step that did not pass, at one commit. */
+export type FailedStep = { step: string; round: number; runId: string; head: string | null };
 
 /** A bead's pull request. Set when the bead first enters the pull_request stage. */
 export type PrState = {
@@ -60,8 +76,10 @@ export type PrState = {
   /** ids of the ask-user findings at the current gate. */
   askUser: string[];
   /** The gate no-mistakes stopped at last, with every finding. */
-  gate: { step: string; round: number; runId: string; findings: PrFinding[] } | null;
+  gate: { step: string; round: number; runId: string; /** Absent in older runs. */ head?: string | null; findings: PrFinding[] } | null;
   decisions: PrDecision[];
+  /** New no-mistakes runs because a branch moved or a CI repair was unchecked, since a person decided or code changed. */
+  rechecks?: number;
 };
 
 /**
@@ -92,8 +110,11 @@ export type Ticket = {
   lastFailure: string | null;
   /** Text from a person or the main conversation, added to the next agent prompt once. */
   guidance: string | null;
-  /** needsPerson: findings only the person may decide. asked: the main conversation has called ask_user for them. */
-  escalation: { reason: string; stage: string | null; at: number; needsPerson?: PrFinding[]; asked?: boolean } | null;
+  /**
+   * needsPerson: findings only the person may decide. asked: the main conversation has called ask_user for them.
+   * failedStep: the step an approve accepts; needsPerson is then set too.
+   */
+  escalation: { reason: string; stage: string | null; at: number; needsPerson?: PrFinding[]; asked?: boolean; failedStep?: FailedStep } | null;
   /** Only with pull requests on, once the bead has been in the pull_request stage. */
   pr?: PrState | null;
   lastSummary: string | null;
@@ -117,8 +138,11 @@ export type Report = { outcome: string; summary: string; file: string };
 export type RunState = {
   version: 1;
   runId: string;
-  /** running: work continues. paused: loaded after a restart or reload, waiting for /inflow resume. */
-  status: 'running' | 'paused' | 'complete';
+  /**
+   * running: work continues. paused: loaded after a restart or reload, waiting for /inflow resume.
+   * complete: every bead merged or dropped. cancelled: stopped for good by /inflow cancel.
+   */
+  status: 'running' | 'paused' | 'complete' | 'cancelled';
   integration: { root: string; branch: string; startHead: string; lastMergeHead: string | null };
   /** The validated config at start. Routing never reads the YAML again during a run. */
   config: Config;
@@ -133,15 +157,25 @@ export type RunState = {
   tickets: Record<string, Ticket>;
   /** iids waiting to merge, oldest first. The head is the one merging when its step is launched. */
   mergeQueue: string[];
+  /**
+   * With pull requests on: the beads in the pull_request stage or merging, in turn. Only the first runs no-mistakes, waits
+   * for CI and merges. answered: it joined on a person's decision, so it went ahead of the others. Older runs lack it.
+   */
+  prQueue?: { iid: string; answered: boolean }[];
   /** Reports from the report tool, by agent id, until the agent's turn completes. */
   reports: Record<string, Report>;
   /** Agents the run stopped waiting for (timeouts, retries). Their completion is ignored. */
   abandonedAgents: string[];
   /** Agents still running that the run stopped waiting for; the executor tries to stop each once. */
   stopQueue?: string[];
+  /** Agents that ended a turn without reporting, to be reminded. */
+  remindQueue?: string[];
   createdAt: number;
   completedAt: number | null;
 };
+
+/** Whether the run has ended, completed or cancelled: nothing runs and nothing resumes it. */
+export const isOver = (s: Pick<RunState, 'status'>): boolean => s.status === 'complete' || s.status === 'cancelled';
 
 export function newTicket(t: {
   iid: string;

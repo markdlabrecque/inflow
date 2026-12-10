@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -143,6 +144,26 @@ test('merge: --no-ff merge commit whose tree is what the gates passed on', async
   assert.equal(sh(repo, 'log', '-1', '--format=%s'), 'Merge 1: Bead 1');
 });
 
+test("merge: ticket references and @names in a bead's title are broken in the commit message", async () => {
+  const { repo, start, merge } = await setup();
+  const { worktree } = await start('1');
+  const title = 'Fix #13, closes GH-14 for @someone';
+  writeBeadJson(repo, RUN, '1', title);
+  commitFile(worktree, 'feature.txt', 'feature 1\n');
+  assert.equal((await merge('1')).status, 'merged');
+  const message = sh(repo, 'log', '-1', '--format=%B');
+  assert.doesNotMatch(message, /#13|GH-14|@someone/);
+  assert.equal(message.replaceAll('​', ''), `Merge 1: ${title}`);
+});
+
+test("merge: a reference in the person's own merge.message is kept as written", async () => {
+  const { repo, start, merge } = await setup(`${INFLOW_YAML}  message: "Merge {{bead.id}} (closes #5) {{bead.url}}"\n`);
+  const { worktree } = await start('1');
+  commitFile(worktree, 'feature.txt', 'feature 1\n');
+  assert.equal((await merge('1')).status, 'merged');
+  assert.equal(sh(repo, 'log', '-1', '--format=%B'), 'Merge 1 (closes #5) https://example.test/1');
+});
+
 test('merge: a second ticket gets the first merged in and its gates re-run on the combined tree', async () => {
   const { repo, start, merge } = await setup();
   const a = await start('1');
@@ -215,6 +236,18 @@ test('merge: a second merge while one holds the lock is refused', async () => {
   await start('1');
   mkdirSync(join(repo, '.claude/inflow-runs', RUN, 'merge.lock'));
   await assert.rejects(merge('1'), /another merge is running/);
+});
+
+test('merge: the lock of a merge that died is removed, and a live one is respected', async () => {
+  const { repo, start, merge } = await setup();
+  commitFile((await start('1')).worktree, 'a.txt', 'a\n');
+  const lock = join(repo, '.claude/inflow-runs', RUN, 'merge.lock');
+  mkdirSync(lock);
+  writeFileSync(join(lock, 'pid'), String(process.pid));
+  await assert.rejects(merge('1'), /another merge is running/);
+  writeFileSync(join(lock, 'pid'), String(spawnSync('true').pid));
+  assert.equal((await merge('1')).status, 'merged');
+  assert.equal(existsSync(lock), false);
 });
 
 test('cleanup removes worktree and merged branch, and keeps unmerged branches only on request', async () => {
@@ -348,6 +381,29 @@ test('reconcile compares the saved run to git', async () => {
   assert.equal(r.problems.length, 3);
 });
 
+test('a crash after a merge without pull requests: reconcile accepts it, and the merge is returned, not made twice', async () => {
+  const { repo, cfg, start, merge } = await setup();
+  const { worktree } = await start('1');
+  commitFile(worktree, 'feature.txt', 'feature 1\n');
+  const before = sh(repo, 'rev-parse', 'main');
+  const first = await merge('1');
+  assert.equal(first.status, 'merged');
+  if (first.status !== 'merged') return;
+  const stateFile = join(repo, '.claude/inflow-runs', RUN, 'state.json');
+  const write = (step: string) =>
+    writeFileSync(stateFile, JSON.stringify({ runId: RUN, integration: { root: repo, branch: 'main', startHead: before, lastMergeHead: null }, tickets: { '1': { status: 'merging', step: { kind: step } } } }));
+  write('merge');
+  assert.deepEqual(reconcile(repo, cfg, RUN), { consistent: true, problems: [] });
+  const again = await merge('1');
+  assert.equal(again.status, 'merged');
+  if (again.status !== 'merged') return;
+  assert.equal(again.commit, first.commit);
+  assert.equal(sh(repo, 'rev-parse', 'main'), first.commit);
+  // A bead that is not at its merge step does not excuse the moved head.
+  write('agent');
+  assert.equal(reconcile(repo, cfg, RUN).consistent, false);
+});
+
 test('a gate past its timeout fails with reason timeout', async () => {
   const yaml = INFLOW_YAML.replace('lint: "true"', 'lint: { run: "sleep 30", timeout: 1s }');
   const { repo, cfg, start } = await setup(yaml);
@@ -370,4 +426,17 @@ test('merge: if the integration branch moves while gates run, it merges the new 
   if (r.status !== 'merged') return;
   assert.equal(sh(repo, 'log', '-1', '--format=%s', 'HEAD^1'), 'moved');
   assert.equal(r.integrationHead, sh(repo, 'rev-parse', 'HEAD^1'));
+});
+
+test('cleanup with force and discardBranch removes a dirty worktree and its unmerged branch, and leaves the integration branch', async () => {
+  const { repo, cfg, start } = await setup();
+  const mainBefore = sh(repo, 'rev-parse', 'main');
+  const a = await start('1');
+  commitFile(a.worktree, 'a.txt', 'a\n');
+  writeFileSync(join(a.worktree, 'scratch.txt'), 'uncommitted');
+  const r = await cleanupTicket({ repo, cfg, runId: RUN, ticket: '1', integrationBranch: 'main', keepBranch: false, force: true, discardBranch: true });
+  assert.deepEqual([r.worktreeRemoved, r.branchDeleted], [true, true]);
+  assert.ok(!existsSync(a.worktree));
+  assert.equal(sh(repo, 'branch', '--list', 'inflow/run1/1'), '');
+  assert.equal(sh(repo, 'rev-parse', 'main'), mainBefore);
 });

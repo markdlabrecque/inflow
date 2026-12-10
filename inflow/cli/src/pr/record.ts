@@ -3,8 +3,8 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { join } from 'node:path';
 import { beadDir, runDir } from '../paths.ts';
 
-/** A decision on a gate's findings. Only by: 'person', for the same no-mistakes run, lets passed-with-override through. */
-export type PrDecision = { by: 'person' | 'agent'; runId: string; step?: string; at?: string; [key: string]: unknown };
+/** A decision on a gate's findings. approved: the person accepted the failed step, for this no-mistakes run and head only. */
+export type PrDecision = { by: 'person' | 'agent'; runId: string; step?: string; at?: string; approved?: boolean; head?: string | null; [key: string]: unknown };
 
 export type PrRecord = {
   number: number | null;
@@ -15,9 +15,8 @@ export type PrRecord = {
   submittedHead: string | null;
   pushedHead: string | null;
   readyHead: string | null;
-  /** Each commit submitted, pushed, or made by inflow when it merges the integration branch in. */
+  /** Each commit submitted or pushed. */
   knownHeads: string[];
-  mergeHead: string | null;
   /** Each time no-mistakes handed back a stopped run's rewritten, perhaps unpushed, commits: HEAD before and after. */
   recoveries: { from: string; to: string }[];
   decisions: PrDecision[];
@@ -36,7 +35,6 @@ const EMPTY: PrRecord = {
   pushedHead: null,
   readyHead: null,
   knownHeads: [],
-  mergeHead: null,
   recoveries: [],
   decisions: [],
   ciHead: null,

@@ -7,10 +7,10 @@ import type { TicketStatus } from '../hooks/core/state.ts';
 test('every status is in exactly one group', () => {
   const all: Record<TicketStatus, string> = {
     active: 'progress', merging: 'progress', escalated: 'progress', blocked: 'progress',
-    waiting: 'queued', merged: 'completed', dropped: 'completed',
+    waiting: 'queued', merged: 'completed', dropped: 'completed', cancelled: 'completed',
   };
   for (const [status, group] of Object.entries(all)) assert.equal(groupOf(status as TicketStatus), group, status);
-  assert.equal(Object.keys(all).length, 7);
+  assert.equal(Object.keys(all).length, 8);
 });
 
 test('boardRow aligns the titles for all three states', () => {

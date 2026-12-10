@@ -4,8 +4,11 @@
 // procedure moves the integration branch.
 
 export type GuardContext =
-  /** stage: the workflow stage the agent works in. pullRequests: whether the run uses them, which adds the pull_request stage. */
-  | { kind: 'agent'; worktree: string; integrationRoot: string; cwd: string; stage?: string; pullRequests?: boolean }
+  /**
+   * stage: the workflow stage the agent works in. pullRequests: whether the run uses them, which adds the pull_request
+   * stage. mayApprove: no-mistakes is at its review step, or the person approved the failed step it stopped at.
+   */
+  | { kind: 'agent'; worktree: string; integrationRoot: string; cwd: string; stage?: string; pullRequests?: boolean; mayApprove?: boolean }
   /** endedAgent: a workflow agent the run stopped waiting for, which may still be running. */
   | { kind: 'main'; integrationRoot: string; cwd: string; endedAgent?: boolean };
 
@@ -573,6 +576,8 @@ export function gitCalls(command: string): GitCall[] {
 
 const has = (args: string[], ...flags: string[]) => args.some((a) => flags.includes(a));
 
+const ELSEWHERE = (sub: string) => `In another repository, run it as git -C /absolute/path ${sub} ...`;
+
 /** Why an agent may not run this git call, or null. */
 function agentGit({ sub, args }: GitCall): string | null {
   switch (sub) {
@@ -583,13 +588,13 @@ function agentGit({ sub, args }: GitCall): string | null {
     case 'pull':
       return `git ${sub} is not allowed: the run's merge step brings the integration branch in.`;
     case 'switch':
-      return 'Stay on your ticket branch: git switch is not allowed.';
+      return `Stay on your ticket branch: git switch is not allowed. ${ELSEWHERE('switch')}`;
     case 'checkout':
       // Restoring files (`git checkout -- path`, `git checkout .`) is fine; changing branch is not.
       if (args.includes('--') || args.includes('.')) return null;
-      return 'Stay on your ticket branch: git checkout to another branch is not allowed. To restore files use git restore or git checkout -- <path>.';
+      return 'Stay on your ticket branch: git checkout to another branch is not allowed. To restore files use git restore or git checkout -- <path>. ' + ELSEWHERE('checkout');
     case 'reset':
-      return has(args, '--hard', '--merge', '--keep') ? `git reset ${args.find((a) => a.startsWith('--'))} is not allowed.` : null;
+      return has(args, '--hard', '--merge', '--keep') ? `git reset ${args.find((a) => a.startsWith('--'))} is not allowed. ${ELSEWHERE('reset')}` : null;
     case 'worktree':
       return 'git worktree is not allowed: the run manages worktrees.';
     case 'branch':
@@ -607,7 +612,7 @@ const MAIN_DENIED = new Set(['commit', 'merge', 'rebase', 'reset', 'checkout', '
 function mainGit({ sub, args }: GitCall): string | null {
   const moves = MAIN_DENIED.has(sub) || (sub === 'branch' && has(args, '-f', '--force', '-D', '-M', '-m', '-d', '--delete'));
   return moves
-    ? `A workflow run is active, so git ${sub} is not allowed in the main conversation: only the run's merges change the integration branch. Read-only git (status, log, diff, show) is fine.`
+    ? `A workflow run is active, so git ${sub} is not allowed in the main conversation: only the run's merges change the integration branch. Read-only git (status, log, diff, show) is fine.${['checkout', 'switch', 'reset'].includes(sub) ? ` ${ELSEWHERE(sub)}` : ''}`
     : null;
 }
 
@@ -634,7 +639,7 @@ const NM_READS = ['status', 'logs', 'rounds'];
 const NM_READ_FLAGS = ['--help', '-h', '--version'];
 
 /** Why an agent may not make this no-mistakes call, or null. */
-function agentNoMistakes(args: string[], stage: string | undefined, pullRequests: boolean): string | null {
+function agentNoMistakes(args: string[], stage: string | undefined, pullRequests: boolean, mayApprove: boolean): string | null {
   const [group, sub = '', ...rest] = args;
   const reads = group === 'axi' && NM_READS.includes(sub);
   const inStage = pullRequests && stage === 'pull_request';
@@ -646,6 +651,9 @@ function agentNoMistakes(args: string[], stage: string | undefined, pullRequests
   if (reads || (group === 'axi' && sub === 'answer')) return null;
   if (group === 'axi' && sub === 'respond') {
     const actions = rest.flatMap((a, i) => (a === '--action' ? [rest[i + 1] ?? ''] : a.startsWith('--action=') ? [a.slice('--action='.length)] : []));
+    if (actions.includes('approve') && !mayApprove) {
+      return 'no-mistakes axi respond --action approve is refused at this step: only the person can accept a step that did not pass. Have it fixed, or report ask_person.';
+    }
     if (actions.length && actions.every((a) => a === 'fix' || a === 'approve')) return null;
     return 'no-mistakes axi respond is allowed only with --action fix or --action approve.';
   }
@@ -658,7 +666,7 @@ export function checkBash(command: string, ctx: GuardContext): string | null {
   if (ctx.kind === 'agent' || ctx.endedAgent) {
     const [stage, pullRequests] = ctx.kind === 'agent' ? [ctx.stage, ctx.pullRequests ?? false] : [undefined, true];
     for (const args of noMistakesCalls(command)) {
-      const reason = agentNoMistakes(args, stage, pullRequests);
+      const reason = agentNoMistakes(args, stage, pullRequests, ctx.kind === 'agent' && ctx.mayApprove === true);
       if (reason) return reason;
     }
   }
@@ -678,4 +686,142 @@ export function checkBash(command: string, ctx: GuardContext): string | null {
     }
   }
   return null;
+}
+
+/** A command split for the other-repository exception: the folders it works in, and the line without its one allowed call. */
+export type OtherRepoCall = { folders: string[]; rest: string };
+
+/** What a word may hold outside quotes. */
+const PLAIN = /[A-Za-z0-9_@%+:,./^~=-]/;
+const FETCH_OPTIONS = new Set(['-q', '--quiet', '--all', '--tags', '-p', '--prune']);
+const CALL_END = /^(&&|\|\||\||;|\n|&|>)/;
+
+/**
+ * Read a command line strictly from its first character: `cd`s and fetches joined all by && or all by ; and
+ * newlines, then one `git [-C path] checkout|switch|reset ...` call, then the end of the line or a separator.
+ * Anything it does not expect gives null. `folders` are the paths the call may work in, in order; `rest` is
+ * the line with the call replaced by `true`, so what follows it is still checked.
+ */
+export function otherRepoCall(command: string): OtherRepoCall | null {
+  type W = { text: string; bare: boolean };
+  let i = 0;
+  const spaces = () => {
+    while (command[i] === ' ') i++;
+  };
+  /** The word at i, or null. */
+  const word = (): W | null => {
+    let text = '';
+    let bare = true;
+    const start = i;
+    for (;;) {
+      const c = command[i];
+      if (c !== undefined && PLAIN.test(c)) {
+        text += c;
+        i++;
+      } else if (c === '"' || c === "'") {
+        const end = command.indexOf(c, i + 1);
+        if (end < 0) return null;
+        const body = command.slice(i + 1, end);
+        if (body.includes('\n') || (c === '"' && /[$`\\!]/.test(body))) return null;
+        text += body;
+        bare = false;
+        i = end + 1;
+      } else break;
+    }
+    if (i === start || /^[~=]/.test(text)) return null;
+    return { text, bare };
+  };
+  /** The words after a space, up to the last one. */
+  const words = (): W[] | null => {
+    const out: W[] = [];
+    for (;;) {
+      const at = i;
+      if (command[i] !== ' ') return out;
+      spaces();
+      if (i >= command.length || CALL_END.test(command.slice(i))) {
+        i = at;
+        return out;
+      }
+      const w = word();
+      if (!w) return null;
+      out.push(w);
+    }
+  };
+  const bareWord = (name: string): boolean => {
+    const at = i;
+    const w = word();
+    if (w?.bare && w.text === name) return true;
+    i = at;
+    return false;
+  };
+
+  const folders: string[] = [];
+  let joiner: string | null = null;
+  for (;;) {
+    const stmt = i;
+    const isCd = bareWord('cd');
+    if (!isCd && !bareWord('git')) return null;
+    const ws = words();
+    if (!ws) return null;
+    if (isCd) {
+      const p = ws.length === 1 ? ws[0]!.text : '';
+      if (!p.startsWith('/') || p.split('/').includes('..')) return null;
+      folders.push(p);
+    } else {
+      const own: string[] = [];
+      let k = 0;
+      while (ws[k]?.bare && ws[k]!.text === '-C') {
+        if (!ws[k + 1]) return null;
+        own.push(ws[k + 1]!.text);
+        k += 2;
+      }
+      const sub = ws[k];
+      if (!sub?.bare) return null;
+      const args = ws.slice(k + 1);
+      if (sub.text === 'fetch') {
+        if (args.some((a) => a.text.includes('::') || (a.text.startsWith('-') && !FETCH_OPTIONS.has(a.text)))) return null;
+      } else if (['checkout', 'switch', 'reset'].includes(sub.text)) {
+        const end = i;
+        spaces();
+        if (i < command.length && !CALL_END.test(command.slice(i))) return null;
+        return { folders: [...folders, ...own], rest: `${command.slice(0, stmt)}true${command.slice(end)}` };
+      } else return null;
+    }
+    const at = i;
+    spaces();
+    const kind = command.startsWith('&&', i) ? '&&' : command[i] === ';' || command[i] === '\n' ? ';' : null;
+    if (!kind || (joiner && joiner !== kind)) {
+      i = at;
+      return null;
+    }
+    joiner = kind;
+    i += kind === '&&' ? 2 : 1;
+    spaces();
+  }
+}
+
+/**
+ * checkBash, with one exception: a git checkout, switch or reset that acts on another repository. It is judged as
+ * checkBash does; only if that refuses, the one allowed call at the start of the line is replaced by `true`, after
+ * `isOther` says the folders hold a repository apart from the run's, and the line is judged again.
+ * `start` is the folder the shell starts in, when that counts (the main conversation).
+ */
+export async function checkBashIn(
+  command: string,
+  ctx: GuardContext,
+  start: string | null,
+  isOther: (folders: string[]) => Promise<boolean>,
+): Promise<string | null> {
+  const reason = checkBash(command, ctx);
+  if (!reason) return null;
+  const call = otherRepoCall(command);
+  if (!call) return reason;
+  const folders = start ? [start, ...call.folders] : call.folders;
+  if (!folders[0]?.startsWith('/')) return reason;
+  try {
+    if (!(await isOther(folders))) return reason;
+  } catch {
+    return reason;
+  }
+  return checkBash(call.rest, ctx);
 }
