@@ -7,6 +7,9 @@ import { makePullRequestHost } from '../src/pr/index.ts';
 import { parse } from 'yaml';
 import { commitFile, INFLOW_YAML, makeRepo, makeRepoWithOrigin, sh, standInGh, standInNoMistakes, tmp, withPath } from './helpers.ts';
 
+/** Where validateConfig places worktree.root: the default is /repo-worktrees. */
+const TEST_BASE = { repo: '/repo', home: '/home/me' };
+
 /** A clone of the bare origin, to give origin commits the repo doesn't have. */
 function otherClone(bare: string) {
   const dir = tmp('inflow-clone-');
@@ -98,7 +101,7 @@ test('a GitHub origin written as an insteadOf shorthand is still GitHub', () => 
 });
 
 function config(extra: string) {
-  const v = validateConfig(parse(INFLOW_YAML + extra));
+  const v = validateConfig(parse(INFLOW_YAML + extra), TEST_BASE);
   assert.deepEqual(v.errors, []);
   return v.config!;
 }

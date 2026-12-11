@@ -47,12 +47,23 @@ test('init detects node scripts, writes a valid file and gitignores run data', (
   assert.equal(r.json.ok, true);
   assert.deepEqual(gatesOf(r.json), { test: 'pnpm test', lint: 'pnpm run lint' });
   assert.equal(r.json.setup, 'pnpm install --frozen-lockfile');
-  assert.deepEqual(r.json.gitignoreAdded, ['.claude/inflow-runs/', '.claude/worktrees/']);
+  assert.deepEqual(r.json.gitignoreAdded, ['.claude/inflow-runs/']);
   assert.match(readFileSync(join(repo, '.claude/inflow.yaml'), 'utf8'), /gates: \[test, lint\]/);
   // The written file passes inflow check with no gitignore warnings.
   const check = runInflow(['check'], { cwd: repo });
   assert.equal(check.code, 0, check.stdout);
   assert.deepEqual(check.json.warnings, []);
+});
+
+test('check asks for worktree.root to be gitignored only when it is inside the repository', () => {
+  const repo = bareRepo({});
+  assert.equal(runInflow(['init'], { cwd: repo }).code, 0);
+  const file = join(repo, '.claude/inflow.yaml');
+  const yaml = readFileSync(file, 'utf8');
+  writeFileSync(file, yaml.replace(/^ {2}# root: .*$/m, '  root: .claude/worktrees'));
+  assert.deepEqual(runInflow(['check'], { cwd: repo }).json.warnings, [{ path: join('.claude', 'worktrees'), message: 'should be gitignored' }]);
+  writeFileSync(file, yaml.replace(/^ {2}# root: .*$/m, '  root: ../elsewhere'));
+  assert.deepEqual(runInflow(['check'], { cwd: repo }).json.warnings, []);
 });
 
 test('init detects PHP tooling and a DDEV project', () => {

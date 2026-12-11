@@ -32,7 +32,7 @@ export interface InitResult {
   warnings: { path: string; message: string }[];
 }
 
-const RUN_DIRS = ['.claude/inflow-runs/', '.claude/worktrees/'];
+const RUN_DIRS = ['.claude/inflow-runs/'];
 export const PLACEHOLDER_GATE = `echo "Set a real test command in ${CONFIG_PATH}" >&2; exit 1`;
 const MAX_PACKAGES = 5;
 const MAX_DEPTH = 2;
@@ -309,7 +309,7 @@ export function render(d: Detection): string {
     '    done: "inflow::done"',
     '',
     'worktree:',
-    '  root: .claude/worktrees',
+    '  # root: ~/worktrees/my-project   # default: <this folder>-worktrees next to it; ~ is your home folder',
     ...ddevLines,
     '',
     'branch_prefix: inflow',

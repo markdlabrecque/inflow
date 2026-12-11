@@ -4,6 +4,9 @@ import { parse } from 'yaml';
 import { validateConfig } from '../src/config.ts';
 import { INFLOW_YAML } from './helpers.ts';
 
+/** Where validateConfig places worktree.root: the default is /repo-worktrees. */
+const TEST_BASE = { repo: '/repo', home: '/home/me' };
+
 const PRD_EXAMPLE = `
 version: 1
 defaults: { model: sonnet, effort: medium, max_parallel: 3, stage_timeout: 30m, max_visits: 5 }
@@ -49,7 +52,7 @@ merge:
 resolve_conflicts: { model: sonnet, effort: high }
 `;
 
-const validate = (yaml: string) => validateConfig(parse(yaml));
+const validate = (yaml: string) => validateConfig(parse(yaml), TEST_BASE);
 const paths = (yaml: string) => validate(yaml).errors.map((e) => `${e.path}: ${e.message}`);
 /** Apply a change to the test workflow and return the error paths. */
 const withChange = (from: string, to: string) => {
@@ -82,7 +85,7 @@ test('defaults fill in what the file leaves out', () => {
   assert.equal(c.defaults.maxVisits, 5);
   assert.equal(c.tracker.provider, 'auto');
   assert.equal(c.branchPrefix, 'inflow');
-  assert.equal(c.worktree.root, '.claude/worktrees');
+  assert.equal(c.worktree.root, '/repo-worktrees');
   assert.deepEqual(c.merge.requiredGates, ['test', 'lint']);
   assert.equal(c.merge.message, 'Merge {{bead.id}}: {{bead.title}}');
   const review = c.stages.review!;
@@ -167,8 +170,19 @@ test('on_gate_fail is required when gates guard the merge', () => {
   assert.ok(withChange('merge:\n  on_gate_fail: implement\n', '').includes('merge.on_gate_fail: is required when any gate must pass before merging'));
 });
 
-test('worktree root must stay inside the repository', () => {
-  assert.ok(withChange('start: implement', 'worktree: { root: ../outside }\nstart: implement').some((e) => e.startsWith('worktree.root')));
+test('worktree root: ~ is the home folder, relative paths start at the repository, absolute paths are kept', () => {
+  const root = (r: string) => validate(INFLOW_YAML.replace('start: implement', `worktree: { root: "${r}" }\nstart: implement`)).config!.worktree.root;
+  assert.equal(root('~'), '/home/me');
+  assert.equal(root('~/worktrees/app/'), '/home/me/worktrees/app');
+  assert.equal(root('/srv/wt'), '/srv/wt');
+  assert.equal(root('../outside'), '/outside');
+  assert.equal(root('.claude/worktrees'), '/repo/.claude/worktrees');
+});
+
+test('worktree root refuses another user\'s home and the repository itself', () => {
+  for (const r of ['~bob/wt', '.', '/repo/']) {
+    assert.ok(withChange('start: implement', `worktree: { root: "${r}" }\nstart: implement`).some((e) => e.startsWith('worktree.root')), r);
+  }
 });
 
 test('pull_requests defaults: off, 30m, replaces review when it is an agent stage', () => {

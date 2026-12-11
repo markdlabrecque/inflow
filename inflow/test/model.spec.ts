@@ -7,6 +7,9 @@ import { validateConfig } from '../cli/src/config.ts';
 import * as m from '../hooks/core/machine.ts';
 import { newTicket, type ModelState, type RunState } from '../hooks/core/state.ts';
 
+/** Where validateConfig places worktree.root: the default is /repo-worktrees. */
+const TEST_BASE = { repo: '/repo', home: '/home/me' };
+
 const YAML = (implementModel = '', defaultsModel = 'sonnet') => `version: 1
 defaults: { model: ${defaultsModel}, max_parallel: 1 }
 gates: { test: "true" }
@@ -29,7 +32,7 @@ merge: { on_gate_fail: implement }
 `;
 
 function run(opts: { implementModel?: string; defaultsModel?: string; bead?: ModelState['current'] | null } = {}): RunState {
-  const config = validateConfig(parse(YAML(opts.implementModel, opts.defaultsModel))).config!;
+  const config = validateConfig(parse(YAML(opts.implementModel, opts.defaultsModel)), TEST_BASE).config!;
   assert.ok(config, 'fixture config is valid');
   const bead = opts.bead === undefined ? 'haiku' : opts.bead;
   const model = m.usesBeadModel(config) && bead ? { current: bead, fails: 0, stepUps: [] } : null;

@@ -7,6 +7,9 @@ import { AGENT_SYSTEM_PROMPT, agentPrompt, beadGates, gateLines } from '../hooks
 import { escalationText, haltedText } from '../hooks/core/summary.ts';
 import { newTicket, type RunState } from '../hooks/core/state.ts';
 
+/** Where validateConfig places worktree.root: the default is /repo-worktrees. */
+const TEST_BASE = { repo: '/repo', home: '/home/me' };
+
 const YAML = `version: 1
 defaults: { max_parallel: 2 }
 tracker: { labels: { in_progress: ip, done: done } }
@@ -28,7 +31,7 @@ resolve_conflicts: { max_visits: 1 }
 `;
 
 function run(deps: Record<string, string[]> = { '1': [], '2': [], '3': [] }): RunState {
-  const config = validateConfig(parse(YAML)).config!;
+  const config = validateConfig(parse(YAML), TEST_BASE).config!;
   const tickets = Object.fromEntries(
     Object.entries(deps).map(([iid, d]) => [iid, newTicket({ iid, ref: `#${iid}`, title: `T${iid}`, url: '', dependsOn: d })]),
   );
@@ -401,7 +404,7 @@ test('agent prompt includes mission, failure, outcomes and nudge', () => {
   t.lastFailure = '/log/x';
   t.guidance = 'Use the helper.';
   const p = agentPrompt({ s, t, stage: 'implement', visit: 2, outcomes: ['done', 'escalate'], handoffFiles: ['/h/plan.md'], nudge: true });
-  assert.match(p, /Implement 1 in \/repo\/.claude\/worktrees\/r1\/1\./);
+  assert.match(p, /Implement 1 in \/repo-worktrees\/r1\/1\./);
   assert.match(p, /Read this first.*\/log\/x/);
   assert.match(p, /Use the helper/);
   assert.match(p, /- \/h\/plan\.md/);
@@ -474,7 +477,7 @@ test('a multi-line gate command is an indented block in both lists', () => {
 /** The same workflow with pull requests on: review is replaced. */
 function prRun(deps: Record<string, string[]> = { '1': [] }): RunState {
   const s = run(deps);
-  s.config = validateConfig(parse(`${YAML}pull_requests: { enabled: true }\n`)).config!;
+  s.config = validateConfig(parse(`${YAML}pull_requests: { enabled: true }\n`), TEST_BASE).config!;
   assert.equal(s.config.pullRequests.replaces, 'review');
   return s;
 }

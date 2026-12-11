@@ -475,3 +475,18 @@ test('the plain refused lists stay refused through checkBashIn, except folderles
     else if (checkBash(command, main) !== null) assert.ok(reason, `main: ${command}`);
   }
 });
+
+test('a worktrees folder outside the checkout is guarded like one inside it', () => {
+  const wt = '/home/me/repo-worktrees/r1';
+  const outsideAgent: GuardContext = { kind: 'agent', worktree: `${wt}/1`, integrationRoot: '/repo', runWorktrees: wt, cwd: `${wt}/1` };
+  const outsideMain: GuardContext = { kind: 'main', integrationRoot: '/repo', runWorktrees: wt, cwd: '/repo' };
+  assert.equal(checkEdit('src/a.js', outsideAgent), null);
+  assert.equal(checkBash('echo x > src/a.js', outsideAgent), null);
+  assert.ok(checkEdit('../2/src/a.js', outsideAgent), 'another bead\'s worktree');
+  assert.ok(checkBash(`echo x > ${wt}/2/src/a.js`, outsideAgent), 'another bead\'s worktree, from the shell');
+  assert.ok(checkBash('echo x > /repo/src/a.js', outsideAgent), 'the checkout');
+  assert.equal(checkBash('echo x > /tmp/scratch.txt', outsideAgent), null);
+  assert.match(checkEdit(`${wt}/1/src/a.js`, outsideMain)!, /worktrees .* read-only/);
+  assert.match(checkBash(`echo x > ${wt}/1/src/a.js`, outsideMain)!, /worktrees .* read-only/);
+  assert.equal(checkEdit('/home/me/repo-worktrees/other-run/1/a.js', outsideMain), null);
+});
