@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
-import { isAbsolute, join, normalize } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { parseDuration } from './duration.ts';
 import { InflowError } from './errors.ts';
@@ -161,8 +162,25 @@ function checkTemplate(c: Collector, path: string, template: string, allowed: st
   }
 }
 
-/** Validate a parsed workflow file and fill in every default. */
-export function validateConfig(raw: unknown): ValidationResult {
+/** Where a workflow file is read: the repository relative paths in it start from, and the home folder ~ stands for. */
+export type ConfigBase = { repo: string; home: string };
+
+/** The folder worktrees go in when worktree.root is not set: <name>-worktrees next to the repository. */
+export const defaultWorktreeRoot = (repo: string) => join(dirname(resolve(repo)), `${basename(resolve(repo))}-worktrees`);
+
+/**
+ * worktree.root as an absolute path, or null when it names another user's home (~name).
+ * ~ and ~/... start from the home folder, a relative path from the repository, and an absolute path is kept.
+ */
+export function resolveWorktreeRoot(setting: string | undefined, base: ConfigBase): string | null {
+  if (setting === undefined) return defaultWorktreeRoot(base.repo);
+  if (setting === '~' || setting.startsWith('~/')) return resolve(base.home, `.${setting.slice(1)}`);
+  if (setting.startsWith('~')) return null;
+  return isAbsolute(setting) ? resolve(setting) : resolve(base.repo, setting);
+}
+
+/** Validate a parsed workflow file and fill in every default. `base` resolves worktree.root to an absolute path. */
+export function validateConfig(raw: unknown, base: ConfigBase): ValidationResult {
   const c = new Collector();
   if (!isObj(raw)) {
     c.err('(root)', 'the file must be a YAML mapping');
@@ -199,13 +217,15 @@ export function validateConfig(raw: unknown): ValidationResult {
   // worktree
   const w = obj(c, 'worktree', raw.worktree);
   keys(c, 'worktree', w, ['root', 'setup', 'teardown']);
-  let root = str(c, 'worktree.root', w.root) ?? join('.claude', 'worktrees');
-  if (isAbsolute(root) || normalize(root).split(/[\\/]/).includes('..')) {
-    c.err('worktree.root', 'must be a path inside the repository, without ".."');
-    root = join('.claude', 'worktrees');
+  let root = resolveWorktreeRoot(str(c, 'worktree.root', w.root), base);
+  if (root === null) {
+    c.err('worktree.root', 'only ~ and ~/ stand for a home folder; write the full path for another user\'s');
+    root = defaultWorktreeRoot(base.repo);
+  } else if (root === resolve(base.repo)) {
+    c.err('worktree.root', 'must not be the repository itself');
   }
   const worktree = {
-    root: normalize(root),
+    root,
     setup: str(c, 'worktree.setup', w.setup) ?? null,
     teardown: str(c, 'worktree.teardown', w.teardown) ?? null,
   };
@@ -458,7 +478,7 @@ export function loadConfig(repo: string): ValidationResult {
   } catch (e) {
     throw new InflowError('config_parse', `${CONFIG_PATH} is not valid YAML: ${(e as Error).message}`);
   }
-  return validateConfig(raw);
+  return validateConfig(raw, { repo, home: homedir() });
 }
 
 /** Like loadConfig, but throws when the file has any validation error. */

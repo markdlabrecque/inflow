@@ -7,6 +7,9 @@ import { isHalted } from '../hooks/core/machine.ts';
 import { completeText, escalationText, haltedText } from '../hooks/core/summary.ts';
 import { newTicket, type RunState } from '../hooks/core/state.ts';
 
+/** Where validateConfig places worktree.root: the default is /repo-worktrees. */
+const TEST_BASE = { repo: '/repo', home: '/home/me' };
+
 const YAML = `version: 1
 defaults: { max_parallel: 3 }
 gates: { test: "true" }
@@ -23,7 +26,7 @@ merge: { on_gate_fail: implement }
 `;
 
 function run(deps: Record<string, string[]>): RunState {
-  const config = validateConfig(parse(YAML)).config!;
+  const config = validateConfig(parse(YAML), TEST_BASE).config!;
   return {
     version: 1,
     runId: 'r1',

@@ -1,16 +1,18 @@
 // Git guardrails. Pure: given a tool call and who makes it, say why it is refused, or null.
 // Workflow agents work in their worktree and never move branches. While a run is active the
 // main conversation may read the integration checkout but not change it: only the merge
-// procedure moves the integration branch.
+// procedure moves the integration branch. The run's worktrees folder may sit outside the checkout: the
+// main conversation may not change it either, and an agent only its own worktree in it.
 
 export type GuardContext =
   /**
    * stage: the workflow stage the agent works in. pullRequests: whether the run uses them, which adds the pull_request
    * stage. mayApprove: no-mistakes is at its review step, or the person approved the failed step it stopped at.
+   * runWorktrees: the folder holding every worktree of the run.
    */
-  | { kind: 'agent'; worktree: string; integrationRoot: string; cwd: string; stage?: string; pullRequests?: boolean; mayApprove?: boolean }
-  /** endedAgent: a workflow agent the run stopped waiting for, which may still be running. */
-  | { kind: 'main'; integrationRoot: string; cwd: string; endedAgent?: boolean };
+  | { kind: 'agent'; worktree: string; integrationRoot: string; runWorktrees?: string; cwd: string; stage?: string; pullRequests?: boolean; mayApprove?: boolean }
+  /** endedAgent: a workflow agent the run stopped waiting for, which may still be running. runWorktrees: as above, when known. */
+  | { kind: 'main'; integrationRoot: string; runWorktrees?: string; cwd: string; endedAgent?: boolean };
 
 /** Normalize a path: resolve against cwd, fold `.` and `..`, drop a trailing slash. */
 export function normalize(path: string, cwd: string): string {
@@ -36,10 +38,16 @@ export function checkEdit(path: string, ctx: GuardContext): string | null {
   }
   const p = normalize(path, ctx.cwd);
   const root = normalize(ctx.integrationRoot, '/');
-  return isInside(p, root)
-    ? `A workflow run is active, so the integration checkout (${root}) is read-only here: only the run's merges change it. Read files freely, or drop or finish the run first.`
-    : null;
+  if (isInside(p, root)) {
+    return `A workflow run is active, so the integration checkout (${root}) is read-only here: only the run's merges change it. Read files freely, or drop or finish the run first.`;
+  }
+  return inRunWorktrees(p, ctx) ? mainWorktreeDenied(ctx) : null;
 }
+
+/** Whether `p` is in the run's worktrees folder, when the context knows it. */
+const inRunWorktrees = (p: string, ctx: GuardContext) => !!ctx.runWorktrees && isInside(p, normalize(ctx.runWorktrees, '/'));
+const mainWorktreeDenied = (ctx: GuardContext) =>
+  `A workflow run is active, so its worktrees (${normalize(ctx.runWorktrees!, '/')}) are read-only here: their agents change them. Read files freely, or drop or finish the run first.`;
 
 const SKIP_WORDS = ['sudo', 'env', 'command', 'exec', 'nice', 'time', 'xargs'];
 /** The same for git calls, which are not looked for behind xargs. */
@@ -680,8 +688,9 @@ export function checkBash(command: string, ctx: GuardContext): string | null {
     if (ctx.kind === 'main' && isInside(p, root)) {
       return `A workflow run is active, so the integration checkout (${root}) is read-only here: this command writes ${p}. Only the run's merges change the checkout; a stray change there stops them. Read files freely, or drop or finish the run first.`;
     }
+    if (ctx.kind === 'main' && inRunWorktrees(p, ctx)) return mainWorktreeDenied(ctx);
     if (ctx.kind === 'agent' && inBeads(p)) return BEADS_DENIED;
-    if (ctx.kind === 'agent' && isInside(p, root) && !isInside(p, normalize(ctx.worktree, '/'))) {
+    if (ctx.kind === 'agent' && (isInside(p, root) || inRunWorktrees(p, ctx)) && !isInside(p, normalize(ctx.worktree, '/'))) {
       return `Workflow agents change files only inside their worktree (${ctx.worktree}). This command writes ${p}.`;
     }
   }

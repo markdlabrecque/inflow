@@ -99,8 +99,8 @@ be done is in `warnings`.
 - `<main worktree>/.beads/`: the beads database, excluded through `.git/info/exclude`.
 - `<git common dir>/inflow/`: `tickets.json` (what plan read and wrote on each ticket), `active-run.json`, and `beads-seen.json` (the beads the run last saw, removed with the marker).
 - `.claude/inflow-runs/<run-id>/<bead>/`: `bead.json`, `bead.md`, `gates.json` (gate records by tree hash),
-  `gates/<gate>-<n>.log` (plus `gates/failed-<n>.log`, the combined log when several gates fail in one run), `setup.log`, `teardown.log`, with pull requests `intent.md` (what no-mistakes is told) and `pr.json` (the pull request and every commit no-mistakes has seen) and, while `pr drive` runs, `drive.pid`, and the mod's `state.json` and `owner.json` (the process the run belongs to) in the run folder. Worktrees go under `worktree.root`.
-  Both folders should be gitignored; `inflow check` warns if not.
+  `gates/<gate>-<n>.log` (plus `gates/failed-<n>.log`, the combined log when several gates fail in one run), `setup.log`, `teardown.log`, with pull requests `intent.md` (what no-mistakes is told) and `pr.json` (the pull request and every commit no-mistakes has seen) and, while `pr drive` runs, `drive.pid`, and the mod's `state.json` and `owner.json` (the process the run belongs to) in the run folder. Worktrees go in `<worktree.root>/<run-id>/<bead>`; the root defaults to `<checkout>-worktrees` next to the checkout, and `~` is the home folder.
+  The runs folder should be gitignored, and so should the worktree root when it is inside the checkout; `inflow check` warns if not.
 
 ## Tests
 

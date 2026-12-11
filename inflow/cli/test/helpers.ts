@@ -33,7 +33,8 @@ export function sh(cwd: string, ...args: string[]): string {
 const made: string[] = [];
 process.on('exit', () => {
   if (process.env.INFLOW_KEEP_TMP === '1') return;
-  for (const dir of made) {
+  // A repository's worktrees go in <repo>-worktrees next to it by default.
+  for (const dir of made.flatMap((d) => [d, `${d}-worktrees`])) {
     try {
       rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
     } catch {

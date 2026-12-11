@@ -7,7 +7,10 @@ import { applyLabelEvent } from '../src/labels.ts';
 import { FakeTracker } from '../src/tracker/fake.ts';
 import { fakeTracker, INFLOW_YAML } from './helpers.ts';
 
-const cfg = validateConfig(parse(INFLOW_YAML)).config!;
+/** Where validateConfig places worktree.root: the default is /repo-worktrees. */
+const TEST_BASE = { repo: '/repo', home: '/home/me' };
+
+const cfg = validateConfig(parse(INFLOW_YAML), TEST_BASE).config!;
 const ref = { project: 'group/app', iid: 1 };
 
 test('label events add and remove the configured labels', () => {

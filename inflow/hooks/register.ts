@@ -1,7 +1,7 @@
 import type { EngineInterface as Engine, Register } from 'claude-code';
 import * as m from './core/machine.ts';
 import { checkBashIn, checkEdit, type GuardContext } from './core/guard.ts';
-import { handoffDir, REPORT_TOOL, worktree } from './core/prompt.ts';
+import { handoffDir, REPORT_TOOL, runWorktrees, worktree } from './core/prompt.ts';
 import { isOtherRepo } from './core/other-repo.ts';
 import { repoRoot } from './core/root.ts';
 import { isOver, newTicket, type Decision, type RunState } from './core/state.ts';
@@ -133,9 +133,9 @@ async function guardContext($: Engine, agentId: string | undefined, cwd: string)
   const pullRequests = m.prEnabled(s.config);
   if (t) {
     const stage = t.step?.kind === 'agent' ? t.step.stage : 'resolve_conflicts';
-    return { kind: 'agent', worktree: worktree(s, t.iid), integrationRoot: s.integration.root, cwd: worktree(s, t.iid), stage, pullRequests, mayApprove: m.mayApprove(t) };
+    return { kind: 'agent', worktree: worktree(s, t.iid), integrationRoot: s.integration.root, runWorktrees: runWorktrees(s), cwd: worktree(s, t.iid), stage, pullRequests, mayApprove: m.mayApprove(t) };
   }
-  return { kind: 'main', integrationRoot: s.integration.root, cwd, endedAgent: pullRequests && !!agentId && s.abandonedAgents.includes(agentId) };
+  return { kind: 'main', integrationRoot: s.integration.root, runWorktrees: runWorktrees(s), cwd, endedAgent: pullRequests && !!agentId && s.abandonedAgents.includes(agentId) };
 }
 
 async function handle($: Engine, sub: string, rest: string[]): Promise<string> {

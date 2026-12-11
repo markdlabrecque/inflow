@@ -82,6 +82,11 @@ a warning that lists them. It writes `worktree.setup` from lockfiles: `npm ci`, 
 warning. DDEV projects keep the commented suggestion; Python, Cargo and Go get no install step. `/inflow init` shows the
 gates and the install step it chose.
 
+`worktree.root` is resolved when the file is read: `~` and `~/...` start at the home folder (`~name` is refused), a
+relative path starts at the checkout, and an absolute path is kept. Left out, it is `<checkout>-worktrees`, a sibling of
+the checkout `inflow` runs in. The checkout itself is refused. Init gitignores only `.claude/inflow-runs/`; `check` and
+preflight warn about the worktree root only when it is inside the checkout and not ignored.
+
 ### Board
 
 The board pane is a read-only list: the first line is `Integration branch: <branch>`, then one line per bead in run
@@ -465,7 +470,10 @@ was made but not pushed is pushed, and worktrees kept while waiting for a pull r
 
 ## Git guardrails
 
-Unchanged, plus: workflow agents may not run `bd` directly or write under `.beads/`.
+Unchanged, plus: workflow agents may not run `bd` directly or write under `.beads/`. The run's worktrees folder
+(`<worktree.root>/<run-id>`) is guarded like the checkout wherever it is: the main conversation may not write in it, and
+an agent may write only in its own worktree there. A second session watching a run that is live elsewhere does not know
+the folder and guards only the checkout.
 
 A second session opened in the checkout of a run that is live elsewhere gets the main conversation's guardrails, until
 the checkout's `active` file no longer names that run.
